@@ -74,7 +74,7 @@ ${C_BOLD}USAGE${C_RESET}
                                 live view: CPU/steal, TCP, conntrack, NIC & tunnel rates
   qzop --backup [--reason TEXT] atomic snapshot to $QZOP_BACKUP_ROOT/<timestamp>/
   qzop --list-backups           list snapshots
-  qzop --rollback [latest|undo|ID] [--dry-run] [--diff] [--yes] [--no-restart]
+  qzop --rollback [latest|undo|ID] [--dry-run] [--diff] [--yes] [--no-restart] [--include-db]
                                 restore a snapshot (a safety snapshot is taken first)
   qzop --doctor                 check dependencies and environment
   qzop --version | --help

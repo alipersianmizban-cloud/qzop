@@ -95,7 +95,8 @@ qz_module_run() {
 
 	if ! "${id}_apply" "$@" || ! "${id}_verify" "$@"; then
 		log_error "$id: apply/verify failed; rolling back to $snap automatically"
-		QZOP_ASSUME_YES=1 rollback_main "$snap" || true
+		# --include-db: a failed module may have patched x-ui.db (Phase 3)
+		QZOP_ASSUME_YES=1 rollback_main "$snap" --include-db || true
 		return 1
 	fi
 	log_ok "$id applied. Undo any time with: qzop --rollback $snap"

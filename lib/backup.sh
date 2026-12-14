@@ -506,6 +506,10 @@ declare -ga RB_SYSCTL_KEYS=() RB_SYSCTL_VALS=()
 declare -gA RB_RESTART=()
 RB_DAEMON_RELOAD=0
 RB_XUI_DB=0
+# x-ui writes live traffic counters into x-ui.db all the time, so it differs
+# from every snapshot. Restoring it is opt-in (--include-db), otherwise a
+# routine rollback would drop every user and erase traffic accounting.
+RB_INCLUDE_DB=0
 
 _rb_add() { # act path src mode owner svc extra
 	RB_ACT+=("$1")
@@ -573,7 +577,9 @@ _rb_plan() {
 					_rb_add perms "$path" - "$mode" "$owner" "$svc" "$kind"
 				fi
 			fi
-			if ((need_restore)); then
+			if ((need_restore)) && [[ "$kind" == sqlite ]] && ((!RB_INCLUDE_DB)); then
+				_rb_add keep "$path" - - - - "changed since snapshot (live traffic stats); restore only with --include-db"
+			elif ((need_restore)); then
 				_rb_add restore "$path" "$dir/$stored" "$mode" "$owner" "$svc" "$kind"
 				_rb_note_change "$path" "$svc"
 				[[ "$kind" == sqlite ]] && RB_XUI_DB=1
@@ -742,7 +748,8 @@ _rb_svc_active() { has_systemd && run_to 10 systemctl is-active --quiet "$1" 2>/
 
 rollback_usage() {
 	cat <<EOF
-Usage: qzop --rollback [latest|undo|SNAPSHOT_ID|PREFIX] [--dry-run] [--diff] [--yes] [--no-restart]
+Usage: qzop --rollback [latest|undo|SNAPSHOT_ID|PREFIX] [--dry-run] [--diff] [--yes]
+                        [--no-restart] [--include-db]
 
   latest        newest snapshot that is not a pre-rollback safety snapshot (default)
   undo          newest pre-rollback snapshot (reverts the last rollback)
@@ -751,6 +758,9 @@ Usage: qzop --rollback [latest|undo|SNAPSHOT_ID|PREFIX] [--dry-run] [--diff] [--
   --yes         do not ask for confirmation
   --no-restart  do not try-restart services (x-ui is still stopped/started
                 around an x-ui.db restore, which is required for DB safety)
+  --include-db  also restore /etc/x-ui/x-ui.db. Off by default: x-ui updates
+                traffic counters continuously, so restoring it restarts x-ui
+                (users reconnect) and loses traffic stats since the snapshot
 EOF
 }
 
@@ -762,6 +772,7 @@ rollback_main() {
 		--diff) showdiff=1 ;;
 		--yes | -y) QZOP_ASSUME_YES=1 ;;
 		--no-restart) norestart=1 ;;
+		--include-db) RB_INCLUDE_DB=1 ;;
 		-h | --help)
 			rollback_usage
 			return 0

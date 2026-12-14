@@ -112,8 +112,12 @@ backhaul unit file, drop-in directory and config file.
   then takes a **pre-rollback safety snapshot**, so `qzop --rollback undo` reverts the rollback.
 - Files are restored next to the target and renamed into place (atomic per file).
 - Only runtime sysctl keys that differ are written back.
-- `x-ui` is stopped around an `x-ui.db` restore (stale WAL files removed);
-  other affected units get `try-restart`, which only restarts running ones.
+- `x-ui.db` is **not** restored unless you pass `--include-db`: 3x-ui updates
+  traffic counters in it continuously, so restoring it means restarting x-ui
+  (users reconnect) and losing the traffic stats recorded since the snapshot.
+  With `--include-db`, x-ui is stopped around the restore and stale WAL files
+  are removed. Modules that fail verification roll back with `--include-db`.
+- Other affected units get `try-restart`, which only restarts running ones.
 - A file created after the snapshot is removed only if its name contains `qzop`.
   Files added by packages or admins are listed and kept.
 - sshd, firewall rules, interfaces and packages are never touched.
