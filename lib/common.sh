@@ -1,0 +1,360 @@
+#!/usr/bin/env bash
+# shellcheck shell=bash
+# shellcheck disable=SC2034  # globals defined here are consumed by other modules
+#
+# qzop :: lib/common.sh
+# ---------------------------------------------------------------------------
+# Shared primitives used by every qzop module:
+#   * version / path constants
+#   * colour handling (honours NO_COLOR, QZOP_NO_COLOR, non-TTY, TERM=dumb)
+#   * structured logging (stderr + optional log file for state-changing runs)
+#   * safe command wrappers (timeouts, command detection, float math via awk)
+#   * root / bash-version / OS detection
+#   * exit-hook registry and exclusive lockfile handling (/run/qzop.lock)
+#
+# This file is *sourced*; it never changes shell options itself. The entry
+# point (qzop) is responsible for `set -euo pipefail`.
+# ---------------------------------------------------------------------------
+
+[[ -n "${_QZOP_COMMON_LOADED:-}" ]] && return 0
+_QZOP_COMMON_LOADED=1
+
+# ---------------------------------------------------------------------------
+# Constants & tunables (all overridable through the environment)
+# ---------------------------------------------------------------------------
+QZOP_VERSION="0.1.0"
+QZOP_PHASE="1"
+: "${QZOP_HOME:=/opt/qzop}"
+: "${QZOP_BACKUP_ROOT:=/var/backups/qzop}"
+: "${QZOP_LOCK_FILE:=/run/qzop.lock}"
+: "${QZOP_LOG_DIR:=/var/log/qzop}"
+: "${QZOP_DEBUG:=0}"
+: "${QZOP_ASSUME_YES:=0}"
+
+# Log file is only enabled by state-changing commands (backup / rollback) so
+# that `qzop --audit` stays strictly read-only.
+QZOP_LOG_FILE=""
+# 1 => suppress INFO/OK chatter on stderr (used by --json mode).
+QZOP_QUIET=0
+
+# ---------------------------------------------------------------------------
+# Colours
+# ---------------------------------------------------------------------------
+# Report colours (stdout) and log colours (stderr) are decided separately, so
+# `qzop --audit | less` gets plain text while warnings on the terminal stay
+# coloured.
+C_RESET="" C_BOLD="" C_DIM="" C_RED="" C_GREEN="" C_YELLOW="" C_BLUE="" C_CYAN="" C_MAGENTA=""
+L_RESET="" L_RED="" L_GREEN="" L_YELLOW="" L_BLUE="" L_DIM=""
+
+qz_colors_allowed() {
+	# $1 = file descriptor to test
+	[[ -z "${NO_COLOR:-}" ]] || return 1
+	[[ "${QZOP_NO_COLOR:-0}" != "1" ]] || return 1
+	[[ "${TERM:-dumb}" != "dumb" ]] || return 1
+	[[ -t "$1" ]] || return 1
+	return 0
+}
+
+qz_init_colors() {
+	C_RESET="" C_BOLD="" C_DIM="" C_RED="" C_GREEN="" C_YELLOW="" C_BLUE="" C_CYAN="" C_MAGENTA=""
+	L_RESET="" L_RED="" L_GREEN="" L_YELLOW="" L_BLUE="" L_DIM=""
+	if qz_colors_allowed 1; then
+		C_RESET=$'\e[0m' C_BOLD=$'\e[1m' C_DIM=$'\e[2m'
+		C_RED=$'\e[31m' C_GREEN=$'\e[32m' C_YELLOW=$'\e[33m'
+		C_BLUE=$'\e[34m' C_MAGENTA=$'\e[35m' C_CYAN=$'\e[36m'
+	fi
+	if qz_colors_allowed 2; then
+		L_RESET=$'\e[0m' L_RED=$'\e[31m' L_GREEN=$'\e[32m'
+		L_YELLOW=$'\e[33m' L_BLUE=$'\e[34m' L_DIM=$'\e[2m'
+	fi
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+_qz_log() {
+	local level=$1 color=$2
+	shift 2
+	local msg="$*" ts
+	printf -v ts '%(%Y-%m-%dT%H:%M:%S%z)T' -1
+	case "$level" in
+	ERROR | WARN) : ;;
+	DEBUG) [[ "$QZOP_DEBUG" == "1" ]] || return 0 ;;
+	*) [[ "$QZOP_QUIET" == "1" ]] && color="__skip__" ;;
+	esac
+	if [[ "$color" != "__skip__" ]]; then
+		printf '%s%-5s%s %s\n' "$color" "$level" "$L_RESET" "$msg" >&2
+	fi
+	if [[ -n "$QZOP_LOG_FILE" ]]; then
+		printf '%s %-5s [%s] %s\n' "$ts" "$level" "$$" "$msg" >>"$QZOP_LOG_FILE" 2>/dev/null || true
+	fi
+	return 0
+}
+log_info() { _qz_log INFO "$L_BLUE" "$@"; }
+log_ok() { _qz_log OK "$L_GREEN" "$@"; }
+log_warn() { _qz_log WARN "$L_YELLOW" "$@"; }
+log_error() { _qz_log ERROR "$L_RED" "$@"; }
+log_debug() { _qz_log DEBUG "$L_DIM" "$@"; }
+
+# die "message" [exit-code]
+die() {
+	log_error "$1"
+	exit "${2:-1}"
+}
+
+# Enable persistent logging (only for state-changing commands).
+qz_enable_file_log() {
+	if mkdir -p "$QZOP_LOG_DIR" 2>/dev/null; then
+		chmod 0750 "$QZOP_LOG_DIR" 2>/dev/null || true
+		QZOP_LOG_FILE="$QZOP_LOG_DIR/qzop.log"
+		touch "$QZOP_LOG_FILE" 2>/dev/null || QZOP_LOG_FILE=""
+	fi
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# Exit-hook registry
+# ---------------------------------------------------------------------------
+# Hooks are plain function names executed in reverse registration order.
+declare -a _QZ_EXIT_HOOKS=()
+
+qz_on_exit() { _QZ_EXIT_HOOKS+=("$1"); }
+
+QZ_EXIT_RC=0
+_qz_run_exit_hooks() {
+	local rc=$? i
+	QZ_EXIT_RC=$rc
+	for ((i = ${#_QZ_EXIT_HOOKS[@]} - 1; i >= 0; i--)); do
+		"${_QZ_EXIT_HOOKS[i]}" || true
+	done
+	return "$rc"
+}
+
+qz_install_traps() {
+	trap _qz_run_exit_hooks EXIT
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
+	trap 'exit 129' HUP
+}
+
+# ---------------------------------------------------------------------------
+# Safe command wrappers
+# ---------------------------------------------------------------------------
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# run_to SECONDS cmd [args...]  -> run with a hard timeout when available.
+run_to() {
+	local secs=$1
+	shift
+	if have timeout; then
+		timeout -k 2 "$secs" "$@"
+	else
+		"$@"
+	fi
+}
+
+# Read the first line of a file; empty output + rc 1 when unreadable.
+read_first_line() {
+	local f=$1 line=""
+	[[ -r "$f" ]] || return 1
+	IFS= read -r line <"$f" || [[ -n "$line" ]] || return 1
+	printf '%s\n' "$line"
+}
+
+# sysctl_get net.ipv4.tcp_congestion_control -> value (tabs collapsed).
+# Reads /proc/sys directly: no fork of sysctl, no stderr noise, works in LXC.
+sysctl_get() {
+	local key=$1 path val
+	path="/proc/sys/${key//.//}"
+	val=$(read_first_line "$path" 2>/dev/null) || return 1
+	val=${val//$'\t'/ }
+	printf '%s\n' "$val"
+}
+
+is_uint() { [[ "${1:-}" =~ ^[0-9]+$ ]]; }
+is_num() { [[ "${1:-}" =~ ^-?[0-9]+([.][0-9]+)?$ ]]; }
+
+# Floating point helpers (POSIX awk only: works with mawk and busybox awk).
+# fcalc PRECISION a OP b    e.g. fcalc 2 "$load" / "$cores"
+fcalc() {
+	local prec=$1 a=$2 op=$3 b=$4
+	awk -v a="$a" -v b="$b" -v op="$op" -v p="$prec" 'BEGIN {
+		if (op == "/") { r = (b + 0 == 0) ? 0 : a / b }
+		else if (op == "*") { r = a * b }
+		else if (op == "+") { r = a + b }
+		else if (op == "-") { r = a - b }
+		else { r = 0 }
+		printf "%." p "f\n", r
+	}'
+}
+# fpct part total -> percentage with 1 decimal (0 when total is 0)
+fpct() { fcalc 1 "$(fcalc 6 "${1:-0}" / "${2:-0}")" "*" 100; }
+# fcmp a OP b -> exit 0 when the comparison holds. OP in: > >= < <= ==
+fcmp() {
+	awk -v a="${1:-0}" -v b="${3:-0}" -v op="$2" 'BEGIN {
+		a += 0; b += 0
+		if (op == ">") exit !(a > b)
+		if (op == ">=") exit !(a >= b)
+		if (op == "<") exit !(a < b)
+		if (op == "<=") exit !(a <= b)
+		if (op == "==") exit !(a == b)
+		exit 1
+	}'
+}
+# Round a float to the nearest integer.
+fround() { awk -v a="${1:-0}" 'BEGIN { printf "%d\n", (a < 0 ? a - 0.5 : a + 0.5) }'; }
+
+# human_bytes 123456 -> "120.6 KiB"
+human_bytes() {
+	awk -v b="${1:-0}" 'BEGIN {
+		split("B KiB MiB GiB TiB PiB", u, " ")
+		i = 1; b += 0
+		while (b >= 1024 && i < 6) { b /= 1024; i++ }
+		if (i == 1) printf "%d %s\n", b, u[i]; else printf "%.1f %s\n", b, u[i]
+	}'
+}
+# human_rate bytes_per_second -> "1.2 MiB/s"
+human_rate() { printf '%s/s\n' "$(human_bytes "${1:-0}")"; }
+
+# Trim leading/trailing whitespace.
+trim() {
+	local s=$1
+	s="${s#"${s%%[![:space:]]*}"}"
+	s="${s%"${s##*[![:space:]]}"}"
+	printf '%s' "$s"
+}
+
+# JSON string escaping in pure bash (no jq required).
+json_escape() {
+	local s=$1
+	s=${s//\\/\\\\}
+	s=${s//\"/\\\"}
+	s=${s//$'\n'/\\n}
+	s=${s//$'\r'/\\r}
+	s=${s//$'\t'/\\t}
+	# Strip remaining control characters rather than emitting invalid JSON.
+	s=$(printf '%s' "$s" | tr -d '\000-\010\013\014\016-\037')
+	printf '"%s"' "$s"
+}
+
+# ---------------------------------------------------------------------------
+# Preconditions
+# ---------------------------------------------------------------------------
+require_bash() {
+	if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 3))); then
+		printf 'qzop requires bash >= 4.3 (found %s)\n' "$BASH_VERSION" >&2
+		exit 1
+	fi
+}
+
+is_root() { [[ "${EUID:-$(id -u)}" -eq 0 ]]; }
+
+require_root() {
+	is_root || die "this action requires root privileges (try: sudo qzop ${*:-})" 1
+}
+
+# ---------------------------------------------------------------------------
+# OS detection
+# ---------------------------------------------------------------------------
+QZOP_OS_ID="unknown" QZOP_OS_LIKE="" QZOP_OS_VERSION_ID="" QZOP_OS_PRETTY="unknown" QZOP_OS_CODENAME=""
+
+detect_os() {
+	local f=/etc/os-release line key val
+	[[ -r "$f" ]] || f=/usr/lib/os-release
+	if [[ -r "$f" ]]; then
+		while IFS= read -r line || [[ -n "$line" ]]; do
+			[[ "$line" =~ ^([A-Z_]+)=(.*)$ ]] || continue
+			key=${BASH_REMATCH[1]}
+			val=${BASH_REMATCH[2]}
+			val=${val#\"}
+			val=${val%\"}
+			val=${val#\'}
+			val=${val%\'}
+			case "$key" in
+			ID) QZOP_OS_ID=$val ;;
+			ID_LIKE) QZOP_OS_LIKE=$val ;;
+			VERSION_ID) QZOP_OS_VERSION_ID=$val ;;
+			PRETTY_NAME) QZOP_OS_PRETTY=$val ;;
+			VERSION_CODENAME) QZOP_OS_CODENAME=$val ;;
+			esac
+		done <"$f"
+	fi
+	return 0
+}
+
+os_is_supported() {
+	case "$QZOP_OS_ID" in ubuntu | debian) return 0 ;; esac
+	[[ " $QZOP_OS_LIKE " == *" debian "* || " $QZOP_OS_LIKE " == *" ubuntu "* ]]
+}
+
+has_systemd() {
+	[[ -d /run/systemd/system ]] && have systemctl
+}
+
+# ---------------------------------------------------------------------------
+# Interaction
+# ---------------------------------------------------------------------------
+# qz_confirm "Question?" -> 0 on yes. Honours QZOP_ASSUME_YES=1 (--yes).
+qz_confirm() {
+	local q=$1 ans=""
+	[[ "$QZOP_ASSUME_YES" == "1" ]] && return 0
+	if [[ ! -t 0 ]]; then
+		log_warn "non-interactive session: refusing to continue without --yes"
+		return 1
+	fi
+	read -r -p "$q [y/N] " ans || return 1
+	[[ "$ans" =~ ^([yY]|[yY][eE][sS])$ ]]
+}
+
+# ---------------------------------------------------------------------------
+# Exclusive lock (/run/qzop.lock)
+# ---------------------------------------------------------------------------
+QZOP_LOCK_FD=""
+_QZOP_LOCK_DIR=""
+
+qz_lock_acquire() {
+	local lock=$QZOP_LOCK_FILE holder=""
+	# Re-entrant: a nested call (e.g. auto-rollback inside a module run) keeps
+	# the lock this process already holds.
+	[[ -n "$QZOP_LOCK_FD" || -n "$_QZOP_LOCK_DIR" ]] && return 0
+	if have flock; then
+		# Open read-write without truncating, so a waiting process never
+		# wipes the PID written by the current holder.
+		exec {QZOP_LOCK_FD}<>"$lock" || die "cannot open lock file $lock"
+		if ! flock -n "$QZOP_LOCK_FD"; then
+			holder=$(read_first_line "$lock" 2>/dev/null || true)
+			die "another qzop instance is running (lock: $lock, pid: ${holder:-?})" 75
+		fi
+		printf '%s\n' "$$" >"$lock" 2>/dev/null || true
+	else
+		# Fallback: atomic mkdir lock with stale-PID detection.
+		_QZOP_LOCK_DIR="${lock}.d"
+		if ! mkdir "$_QZOP_LOCK_DIR" 2>/dev/null; then
+			holder=$(read_first_line "$_QZOP_LOCK_DIR/pid" 2>/dev/null || true)
+			if [[ -n "$holder" ]] && ! kill -0 "$holder" 2>/dev/null; then
+				log_warn "removing stale lock left by pid $holder"
+				rm -rf -- "$_QZOP_LOCK_DIR"
+				mkdir "$_QZOP_LOCK_DIR" || die "cannot create lock $_QZOP_LOCK_DIR"
+			else
+				die "another qzop instance is running (lock: $_QZOP_LOCK_DIR, pid: ${holder:-?})" 75
+			fi
+		fi
+		printf '%s\n' "$$" >"$_QZOP_LOCK_DIR/pid"
+	fi
+	qz_on_exit qz_lock_release
+	log_debug "lock acquired ($lock)"
+}
+
+qz_lock_release() {
+	if [[ -n "$QZOP_LOCK_FD" ]]; then
+		flock -u "$QZOP_LOCK_FD" 2>/dev/null || true
+		exec {QZOP_LOCK_FD}>&- 2>/dev/null || true
+		QZOP_LOCK_FD=""
+	fi
+	if [[ -n "$_QZOP_LOCK_DIR" && -d "$_QZOP_LOCK_DIR" ]]; then
+		rm -rf -- "$_QZOP_LOCK_DIR"
+		_QZOP_LOCK_DIR=""
+	fi
+	return 0
+}

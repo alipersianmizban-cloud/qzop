@@ -1,0 +1,949 @@
+#!/usr/bin/env bash
+# shellcheck shell=bash
+# shellcheck disable=SC2034  # globals defined here are consumed by other modules
+#
+# qzop :: lib/backup.sh
+# ---------------------------------------------------------------------------
+# Atomic snapshot & rollback engine.
+#
+# Snapshot layout  (/var/backups/qzop/<YYYYmmdd-HHMMSS>/, mode 0700):
+#   meta.env        key=value metadata; COMPLETE=1 is written last
+#   manifest.tsv    one entry per captured path (machine format, no deps)
+#   manifest.json   same content as JSON (for humans / tooling)
+#   roots.tsv       the capture roots (re-used for pre-rollback snapshots)
+#   SHA256SUMS      checksums of every stored file (integrity check)
+#   files/<abs>     copies of files/symlinks (owner, mode, mtime preserved)
+#   sysctl/runtime.conf   live sysctl values (net.*, vm.*, fs.* whitelist)
+#   state/services.txt    active/enabled state of related units (info)
+#
+# Atomicity: the snapshot is assembled in a hidden ".staging-*" directory on
+# the same filesystem and published with a single rename(2). A crash leaves
+# only a staging dir that is ignored and cleaned up on the next run.
+#
+# manifest.tsv columns (TAB separated):
+#   kind  path  stored  sha256  mode  owner  size  svc  extra
+#   kind := file | symlink | dir | absent | sqlite | sysctl
+#   svc  := systemd unit to try-restart when this path is restored ("-")
+#   extra:= symlink target, sqlite integrity result, ... ("-")
+#
+# MODULE CONTRACT (Phases 2-5):
+#   * call `backup_create "<phase>:<reason>" [extra roots...]` before any change
+#   * only edit files that are inside a capture root
+#   * any NEW file a module creates must contain "qzop" in its basename;
+#     rollback removes such files, and never removes files it didn't create
+# ---------------------------------------------------------------------------
+
+[[ -n "${_QZOP_BACKUP_LOADED:-}" ]] && return 0
+_QZOP_BACKUP_LOADED=1
+
+: "${QZOP_BACKUP_KEEP:=15}"
+QZOP_LAST_SNAPSHOT=""
+QZOP_BK_PROTECT=""   # snapshot id that pruning must never delete (rollback source)
+
+# Capture roots common to every snapshot. Missing paths are recorded as
+# "absent" so that a later qzop-created file at that path can be rolled back.
+QZOP_BACKUP_DEFAULT_PATHS=(
+	/etc/sysctl.conf
+	/etc/sysctl.d
+	/etc/resolv.conf
+	/etc/systemd/resolved.conf
+	/etc/systemd/resolved.conf.d
+	/etc/dnsmasq.conf
+	/etc/dnsmasq.d
+	/etc/default/dnsmasq
+	/etc/systemd/journald.conf
+	/etc/systemd/journald.conf.d
+	/etc/security/limits.conf
+	/etc/security/limits.d
+	/etc/systemd/system.conf
+	/etc/systemd/system.conf.d
+	/etc/modules-load.d
+	/etc/logrotate.d
+	/etc/fstab
+)
+
+# sysctl runtime capture: prefixes kept / keys never restored.
+_QZ_SYSCTL_KEEP_RE='^(net\.core\.|net\.ipv4\.|net\.ipv6\.|net\.netfilter\.|vm\.|fs\.file-max|fs\.nr_open|fs\.inotify\.)'
+_QZ_SYSCTL_SKIP_RE='(drop_caches|compact_memory|stat_refresh|\.route\.flush|stable_secret|_key$|nf_conntrack_count|\.conf\.[^.]+\.mtu$|base_reachable_time$|^vm\.nr_hugepages)'
+
+_bk_staging=""
+
+_bk_cleanup_staging() {
+	if [[ -n "$_bk_staging" && -d "$_bk_staging" && "$_bk_staging" == "$QZOP_BACKUP_ROOT"/.staging-* ]]; then
+		rm -rf -- "$_bk_staging"
+	fi
+	_bk_staging=""
+	return 0
+}
+
+_bk_valid_id() { [[ "$1" =~ ^[0-9]{8}-[0-9]{6}(-[0-9]+)?$ ]]; }
+
+_bk_init_root() {
+	if [[ ! -d "$QZOP_BACKUP_ROOT" ]]; then
+		mkdir -p -- "$QZOP_BACKUP_ROOT" || die "cannot create $QZOP_BACKUP_ROOT"
+	fi
+	# Snapshots contain x-ui.db (panel credentials) and backhaul tokens.
+	chmod 0700 -- "$QZOP_BACKUP_ROOT"
+	# Leftovers from interrupted runs (only when nobody else holds the lock).
+	local d
+	for d in "$QZOP_BACKUP_ROOT"/.staging-*; do
+		[[ -d "$d" ]] || continue
+		log_warn "removing interrupted staging directory $d"
+		rm -rf -- "$d"
+	done
+	return 0
+}
+
+_bk_stat() { stat -c '%a %u:%g %s' -- "$1" 2>/dev/null || echo "- - 0"; }
+_bk_sha() { sha256sum -- "$1" 2>/dev/null | awk '{print $1}'; }
+
+# _bk_entry kind path stored sha mode owner size svc extra
+_bk_entry() {
+	local IFS=$'\t'
+	printf '%s\n' "$*" >>"$_bk_staging/manifest.tsv"
+}
+
+_bk_path_ok() {
+	if [[ "$1" == *$'\t'* || "$1" == *$'\n'* ]]; then
+		log_warn "skipping path with TAB/newline: $(printf '%q' "$1")"
+		return 1
+	fi
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# Root discovery: default set + x-ui + every backhaul unit/config/drop-in.
+# Output lines: "<kind>\t<path>\t<svc>" with kind = auto | sqlite
+# ---------------------------------------------------------------------------
+bk_collect_roots() {
+	local p
+	for p in "${QZOP_BACKUP_DEFAULT_PATHS[@]}"; do
+		printf 'auto\t%s\t-\n' "$p"
+	done
+	# 3x-ui
+	printf 'sqlite\t%s\tx-ui.service\n' "/etc/x-ui/x-ui.db"
+	printf 'auto\t%s\tx-ui.service\n' "/usr/local/x-ui/bin/config.json"
+	local frag=""
+	if has_systemd; then
+		frag=$(run_to 5 systemctl show x-ui.service -p FragmentPath --value 2>/dev/null || true)
+	fi
+	[[ -n "$frag" ]] || frag=/etc/systemd/system/x-ui.service
+	printf 'auto\t%s\tx-ui.service\n' "$frag"
+	printf 'auto\t%s\tx-ui.service\n' "/etc/systemd/system/x-ui.service.d"
+
+	# Backhaul: reuse the profiler's discovery (read-only).
+	mx_proc_scan
+	mapfile -t BH_PIDS < <(mx_find_pids '^[Bb]ackhaul')
+	BH_IDS=()
+	BH=()
+	discover_backhaul
+	local id unit
+	for id in "${BH_IDS[@]}"; do
+		unit=${BH[$id/unit]:-}
+		if [[ "$unit" == *.service ]]; then
+			[[ -n "${BH[$id/fragment]:-}" ]] && printf 'auto\t%s\t%s\n' "${BH[$id/fragment]}" "$unit"
+			printf 'auto\t%s\t%s\n' "/etc/systemd/system/$unit.d" "$unit"
+		else
+			unit="-"
+		fi
+		[[ -n "${BH[$id/config]:-}" ]] && printf 'auto\t%s\t%s\n' "${BH[$id/config]}" "$unit"
+	done
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# Capture
+# ---------------------------------------------------------------------------
+_bk_capture_file() {
+	local src=$1 svc=$2 rel dest mode owner size sha sha_src target
+	rel="files$src"
+	dest="$_bk_staging/$rel"
+	mkdir -p -- "${dest%/*}"
+	read -r mode owner size <<<"$(_bk_stat "$src")"
+	if [[ -L "$src" ]]; then
+		target=$(readlink -- "$src")
+		cp -a -- "$src" "$dest"
+		_bk_entry symlink "$src" "$rel" - "$mode" "$owner" 0 "$svc" "$target"
+		return 0
+	fi
+	local try
+	for try in 1 2; do
+		cp -a -- "$src" "$dest" || die "copy failed: $src"
+		sha=$(_bk_sha "$dest")
+		sha_src=$(_bk_sha "$src")
+		[[ "$sha" == "$sha_src" ]] && break
+		log_warn "$src changed while copying (attempt $try), retrying"
+	done
+	_bk_entry file "$src" "$rel" "$sha" "$mode" "$owner" "$size" "$svc" -
+}
+
+_bk_capture_dir() {
+	local root=$1 svc=$2 p mode owner size
+	while IFS= read -r -d '' p; do
+		_bk_path_ok "$p" || continue
+		if [[ -d "$p" && ! -L "$p" ]]; then
+			read -r mode owner size <<<"$(_bk_stat "$p")"
+			_bk_entry dir "$p" - - "$mode" "$owner" 0 "$svc" -
+		elif [[ -f "$p" || -L "$p" ]]; then
+			_bk_capture_file "$p" "$svc"
+		fi
+	done < <(find "$root" -xdev \( -type d -o -type f -o -type l \) -print0 2>/dev/null | sort -z)
+	return 0
+}
+
+# Consistent copy of a live SQLite DB (x-ui keeps it open).
+_bk_capture_sqlite() {
+	local src=$1 svc=$2 rel dest mode owner size sha check="unchecked" method=""
+	rel="files$src"
+	dest="$_bk_staging/$rel"
+	mkdir -p -- "${dest%/*}"
+	read -r mode owner size <<<"$(_bk_stat "$src")"
+	if have python3 && python3 -I - "$src" "$dest" 2>/dev/null <<'PY'; then
+import sqlite3, sys, urllib.parse
+src = sqlite3.connect("file:" + urllib.parse.quote(sys.argv[1]) + "?mode=ro", uri=True, timeout=15)
+dst = sqlite3.connect(sys.argv[2])
+src.backup(dst)
+dst.close()
+src.close()
+PY
+		method="python-backup-api"
+	elif have sqlite3 && run_to 30 sqlite3 "$src" ".backup '${dest//\'/\'\'}'" 2>/dev/null; then
+		method="sqlite3-backup"
+	else
+		# Last resort: raw copy including WAL/SHM so the copy is recoverable.
+		cp -a -- "$src" "$dest"
+		[[ -f "$src-wal" ]] && cp -a -- "$src-wal" "$dest-wal"
+		[[ -f "$src-shm" ]] && cp -a -- "$src-shm" "$dest-shm"
+		method="raw-copy"
+		log_warn "no python3/sqlite3: x-ui.db copied raw (consistent only if x-ui was idle)"
+	fi
+	chmod "$mode" -- "$dest" 2>/dev/null || true
+	chown "$owner" -- "$dest" 2>/dev/null || true
+	if [[ "$method" != raw-copy ]] && have python3; then
+		check=$(python3 -I - "$dest" 2>/dev/null <<'PY' || echo "error"
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+print(c.execute("PRAGMA quick_check").fetchone()[0])
+PY
+)
+	fi
+	[[ "$check" == "ok" || "$check" == "unchecked" ]] || log_warn "x-ui.db backup quick_check: $check"
+	sha=$(_bk_sha "$dest")
+	_bk_entry sqlite "$src" "$rel" "$sha" "$mode" "$owner" "$size" "$svc" "$method:${check// /_}"
+}
+
+# Print "key = value" for whitelisted, restorable sysctl keys.
+_bk_sysctl_dump() {
+	sysctl -a 2>/dev/null | awk -v keep="$_QZ_SYSCTL_KEEP_RE" -v skip="$_QZ_SYSCTL_SKIP_RE" '
+		{ k = $1; if (k ~ keep && k !~ skip) print }' || true
+}
+
+_bk_capture_sysctl() {
+	have sysctl || {
+		log_warn "sysctl not found: runtime kernel state not captured"
+		return 0
+	}
+	mkdir -p -- "$_bk_staging/sysctl"
+	_bk_sysctl_dump >"$_bk_staging/sysctl/runtime.conf"
+	local n
+	n=$(wc -l <"$_bk_staging/sysctl/runtime.conf")
+	_bk_entry sysctl "(runtime)" sysctl/runtime.conf "$(_bk_sha "$_bk_staging/sysctl/runtime.conf")" - - 0 - "keys=$n"
+}
+
+_bk_capture_services() {
+	mkdir -p -- "$_bk_staging/state"
+	has_systemd || {
+		echo "systemd not running" >"$_bk_staging/state/services.txt"
+		return 0
+	}
+	local u
+	local -a units=(x-ui.service dnsmasq.service systemd-resolved.service systemd-journald.service)
+	mapfile -t -O "${#units[@]}" units < <(awk -F'\t' '$8 ~ /\.service$/ {print $8}' "$_bk_staging/manifest.tsv" | sort -u)
+	{
+		for u in "${units[@]}"; do
+			printf '%s\t%s\t%s\n' "$u" "$(run_to 5 systemctl is-active "$u" 2>/dev/null || true)" \
+				"$(run_to 5 systemctl is-enabled "$u" 2>/dev/null || true)"
+		done
+	} | sort -u >"$_bk_staging/state/services.txt"
+}
+
+_bk_write_json() {
+	local kind path stored sha mode owner size svc extra first=1
+	{
+		printf '{\n  "snapshot": %s,\n  "entries": [\n' "$(json_escape "$1")"
+		while IFS=$'\t' read -r kind path stored sha mode owner size svc extra; do
+			((first)) || printf ',\n'
+			first=0
+			printf '    {"kind":%s,"path":%s,"stored":%s,"sha256":%s,"mode":%s,"owner":%s,"size":%s,"service":%s,"extra":%s}' \
+				"$(json_escape "$kind")" "$(json_escape "$path")" "$(json_escape "$stored")" "$(json_escape "$sha")" \
+				"$(json_escape "$mode")" "$(json_escape "$owner")" "${size:-0}" "$(json_escape "$svc")" "$(json_escape "$extra")"
+		done <"$_bk_staging/manifest.tsv"
+		printf '\n  ]\n}\n'
+	} >"$_bk_staging/manifest.json"
+}
+
+# KEY="value" with shell-active characters neutralised (file stays sourceable).
+_bk_meta_line() {
+	local v=$2
+	v=${v//[$'\n\r\t"$`\\']/ }
+	printf '%s="%s"\n' "$1" "$v"
+}
+
+_bk_new_id() {
+	local base id n=0
+	printf -v base '%(%Y%m%d-%H%M%S)T' -1
+	id=$base
+	while [[ -e "$QZOP_BACKUP_ROOT/$id" ]]; do
+		n=$((n + 1))
+		id="$base-$n"
+	done
+	printf '%s\n' "$id"
+}
+
+# Free-space guard: need (sum of root sizes)*1.2 + 16 MiB.
+_bk_check_space() {
+	local -a paths=("$@")
+	local need avail existing=()
+	local p
+	for p in "${paths[@]}"; do [[ -e "$p" ]] && existing+=("$p"); done
+	need=0
+	if ((${#existing[@]})); then
+		need=$(du -scb -- "${existing[@]}" 2>/dev/null | awk 'END {print $1}' || echo 0)
+	fi
+	need=$((need * 12 / 10 + 16 * 1024 * 1024))
+	avail=$(df -P -B1 -- "$QZOP_BACKUP_ROOT" 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)
+	if is_uint "$avail" && ((avail < need)); then
+		die "not enough free space in $QZOP_BACKUP_ROOT: need $(human_bytes "$need"), have $(human_bytes "$avail")"
+	fi
+	return 0
+}
+
+# backup_create "reason" [ROOTS_FILE]
+#   ROOTS_FILE (optional): a roots.tsv to replay instead of discovery.
+# Sets QZOP_LAST_SNAPSHOT and prints the snapshot id on stdout.
+backup_create() {
+	local reason=${1:-manual} roots_file=${2:-} id final kind path svc
+	require_root backup
+	_bk_init_root
+	id=$(_bk_new_id)
+	final="$QZOP_BACKUP_ROOT/$id"
+	_bk_staging="$QZOP_BACKUP_ROOT/.staging-$id-$$"
+	qz_on_exit _bk_cleanup_staging
+	mkdir -m 0700 -- "$_bk_staging"
+	: >"$_bk_staging/manifest.tsv"
+
+	local roots
+	if [[ -n "$roots_file" ]]; then
+		roots=$(cat -- "$roots_file")
+	else
+		roots=$(bk_collect_roots)
+	fi
+	# de-duplicate roots, keep first occurrence
+	roots=$(awk -F'\t' '!seen[$2]++' <<<"$roots")
+	printf '%s\n' "$roots" >"$_bk_staging/roots.tsv"
+
+	local -a rootpaths=()
+	while IFS=$'\t' read -r kind path svc; do [[ -n "$path" ]] && rootpaths+=("$path"); done <<<"$roots"
+	_bk_check_space "${rootpaths[@]}"
+
+	log_info "creating snapshot $id ($reason)"
+	while IFS=$'\t' read -r kind path svc; do
+		[[ -n "$path" ]] || continue
+		_bk_path_ok "$path" || continue
+		[[ "$path" == /* ]] || {
+			log_warn "skipping non-absolute root: $path"
+			continue
+		}
+		if [[ ! -e "$path" && ! -L "$path" ]]; then
+			_bk_entry absent "$path" - - - - 0 "${svc:--}" -
+		elif [[ "$kind" == sqlite && -f "$path" ]]; then
+			_bk_capture_sqlite "$path" "${svc:--}"
+		elif [[ -d "$path" && ! -L "$path" ]]; then
+			_bk_capture_dir "$path" "${svc:--}"
+		else
+			_bk_capture_file "$path" "${svc:--}"
+		fi
+	done <<<"$roots"
+	_bk_capture_sysctl
+	_bk_capture_services
+	_bk_write_json "$id"
+
+	# Integrity list over all stored payloads.
+	(cd -- "$_bk_staging" && { find files sysctl -type f -print0 2>/dev/null || true; } | sort -z | xargs -0 -r sha256sum --) >"$_bk_staging/SHA256SUMS" ||
+		die "failed to checksum snapshot payload"
+
+	local entries
+	entries=$(wc -l <"$_bk_staging/manifest.tsv")
+	{
+		_bk_meta_line SNAPSHOT_ID "$id"
+		_bk_meta_line CREATED_AT "$(date -Is)"
+		_bk_meta_line HOSTNAME "$(hostname 2>/dev/null || echo unknown)"
+		_bk_meta_line KERNEL "$(uname -r)"
+		_bk_meta_line QZOP_VERSION "$QZOP_VERSION"
+		_bk_meta_line REASON "$reason"
+		_bk_meta_line ENTRIES "$entries"
+		printf 'COMPLETE=1\n'
+	} >"$_bk_staging/meta.env"
+	sync -f "$_bk_staging/meta.env" 2>/dev/null || sync
+
+	# Atomic publish.
+	mv -T -- "$_bk_staging" "$final" || die "failed to publish snapshot $final"
+	_bk_staging=""
+	QZOP_LAST_SNAPSHOT=$id
+	printf '%s\t%s\tcreated\t%s\n' "$(date -Is)" "$id" "$reason" >>"$QZOP_BACKUP_ROOT/history.log"
+	log_ok "snapshot $id published ($entries entries, $(du -sh -- "$final" 2>/dev/null | awk '{print $1}'))"
+	_bk_prune
+	printf '%s\n' "$id"
+}
+
+# Keep the newest QZOP_BACKUP_KEEP complete snapshots.
+_bk_prune() {
+	local -a all=()
+	local id n
+	mapfile -t all < <(bk_list_ids)
+	n=${#all[@]}
+	is_uint "$QZOP_BACKUP_KEEP" || return 0
+	((n > QZOP_BACKUP_KEEP)) || return 0
+	local i
+	for ((i = 0; i < n - QZOP_BACKUP_KEEP; i++)); do
+		id=${all[i]}
+		[[ "$id" == "$QZOP_LAST_SNAPSHOT" || "$id" == "$QZOP_BK_PROTECT" ]] && continue
+		_bk_valid_id "$id" || continue
+		log_info "pruning old snapshot $id (keep=$QZOP_BACKUP_KEEP)"
+		rm -rf -- "${QZOP_BACKUP_ROOT:?}/$id"
+		printf '%s\t%s\tpruned\t-\n' "$(date -Is)" "$id" >>"$QZOP_BACKUP_ROOT/history.log"
+	done
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# Listing / resolution
+# ---------------------------------------------------------------------------
+# Complete snapshot ids, oldest first.
+bk_list_ids() {
+	local d id
+	[[ -d "$QZOP_BACKUP_ROOT" ]] || return 0
+	for d in "$QZOP_BACKUP_ROOT"/*/; do
+		d=${d%/}
+		id=${d##*/}
+		_bk_valid_id "$id" || continue
+		grep -qx 'COMPLETE=1' "$d/meta.env" 2>/dev/null || continue
+		printf '%s\n' "$id"
+	done | sort
+}
+
+# Read one key from a snapshot's meta.env without sourcing it.
+bk_meta() {
+	local id=$1 key=$2 line val
+	while IFS= read -r line; do
+		[[ "$line" == "$key="* ]] || continue
+		val=${line#*=}
+		val=${val#\"}
+		val=${val%\"}
+		printf '%s\n' "$val"
+		return 0
+	done <"$QZOP_BACKUP_ROOT/$id/meta.env"
+	return 1
+}
+
+backup_list() {
+	local -a ids=()
+	mapfile -t ids < <(bk_list_ids)
+	if ((${#ids[@]} == 0)); then
+		log_info "no snapshots in $QZOP_BACKUP_ROOT"
+		return 0
+	fi
+	printf '%s%-20s %-26s %7s %8s  %s%s\n' "$C_BOLD" "SNAPSHOT" "CREATED" "ENTRIES" "SIZE" "REASON" "$C_RESET"
+	local id
+	for id in "${ids[@]}"; do
+		printf '%-20s %-26s %7s %8s  %s\n' "$id" "$(bk_meta "$id" CREATED_AT || echo '?')" \
+			"$(bk_meta "$id" ENTRIES || echo '?')" "$(du -sh -- "$QZOP_BACKUP_ROOT/$id" 2>/dev/null | awk '{print $1}')" \
+			"$(bk_meta "$id" REASON || echo '?')"
+	done
+	printf '\n%slatest = newest non-"pre-rollback" snapshot; undo = newest pre-rollback snapshot%s\n' "$C_DIM" "$C_RESET"
+}
+
+# bk_resolve latest|undo|<id>|<unique prefix>  -> id
+bk_resolve() {
+	local spec=${1:-latest} id reason
+	local -a ids=() matches=()
+	mapfile -t ids < <(bk_list_ids)
+	((${#ids[@]})) || die "no complete snapshots found in $QZOP_BACKUP_ROOT"
+	case "$spec" in
+	latest | undo)
+		local i
+		for ((i = ${#ids[@]} - 1; i >= 0; i--)); do
+			reason=$(bk_meta "${ids[i]}" REASON || true)
+			if [[ "$spec" == latest && "$reason" != pre-rollback* ]] ||
+				[[ "$spec" == undo && "$reason" == pre-rollback* ]]; then
+				printf '%s\n' "${ids[i]}"
+				return 0
+			fi
+		done
+		die "no snapshot matches '$spec'"
+		;;
+	esac
+	for id in "${ids[@]}"; do
+		[[ "$id" == "$spec" ]] && {
+			printf '%s\n' "$id"
+			return 0
+		}
+		[[ "$id" == "$spec"* ]] && matches+=("$id")
+	done
+	((${#matches[@]} == 1)) && {
+		printf '%s\n' "${matches[0]}"
+		return 0
+	}
+	((${#matches[@]} > 1)) && die "snapshot prefix '$spec' is ambiguous: ${matches[*]}"
+	die "snapshot '$spec' not found (see: qzop --list-backups)"
+}
+
+# ---------------------------------------------------------------------------
+# Rollback
+# ---------------------------------------------------------------------------
+declare -ga RB_ACT=() RB_PATH=() RB_SRC=() RB_MODE=() RB_OWNER=() RB_SVC=() RB_EXTRA=()
+declare -ga RB_SYSCTL_KEYS=() RB_SYSCTL_VALS=()
+declare -gA RB_RESTART=()
+RB_DAEMON_RELOAD=0
+RB_XUI_DB=0
+
+_rb_add() { # act path src mode owner svc extra
+	RB_ACT+=("$1")
+	RB_PATH+=("$2")
+	RB_SRC+=("$3")
+	RB_MODE+=("$4")
+	RB_OWNER+=("$5")
+	RB_SVC+=("$6")
+	RB_EXTRA+=("$7")
+}
+
+_rb_is_qzop_file() { [[ "${1##*/}" == *[Qq][Zz][Oo][Pp]* ]]; }
+
+# Service implied by a path (besides the manifest's svc column).
+_rb_implied_service() {
+	case "$1" in
+	/etc/systemd/resolved.conf*) echo systemd-resolved.service ;;
+	/etc/dnsmasq* | /etc/default/dnsmasq) echo dnsmasq.service ;;
+	/etc/systemd/journald.conf*) echo systemd-journald.service ;;
+	*) echo "" ;;
+	esac
+}
+
+_rb_note_change() { # path svc
+	local p=$1 svc=$2 imp
+	case "$p" in
+	/etc/systemd/system/* | /lib/systemd/system/* | /usr/lib/systemd/system/* | *.service) RB_DAEMON_RELOAD=1 ;;
+	esac
+	[[ -n "$svc" && "$svc" != "-" ]] && RB_RESTART[$svc]=1
+	imp=$(_rb_implied_service "$p")
+	[[ -n "$imp" ]] && RB_RESTART[$imp]=1
+	return 0
+}
+
+_rb_sysctl_path() {
+	# sysctl keys use "." as separator and "/" for dots inside names
+	local k=${1//\//$'\x01'}
+	k=${k//.//}
+	printf '/proc/sys/%s\n' "${k//$'\x01'/.}"
+}
+
+_rb_plan() {
+	local snap=$1 dir="$QZOP_BACKUP_ROOT/$1"
+	local kind path stored sha mode owner size svc extra cur_sha cur_mode cur_owner _sz
+	local -A in_manifest=()
+	RB_ACT=() RB_PATH=() RB_SRC=() RB_MODE=() RB_OWNER=() RB_SVC=() RB_EXTRA=()
+	RB_RESTART=() RB_DAEMON_RELOAD=0 RB_XUI_DB=0
+
+	while IFS=$'\t' read -r kind path stored sha mode owner size svc extra; do
+		in_manifest[$path]=1
+	done <"$dir/manifest.tsv"
+
+	while IFS=$'\t' read -r kind path stored sha mode owner size svc extra; do
+		case "$kind" in
+		file | sqlite)
+			local need_restore=0
+			if [[ -L "$path" || ! -f "$path" ]]; then
+				need_restore=1
+			else
+				cur_sha=$(_bk_sha "$path")
+				read -r cur_mode cur_owner _sz <<<"$(_bk_stat "$path")"
+				if [[ "$cur_sha" != "$sha" ]]; then
+					need_restore=1
+				elif [[ "$cur_mode" != "$mode" || "$cur_owner" != "$owner" ]]; then
+					_rb_add perms "$path" - "$mode" "$owner" "$svc" "$kind"
+				fi
+			fi
+			if ((need_restore)); then
+				_rb_add restore "$path" "$dir/$stored" "$mode" "$owner" "$svc" "$kind"
+				_rb_note_change "$path" "$svc"
+				[[ "$kind" == sqlite ]] && RB_XUI_DB=1
+			fi
+			;;
+		symlink)
+			if [[ ! -L "$path" || "$(readlink -- "$path")" != "$extra" ]]; then
+				_rb_add relink "$path" "$extra" "$mode" "$owner" "$svc" symlink
+				_rb_note_change "$path" "$svc"
+			fi
+			;;
+		dir)
+			if [[ ! -d "$path" || -L "$path" ]]; then
+				_rb_add mkdir "$path" - "$mode" "$owner" "$svc" dir
+			fi
+			# Children created after the snapshot: remove only qzop-created ones.
+			if [[ -d "$path" && ! -L "$path" ]]; then
+				local child
+				while IFS= read -r -d '' child; do
+					[[ -n "${in_manifest[$child]:-}" ]] && continue
+					if _rb_is_qzop_file "$child"; then
+						_rb_add remove "$child" - - - "$svc" "created-after-snapshot"
+						_rb_note_change "$child" "$svc"
+					else
+						_rb_add keep "$child" - - - - "untracked, not created by qzop"
+					fi
+				done < <(find "$path" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+			fi
+			;;
+		absent)
+			if [[ -e "$path" || -L "$path" ]]; then
+				if [[ -d "$path" && ! -L "$path" ]]; then
+					local child
+					while IFS= read -r -d '' child; do
+						if _rb_is_qzop_file "$child"; then
+							_rb_add remove "$child" - - - "$svc" "created-after-snapshot"
+							_rb_note_change "$child" "$svc"
+						fi
+					done < <(find "$path" -mindepth 1 -print0 2>/dev/null)
+					_rb_add rmdir-if-empty "$path" - - - "$svc" "did-not-exist"
+				elif _rb_is_qzop_file "$path"; then
+					_rb_add remove "$path" - - - "$svc" "did-not-exist"
+					_rb_note_change "$path" "$svc"
+				else
+					_rb_add keep "$path" - - - - "did not exist at snapshot; not created by qzop"
+				fi
+			fi
+			;;
+		sysctl)
+			_rb_plan_sysctl "$dir/$stored"
+			;;
+		esac
+	done <"$dir/manifest.tsv"
+	return 0
+}
+
+_rb_plan_sysctl() {
+	local file=$1 line key val cur p
+	RB_SYSCTL_KEYS=() RB_SYSCTL_VALS=()
+	[[ -r "$file" ]] || return 0
+	local -A now=()
+	while IFS= read -r line; do
+		key=${line%% = *}
+		now[$key]=${line#* = }
+	done < <(_bk_sysctl_dump)
+	while IFS= read -r line; do
+		[[ "$line" == *" = "* ]] || continue
+		key=${line%% = *}
+		val=${line#* = }
+		[[ -n "${now[$key]+x}" ]] || continue # key no longer exists (iface gone)
+		cur=${now[$key]}
+		# normalise whitespace (tabs vs spaces)
+		[[ "$(tr -s '[:space:]' ' ' <<<"$cur")" == "$(tr -s '[:space:]' ' ' <<<"$val")" ]] && continue
+		p=$(_rb_sysctl_path "$key")
+		[[ -w "$p" ]] || continue
+		RB_SYSCTL_KEYS+=("$key")
+		RB_SYSCTL_VALS+=("$val")
+	done <"$file"
+	return 0
+}
+
+_rb_print_plan() {
+	local snap=$1 i n=${#RB_ACT[@]} changes=0
+	printf '\n%sRollback plan: %s%s  (%s, reason: %s)\n' "$C_BOLD" "$snap" "$C_RESET" \
+		"$(bk_meta "$snap" CREATED_AT || echo '?')" "$(bk_meta "$snap" REASON || echo '?')"
+	for ((i = 0; i < n; i++)); do
+		case "${RB_ACT[i]}" in
+		keep) printf '  %s%-15s %s  (%s)%s\n' "$C_DIM" "keep" "${RB_PATH[i]}" "${RB_EXTRA[i]}" "$C_RESET" ;;
+		*)
+			changes=$((changes + 1))
+			printf '  %s%-15s%s %s' "$C_YELLOW" "${RB_ACT[i]}" "$C_RESET" "${RB_PATH[i]}"
+			[[ "${RB_ACT[i]}" == relink ]] && printf ' %s %s' "->" "${RB_SRC[i]}"
+			[[ "${RB_EXTRA[i]}" == sqlite ]] && printf '  %s(x-ui will be stopped/started)%s' "$C_RED" "$C_RESET"
+			printf '\n'
+			;;
+		esac
+	done
+	if ((${#RB_SYSCTL_KEYS[@]})); then
+		changes=$((changes + 1))
+		printf '  %s%-15s%s %d runtime key(s) differ:\n' "$C_YELLOW" "sysctl" "$C_RESET" "${#RB_SYSCTL_KEYS[@]}"
+		for ((i = 0; i < ${#RB_SYSCTL_KEYS[@]} && i < 15; i++)); do
+			printf '      %s: %s -> %s\n' "${RB_SYSCTL_KEYS[i]}" \
+				"$(sysctl_get "${RB_SYSCTL_KEYS[i]}" 2>/dev/null || echo '?')" "${RB_SYSCTL_VALS[i]//$'\t'/ }"
+		done
+		((${#RB_SYSCTL_KEYS[@]} > 15)) && printf '      ... and %d more\n' "$((${#RB_SYSCTL_KEYS[@]} - 15))"
+	fi
+	((RB_DAEMON_RELOAD)) && printf '  %s%-15s%s systemctl daemon-reload\n' "$C_YELLOW" "systemd" "$C_RESET"
+	local s
+	for s in "${!RB_RESTART[@]}"; do
+		printf '  %s%-15s%s %s (only if currently running)\n' "$C_YELLOW" "try-restart" "$C_RESET" "$s"
+	done
+	if ((changes == 0)); then
+		printf '  %sNothing to do: current state already matches the snapshot.%s\n' "$C_GREEN" "$C_RESET"
+	fi
+	printf '  %sNever touched: sshd, firewall rules, network interfaces, packages.%s\n' "$C_DIM" "$C_RESET"
+	return 0
+}
+
+_rb_print_diffs() {
+	local i
+	have diff || return 0
+	for ((i = 0; i < ${#RB_ACT[@]}; i++)); do
+		[[ "${RB_ACT[i]}" == restore && "${RB_EXTRA[i]}" == file && -f "${RB_PATH[i]}" ]] || continue
+		printf '\n%s--- diff (current -> snapshot): %s%s\n' "$C_BOLD" "${RB_PATH[i]}" "$C_RESET"
+		diff -u -- "${RB_PATH[i]}" "${RB_SRC[i]}" 2>/dev/null | head -n 60 || true
+	done
+	return 0
+}
+
+_rb_verify_snapshot() {
+	local snap=$1 dir="$QZOP_BACKUP_ROOT/$1"
+	grep -qx 'COMPLETE=1' "$dir/meta.env" 2>/dev/null || die "snapshot $snap is incomplete"
+	if [[ -s "$dir/SHA256SUMS" ]]; then
+		(cd -- "$dir" && sha256sum --quiet -c SHA256SUMS) >/dev/null 2>&1 ||
+			die "snapshot $snap failed integrity check (SHA256SUMS mismatch): refusing to restore"
+	fi
+	log_ok "snapshot $snap integrity verified"
+}
+
+# Atomic file restore: copy next to the target, then rename over it.
+_rb_restore_file() {
+	local path=$1 src=$2 mode=$3 owner=$4 parent tmp
+	parent=${path%/*}
+	[[ -n "$parent" ]] || parent=/
+	mkdir -p -- "$parent"
+	tmp="$parent/.qzop-restore.$$.${path##*/}"
+	cp -a -- "$src" "$tmp"
+	if [[ "$mode" != "-" ]]; then chmod "$mode" -- "$tmp" 2>/dev/null || true; fi
+	if [[ "$owner" != "-" ]]; then chown "$owner" -- "$tmp" 2>/dev/null || true; fi
+	if [[ -d "$path" && ! -L "$path" ]]; then
+		rm -rf -- "$path"
+	fi
+	mv -fT -- "$tmp" "$path"
+}
+
+_rb_relink() {
+	local path=$1 target=$2 tmp
+	tmp="${path%/*}/.qzop-restore.$$.${path##*/}"
+	mkdir -p -- "${path%/*}"
+	ln -sfn -- "$target" "$tmp"
+	if [[ -d "$path" && ! -L "$path" ]]; then rm -rf -- "$path"; fi
+	mv -fT -- "$tmp" "$path"
+}
+
+_rb_svc_active() { has_systemd && run_to 10 systemctl is-active --quiet "$1" 2>/dev/null; }
+
+rollback_usage() {
+	cat <<EOF
+Usage: qzop --rollback [latest|undo|SNAPSHOT_ID|PREFIX] [--dry-run] [--diff] [--yes] [--no-restart]
+
+  latest        newest snapshot that is not a pre-rollback safety snapshot (default)
+  undo          newest pre-rollback snapshot (reverts the last rollback)
+  --dry-run     show the plan only, change nothing
+  --diff        with --dry-run: show unified diffs of text files
+  --yes         do not ask for confirmation
+  --no-restart  do not try-restart services (x-ui is still stopped/started
+                around an x-ui.db restore, which is required for DB safety)
+EOF
+}
+
+rollback_main() {
+	local spec="latest" dry=0 showdiff=0 norestart=0
+	while (($#)); do
+		case "$1" in
+		--dry-run) dry=1 ;;
+		--diff) showdiff=1 ;;
+		--yes | -y) QZOP_ASSUME_YES=1 ;;
+		--no-restart) norestart=1 ;;
+		-h | --help)
+			rollback_usage
+			return 0
+			;;
+		-*) die "unknown rollback option: $1" 2 ;;
+		*) spec=$1 ;;
+		esac
+		shift
+	done
+	require_root rollback
+	qz_enable_file_log
+	qz_lock_acquire
+	_bk_init_root
+
+	local snap
+	snap=$(bk_resolve "$spec")
+	_rb_verify_snapshot "$snap"
+	_rb_plan "$snap"
+	_rb_print_plan "$snap"
+	((showdiff)) && _rb_print_diffs
+
+	local i real=0
+	for ((i = 0; i < ${#RB_ACT[@]}; i++)); do [[ "${RB_ACT[i]}" != keep ]] && real=$((real + 1)); done
+	real=$((real + ${#RB_SYSCTL_KEYS[@]}))
+	if ((real == 0)); then
+		log_ok "nothing to roll back"
+		return 0
+	fi
+	if ((dry)); then
+		log_info "dry run: no changes made"
+		return 0
+	fi
+	qz_confirm "Apply this rollback to $snap?" || die "rollback aborted by user" 1
+
+	# Safety net: snapshot the CURRENT state of the same roots first.
+	local pre
+	QZOP_BK_PROTECT=$snap
+	backup_create "pre-rollback:$snap" "$QZOP_BACKUP_ROOT/$snap/roots.tsv" >/dev/null
+	pre=$QZOP_LAST_SNAPSHOT
+	log_ok "safety snapshot $pre created (revert with: qzop --rollback undo)"
+	log_info "rolling back to $snap"
+
+	local xui_was_active=0 errors=0
+	if ((RB_XUI_DB)) && _rb_svc_active x-ui; then
+		xui_was_active=1
+		log_info "stopping x-ui for consistent x-ui.db restore"
+		run_to 60 systemctl stop x-ui || die "could not stop x-ui; aborting before any change"
+	fi
+
+	for ((i = 0; i < ${#RB_ACT[@]}; i++)); do
+		local p=${RB_PATH[i]}
+		case "${RB_ACT[i]}" in
+		restore)
+			if [[ "${RB_EXTRA[i]}" == sqlite ]]; then
+				# stale WAL/SHM from the running DB would be replayed onto the old copy
+				rm -f -- "$p-wal" "$p-shm"
+			fi
+			if _rb_restore_file "$p" "${RB_SRC[i]}" "${RB_MODE[i]}" "${RB_OWNER[i]}"; then
+				log_ok "restored $p"
+			else
+				log_error "failed to restore $p"
+				errors=$((errors + 1))
+			fi
+			;;
+		perms)
+			if chmod "${RB_MODE[i]}" -- "$p" && chown "${RB_OWNER[i]}" -- "$p"; then
+				log_ok "permissions restored on $p"
+			else
+				errors=$((errors + 1))
+			fi
+			;;
+		relink)
+			if _rb_relink "$p" "${RB_SRC[i]}"; then
+				log_ok "symlink restored $p -> ${RB_SRC[i]}"
+			else
+				errors=$((errors + 1))
+			fi
+			;;
+		mkdir)
+			if mkdir -p -- "$p" && chmod "${RB_MODE[i]}" -- "$p" && chown "${RB_OWNER[i]}" -- "$p"; then
+				log_ok "directory recreated $p"
+			else
+				errors=$((errors + 1))
+			fi
+			;;
+		remove)
+			if rm -rf -- "$p"; then
+				log_ok "removed qzop-created $p"
+			else
+				errors=$((errors + 1))
+			fi
+			;;
+		rmdir-if-empty)
+			if rmdir -- "$p" 2>/dev/null; then log_ok "removed empty $p"; fi
+			;;
+		esac
+	done
+
+	# Runtime sysctl
+	local k v okc=0 failc=0
+	for ((i = 0; i < ${#RB_SYSCTL_KEYS[@]}; i++)); do
+		k=${RB_SYSCTL_KEYS[i]}
+		v=${RB_SYSCTL_VALS[i]}
+		if printf '%s\n' "$v" >"$(_rb_sysctl_path "$k")" 2>/dev/null; then
+			okc=$((okc + 1))
+			log_debug "sysctl $k = $v"
+		else
+			failc=$((failc + 1))
+			log_warn "sysctl $k could not be restored (read-only in this container/kernel?)"
+		fi
+	done
+	((${#RB_SYSCTL_KEYS[@]})) && log_ok "sysctl: $okc key(s) restored, $failc failed"
+	((failc)) && errors=$((errors + failc))
+
+	# Services
+	if has_systemd; then
+		if ((RB_DAEMON_RELOAD)); then
+			if run_to 60 systemctl daemon-reload; then
+				log_ok "systemd daemon-reload"
+			else
+				errors=$((errors + 1))
+			fi
+		fi
+		if ((xui_was_active)); then
+			if run_to 60 systemctl start x-ui; then
+				log_ok "x-ui started"
+			else
+				log_error "x-ui failed to start after DB restore"
+				errors=$((errors + 1))
+			fi
+		fi
+		local s
+		for s in "${!RB_RESTART[@]}"; do
+			[[ "$s" == x-ui.service && "$RB_XUI_DB" == 1 ]] && continue
+			if ((norestart)); then
+				log_info "skipping restart of $s (--no-restart)"
+				continue
+			fi
+			if _rb_svc_active "$s"; then
+				if run_to 60 systemctl try-restart "$s"; then
+					log_ok "restarted $s"
+				else
+					log_error "restart of $s failed"
+					errors=$((errors + 1))
+				fi
+			fi
+		done
+	elif ((${#RB_RESTART[@]} || RB_DAEMON_RELOAD)); then
+		log_warn "systemd not running: restart affected services manually: ${!RB_RESTART[*]}"
+	fi
+
+	# Verify
+	_rb_plan "$snap"
+	local left=0
+	for ((i = 0; i < ${#RB_ACT[@]}; i++)); do
+		[[ "${RB_ACT[i]}" == keep || "${RB_ACT[i]}" == rmdir-if-empty ]] || left=$((left + 1))
+	done
+	printf '%s\t%s\trollback\terrors=%d remaining=%d safety=%s\n' "$(date -Is)" "$snap" "$errors" "$left" "$pre" \
+		>>"$QZOP_BACKUP_ROOT/history.log"
+	if ((errors == 0 && left == 0)); then
+		log_ok "rollback to $snap complete and verified (${#RB_SYSCTL_KEYS[@]} sysctl key(s) still differ)"
+	else
+		log_warn "rollback finished with $errors error(s); $left path(s) still differ. Safety snapshot: $pre"
+		return 1
+	fi
+}
+
+backup_main() {
+	local reason="manual"
+	while (($#)); do
+		case "$1" in
+		--reason)
+			shift
+			reason=${1:-manual}
+			;;
+		*) die "unknown backup option: $1" 2 ;;
+		esac
+		shift
+	done
+	require_root backup
+	qz_enable_file_log
+	qz_lock_acquire
+	backup_create "$reason" >/dev/null
+	printf '%s\n' "$QZOP_LAST_SNAPSHOT"
+}

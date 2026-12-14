@@ -1,0 +1,241 @@
+#!/usr/bin/env bash
+#
+# qzop installer
+#
+#   curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash
+#
+# Options (when piping, pass them after `bash -s --`):
+#   --ref REF        git branch / tag / commit to install        (default: main)
+#   --local DIR      install from a local checkout instead of downloading
+#   --no-deps        do not install missing diagnostic packages
+#   --uninstall      remove /opt/qzop and the qzop command (backups are kept)
+#
+# Environment: QZOP_REPO (owner/name), QZOP_REF, QZOP_PREFIX (default /opt/qzop)
+#
+# The whole script is wrapped in main() and only invoked on the last line, so
+# a truncated download can never execute a partial installer.
+#
+set -euo pipefail
+
+QZOP_REPO=${QZOP_REPO:-alipersianmizban-cloud/qzop}
+QZOP_REF=${QZOP_REF:-main}
+QZOP_PREFIX=${QZOP_PREFIX:-/opt/qzop}
+QZOP_BIN=/usr/local/bin/qzop
+REQUIRED_FILES=(qzop lib/common.sh lib/metrics.sh lib/profiler.sh lib/backup.sh lib/status.sh lib/modules.sh)
+
+_c() {
+	if [[ -t 2 && -z "${NO_COLOR:-}" ]]; then printf '\e[%sm' "$1"; fi
+}
+info() { printf '%s==>%s %s\n' "$(_c 34)" "$(_c 0)" "$*" >&2; }
+ok() { printf '%s ok%s %s\n' "$(_c 32)" "$(_c 0)" "$*" >&2; }
+warn() { printf '%swarn%s %s\n' "$(_c 33)" "$(_c 0)" "$*" >&2; }
+fail() {
+	printf '%sfail%s %s\n' "$(_c 31)" "$(_c 0)" "$*" >&2
+	exit 1
+}
+have() { command -v "$1" >/dev/null 2>&1; }
+
+TMP=""
+cleanup() {
+	[[ -n "$TMP" && -d "$TMP" ]] && rm -rf -- "$TMP"
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# Dependencies (lightweight, diagnostic only). Failure is non-fatal: qzop
+# degrades gracefully and `qzop --doctor` reports what is missing.
+# ---------------------------------------------------------------------------
+apt_pkg_available() { apt-cache show "$1" >/dev/null 2>&1; }
+
+install_deps() {
+	if ! have apt-get; then
+		warn "apt-get not found: skipping dependency installation (Debian/Ubuntu expected)"
+		return 0
+	fi
+	local -a pkgs=()
+	have ss || pkgs+=(iproute2)
+	have ip || pkgs+=(iproute2)
+	if ! have dig; then
+		if apt_pkg_available bind9-dnsutils; then pkgs+=(bind9-dnsutils); else pkgs+=(dnsutils); fi
+	fi
+	have jq || pkgs+=(jq)
+	have ping || pkgs+=(iputils-ping)
+	have ethtool || pkgs+=(ethtool)
+	have vmstat || pkgs+=(procps)
+	have sysctl || pkgs+=(procps)
+	have flock || pkgs+=(util-linux)
+	have timeout || pkgs+=(coreutils)
+	# python3 is only a fallback (jq covers JSON); never pulled in just for qzop.
+
+	# de-duplicate
+	local -A seen=()
+	local -a uniq=()
+	local p
+	for p in "${pkgs[@]}"; do
+		[[ -n "${seen[$p]:-}" ]] && continue
+		seen[$p]=1
+		uniq+=("$p")
+	done
+	if ((${#uniq[@]} == 0)); then
+		ok "all diagnostic dependencies present"
+		return 0
+	fi
+	info "installing missing packages: ${uniq[*]}"
+	local -a apt=(env DEBIAN_FRONTEND=noninteractive apt-get -y -q --no-install-recommends -o DPkg::Lock::Timeout=120)
+	if ! "${apt[@]}" install "${uniq[@]}" >/dev/null 2>&1; then
+		info "refreshing package lists and retrying"
+		"${apt[@]}" update >/dev/null 2>&1 || warn "apt-get update failed"
+		"${apt[@]}" install "${uniq[@]}" >/dev/null 2>&1 ||
+			warn "could not install: ${uniq[*]} (qzop will run with reduced checks)"
+	fi
+	for p in ss ip dig jq ping ethtool; do
+		have "$p" || warn "$p still missing"
+	done
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# Source acquisition
+# ---------------------------------------------------------------------------
+fetch_source() {
+	local dest=$1 url="https://codeload.github.com/${QZOP_REPO}/tar.gz/${QZOP_REF}"
+	info "downloading ${QZOP_REPO}@${QZOP_REF}"
+	if have curl; then
+		curl -fsSL --retry 3 --connect-timeout 15 "$url" -o "$TMP/src.tar.gz" || fail "download failed: $url"
+	elif have wget; then
+		wget -q -O "$TMP/src.tar.gz" "$url" || fail "download failed: $url"
+	else
+		fail "need curl or wget"
+	fi
+	mkdir -p "$dest"
+	tar -xzf "$TMP/src.tar.gz" -C "$dest" --strip-components=1 || fail "corrupt archive"
+}
+
+validate_source() {
+	local src=$1 f
+	for f in "${REQUIRED_FILES[@]}"; do
+		[[ -f "$src/$f" ]] || fail "source is missing $f"
+		bash -n "$src/$f" || fail "syntax error in $f"
+	done
+	for f in "$src"/modules/*.sh; do
+		[[ -f "$f" ]] || continue
+		bash -n "$f" || fail "syntax error in ${f#"$src"/}"
+	done
+	ok "source validated (bash -n on every file)"
+}
+
+# Stage next to the target and swap with renames (same filesystem).
+install_tree() {
+	local src=$1 parent stage old
+	parent=$(dirname -- "$QZOP_PREFIX")
+	mkdir -p -- "$parent"
+	stage="$parent/.qzop.new.$$"
+	old="$parent/.qzop.old.$$"
+	rm -rf -- "$stage"
+	mkdir -p -- "$stage/lib" "$stage/modules"
+	install -m 0755 "$src/qzop" "$stage/qzop"
+	install -m 0644 "$src"/lib/*.sh "$stage/lib/"
+	if compgen -G "$src/modules/*.sh" >/dev/null; then install -m 0644 "$src"/modules/*.sh "$stage/modules/"; fi
+	local f
+	for f in README.md LICENSE install.sh; do
+		[[ -f "$src/$f" ]] && install -m 0644 "$src/$f" "$stage/$f"
+	done
+	chmod 0755 "$stage/install.sh" 2>/dev/null || true
+	{
+		printf 'repo=%s\nref=%s\ninstalled_at=%s\n' "$QZOP_REPO" "$QZOP_REF" "$(date -Is)"
+	} >"$stage/INSTALL_INFO"
+
+	if [[ -e "$QZOP_PREFIX" ]]; then
+		mv -T -- "$QZOP_PREFIX" "$old"
+	fi
+	if ! mv -T -- "$stage" "$QZOP_PREFIX"; then
+		[[ -e "$old" ]] && mv -T -- "$old" "$QZOP_PREFIX"
+		fail "could not install into $QZOP_PREFIX (previous version restored)"
+	fi
+	rm -rf -- "$old"
+	ln -sfn -- "$QZOP_PREFIX/qzop" "$QZOP_BIN"
+	ok "installed to $QZOP_PREFIX, command: $QZOP_BIN"
+}
+
+uninstall() {
+	[[ -L "$QZOP_BIN" ]] && rm -f -- "$QZOP_BIN"
+	[[ -d "$QZOP_PREFIX" ]] && rm -rf -- "$QZOP_PREFIX"
+	ok "qzop removed. Snapshots kept in /var/backups/qzop, logs in /var/log/qzop (delete manually if unwanted)."
+}
+
+main() {
+	local local_dir="" deps=1 action=install
+	while (($#)); do
+		case "$1" in
+		--ref)
+			shift
+			QZOP_REF=${1:?--ref needs a value}
+			;;
+		--local)
+			shift
+			local_dir=${1:?--local needs a directory}
+			;;
+		--no-deps) deps=0 ;;
+		--uninstall) action=uninstall ;;
+		-h | --help)
+			sed -n '2,17p' "${BASH_SOURCE[0]:-/dev/null}" 2>/dev/null || true
+			return 0
+			;;
+		*) fail "unknown option: $1" ;;
+		esac
+		shift
+	done
+
+	[[ "${EUID:-$(id -u)}" -eq 0 ]] || fail "run as root (e.g. curl ... | sudo bash)"
+	if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 3))); then
+		fail "bash >= 4.3 required"
+	fi
+	if [[ "$action" == uninstall ]]; then
+		uninstall
+		return 0
+	fi
+	if [[ -r /etc/os-release ]]; then
+		# shellcheck disable=SC1091
+		. /etc/os-release
+		case "${ID:-}:${ID_LIKE:-}" in
+		ubuntu:* | debian:* | *:*debian*) ok "OS: ${PRETTY_NAME:-$ID}" ;;
+		*) warn "untested OS '${PRETTY_NAME:-unknown}': continuing (Ubuntu/Debian supported)" ;;
+		esac
+	fi
+
+	TMP=$(mktemp -d)
+	trap cleanup EXIT
+
+	# Running from a checkout (./install.sh) installs that checkout.
+	if [[ -z "$local_dir" && -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+		local here
+		here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+		[[ -f "$here/qzop" && -f "$here/lib/common.sh" ]] && local_dir=$here
+	fi
+	local src
+	if [[ -n "$local_dir" ]]; then
+		src=$(cd -- "$local_dir" && pwd)
+		info "installing from local checkout $src"
+	else
+		src="$TMP/src"
+		fetch_source "$src"
+	fi
+	validate_source "$src"
+	((deps)) && install_deps
+	install_tree "$src"
+
+	local v
+	v=$("$QZOP_BIN" --version 2>&1) || fail "post-install check failed: $v"
+	ok "verified: $v"
+	cat >&2 <<EOF
+
+  Next steps:
+    sudo qzop --doctor           # dependency / environment check
+    sudo qzop --audit            # read-only deep audit + health score
+    sudo qzop --backup           # take a snapshot before any future tuning
+    sudo qzop                    # interactive menu
+
+EOF
+}
+
+main "$@"

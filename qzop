@@ -1,0 +1,241 @@
+#!/usr/bin/env bash
+#
+# qzop — evidence-first auditor / optimizer for Linux VPN & tunnel edge servers
+#        (Iran relays and Kharej exits running 3x-ui/xray and Backhaul)
+#
+# Phase 1: deep read-only audit, live status, atomic snapshots and rollback.
+# https://github.com/alipersianmizban-cloud/qzop    License: MIT
+#
+set -euo pipefail
+
+# Resolve install dir through the /usr/local/bin/qzop symlink.
+_qz_self=$(readlink -f -- "${BASH_SOURCE[0]}")
+QZOP_HOME=$(dirname -- "$_qz_self")
+export QZOP_HOME
+
+# shellcheck source=lib/common.sh
+source "$QZOP_HOME/lib/common.sh"
+# shellcheck source=lib/metrics.sh
+source "$QZOP_HOME/lib/metrics.sh"
+# shellcheck source=lib/profiler.sh
+source "$QZOP_HOME/lib/profiler.sh"
+# shellcheck source=lib/backup.sh
+source "$QZOP_HOME/lib/backup.sh"
+# shellcheck source=lib/status.sh
+source "$QZOP_HOME/lib/status.sh"
+# shellcheck source=lib/modules.sh
+source "$QZOP_HOME/lib/modules.sh"
+
+require_bash
+
+# ---------------------------------------------------------------------------
+# Unexpected-failure reporting (errexit): remember the failing command, report
+# it once on exit. `die` exits directly and is therefore not reported twice.
+# ---------------------------------------------------------------------------
+_QZ_ERR_LINE="" _QZ_ERR_CMD="" _QZ_ERR_SEEN=0
+_qz_on_err() {
+	# Only the first failure matters; the rest is propagation up the stack.
+	((_QZ_ERR_SEEN)) && return 0
+	_QZ_ERR_SEEN=1
+	# An unhandled `return N` is a deliberate exit code, not a crash.
+	[[ "$2" == return* ]] && return 0
+	_QZ_ERR_LINE=$1
+	_QZ_ERR_CMD=$2
+}
+_qz_report_failure() {
+	local rc=$QZ_EXIT_RC
+	if ((rc != 0 && rc != 130 && rc != 143)) && [[ -n "$_QZ_ERR_LINE" ]]; then
+		log_error "unexpected failure (rc=$rc) near line $_QZ_ERR_LINE: $_QZ_ERR_CMD"
+		log_error "please report it with the output of: QZOP_DEBUG=1 qzop ..."
+	fi
+	return "$rc"
+}
+set -E
+trap '_qz_on_err "$LINENO" "$BASH_COMMAND"' ERR
+qz_install_traps
+qz_on_exit _qz_report_failure
+
+qz_init_colors
+qz_modules_load
+
+# ---------------------------------------------------------------------------
+usage() {
+	cat <<EOF
+${C_BOLD}qzop ${QZOP_VERSION}${C_RESET} - evidence-first audit & tuning toolkit for VPN/tunnel edge servers
+
+${C_BOLD}USAGE${C_RESET}
+  qzop                          interactive menu (on a terminal)
+  qzop --audit [opts]           deep read-only profiler + health score
+        --json                  JSON on stdout (pipe to jq / save as evidence)
+        --quick                 no DNS/PMTU probes (zero network traffic)
+        --window N              measurement window in seconds (default 2)
+        --no-pmtu               skip DF-ping path-MTU probes
+  qzop --status [--once] [--interval N]
+                                live view: CPU/steal, TCP, conntrack, NIC & tunnel rates
+  qzop --backup [--reason TEXT] atomic snapshot to $QZOP_BACKUP_ROOT/<timestamp>/
+  qzop --list-backups           list snapshots
+  qzop --rollback [latest|undo|ID] [--dry-run] [--diff] [--yes] [--no-restart]
+                                restore a snapshot (a safety snapshot is taken first)
+  qzop --doctor                 check dependencies and environment
+  qzop --version | --help
+
+${C_BOLD}UPCOMING (modular hooks, not active in Phase 1)${C_RESET}
+EOF
+	local id
+	for id in "${QZ_MOD_ORDER[@]}"; do
+		printf '  qzop %-24s Phase %s: %s [%s]\n' "${QZ_MOD_FLAG[$id]}" "${QZ_MOD_PHASE[$id]}" \
+			"${QZ_MOD_TITLE[$id]}" "${QZ_MOD_STATUS[$id]}"
+	done
+	cat <<EOF
+
+${C_BOLD}GLOBAL OPTIONS${C_RESET}
+  --no-color   disable colours (NO_COLOR=1 is honoured too)
+  --debug      verbose debug logging
+  --yes        assume "yes" for confirmations (rollback)
+
+${C_BOLD}SAFETY${C_RESET}
+  --audit and --status never modify the system. --backup/--rollback take
+  ${QZOP_LOCK_FILE} and never touch sshd, firewall rules or interfaces.
+EOF
+}
+
+doctor() {
+	detect_os
+	printf '%sqzop %s doctor%s\n\n' "$C_BOLD" "$QZOP_VERSION" "$C_RESET"
+	local row
+	_drow() { printf '  %-22s %-8s %s\n' "$1" "$2" "$3"; }
+	_drow "OS" "$(os_is_supported && echo ok || echo warn)" "$QZOP_OS_PRETTY"
+	_drow "bash" ok "$BASH_VERSION"
+	_drow "root" "$(is_root && echo ok || echo warn)" "$(is_root && echo yes || echo 'no (audit data will be partial)')"
+	_drow "systemd" "$(has_systemd && echo ok || echo warn)" "$(has_systemd && echo running || echo 'not running (unit checks via unit files only)')"
+	local -a deps=(
+		"ss:iproute2:required for socket stats"
+		"ip:iproute2:required for routes/qdisc"
+		"dig:dnsutils:DNS latency (python3 fallback)"
+		"jq:jq:JSON parsing (python3 fallback)"
+		"python3:python3:x-ui.db reads, fallbacks"
+		"ping:iputils-ping:PMTU probes"
+		"ethtool:ethtool:NIC ring/offload checks"
+		"flock:util-linux:locking (mkdir fallback)"
+		"timeout:coreutils:command timeouts"
+		"sha256sum:coreutils:backup integrity"
+		"sysctl:procps:sysctl snapshot/restore"
+		"sqlite3:sqlite3:optional (python3 preferred)"
+	)
+	local d cmd pkg why
+	for d in "${deps[@]}"; do
+		IFS=: read -r cmd pkg why <<<"$d"
+		if have "$cmd"; then
+			_drow "$cmd" "${C_GREEN}ok${C_RESET}     " "$why"
+		else
+			_drow "$cmd" "${C_YELLOW}missing${C_RESET} " "$why (apt install $pkg)"
+		fi
+	done
+	row=$(mx_cpu_count)
+	_drow "vCPU" info "$row"
+	_drow "backups" info "$QZOP_BACKUP_ROOT ($(bk_list_ids | wc -l) snapshot(s))"
+	unset -f _drow
+}
+
+menu() {
+	local choice id i n
+	local -a mods=("${QZ_MOD_ORDER[@]}")
+	# Ctrl-C must stop the running action (child subshell) and return here.
+	# A no-op handler (not "ignore", which children would inherit) achieves that.
+	trap ':' INT
+	while :; do
+		printf '\n%s%sqzop %s%s  -  Phase 1\n' "$C_BOLD" "$C_MAGENTA" "$QZOP_VERSION" "$C_RESET"
+		printf '  1) Deep audit (read-only)\n'
+		printf '  2) Deep audit as JSON\n'
+		printf '  3) Live status (Ctrl-C to return)\n'
+		printf '  4) Create backup snapshot\n'
+		printf '  5) List snapshots\n'
+		printf '  6) Rollback (plan shown first)\n'
+		printf '  7) Doctor (dependency check)\n'
+		printf '  %s-- upcoming modules --%s\n' "$C_DIM" "$C_RESET"
+		n=8
+		for id in "${mods[@]}"; do
+			printf '  %s%d) [Phase %s] %s (%s)%s\n' "$C_DIM" "$n" "${QZ_MOD_PHASE[$id]}" "${QZ_MOD_TITLE[$id]}" "${QZ_MOD_STATUS[$id]}" "$C_RESET"
+			n=$((n + 1))
+		done
+		printf '  q) Quit\n'
+		read -r -p "Select: " choice || return 0
+		# Each action runs in a subshell so `die` returns to the menu.
+		case "$choice" in
+		1) (qz_install_traps; audit_main) || true ;;
+		2) (qz_install_traps; audit_main --json) || true ;;
+		3) (qz_install_traps; status_main) || true ;;
+		4) (qz_install_traps; backup_main) || true ;;
+		5) (qz_install_traps; backup_list) || true ;;
+		6)
+			local spec=""
+			(qz_install_traps; backup_list) || true
+			read -r -p "Snapshot [latest]: " spec || true
+			(qz_install_traps; rollback_main "${spec:-latest}") || true
+			;;
+		7) (qz_install_traps; doctor) || true ;;
+		q | Q | "") return 0 ;;
+		*)
+			if is_uint "$choice" && ((choice >= 8 && choice < 8 + ${#mods[@]})); then
+				i=$((choice - 8))
+				(qz_install_traps; qz_module_run "${mods[i]}") || true
+			else
+				log_warn "invalid choice: $choice"
+			fi
+			;;
+		esac
+	done
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+main() {
+	local -a args=()
+	local a
+	# Global flags may appear anywhere.
+	for a in "$@"; do
+		case "$a" in
+		--no-color) QZOP_NO_COLOR=1 ;;
+		--debug) QZOP_DEBUG=1 ;;
+		--yes | -y) QZOP_ASSUME_YES=1 ;;
+		*) args+=("$a") ;;
+		esac
+	done
+	qz_init_colors
+
+	if ((${#args[@]} == 0)); then
+		if [[ -t 0 && -t 1 ]]; then
+			menu
+		else
+			usage
+		fi
+		return 0
+	fi
+
+	local cmd=${args[0]}
+	local -a rest=("${args[@]:1}")
+	# Accept "qzop audit" as well as "qzop --audit".
+	[[ "$cmd" == -* ]] || cmd="--$cmd"
+	case "$cmd" in
+	--audit) audit_main "${rest[@]}" ;;
+	--status) status_main "${rest[@]}" ;;
+	--backup) backup_main "${rest[@]}" ;;
+	--list-backups | --backups | --list) backup_list ;;
+	--rollback) rollback_main "${rest[@]}" ;;
+	--doctor) doctor ;;
+	--version | -V) printf 'qzop %s (phase %s)\n' "$QZOP_VERSION" "$QZOP_PHASE" ;;
+	--help | -h) usage ;;
+	*)
+		local id
+		if id=$(qz_module_by_flag "$cmd"); then
+			qz_module_run "$id" "${rest[@]}"
+		else
+			log_error "unknown command: ${args[0]}"
+			usage >&2
+			return 2
+		fi
+		;;
+	esac
+}
+
+main "$@"

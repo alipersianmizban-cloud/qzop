@@ -1,0 +1,39 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: ShellCheck
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+          shellcheck -x -s bash qzop install.sh lib/*.sh modules/*.sh tests/*.sh
+      - name: bash -n
+        run: for f in qzop install.sh lib/*.sh modules/*.sh tests/*.sh; do bash -n "$f"; done
+
+  smoke-ubuntu:
+    needs: lint
+    strategy:
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo ./install.sh
+      - run: sudo qzop --audit --no-color
+      - run: sudo QZ=/usr/local/bin/qzop tests/smoke.sh
+
+  smoke-debian-container:
+    needs: lint
+    runs-on: ubuntu-latest
+    container: debian:12
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./install.sh
+      - run: qzop --audit --quick --no-color
+      - run: QZ=/usr/local/bin/qzop tests/smoke.sh
