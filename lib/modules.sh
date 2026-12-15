@@ -62,6 +62,19 @@ qz_module_by_flag() {
 # Runner mode, visible to modules: apply | dry-run | verify
 QZ_MOD_MODE=apply
 
+# Callers that drive the runner unattended (qzop-guardian, qzop --apply) set:
+#   QZOP_RUN_RESULT_FILE  the runner writes one line there:
+#                         noop | aborted | applied <snap> | rolledback <snap> | failed
+#   QZ_POST_VERIFY_HOOK   a function run after a successful verify; non-zero
+#                         rolls the change back like a failed verify (the SSH
+#                         dead-man switch)
+: "${QZOP_RUN_RESULT_FILE:=}"
+QZ_POST_VERIFY_HOOK=""
+_qz_run_result() {
+	[[ -n "$QZOP_RUN_RESULT_FILE" ]] || return 0
+	printf '%s\n' "$*" >"$QZOP_RUN_RESULT_FILE" 2>/dev/null || true
+}
+
 # qz_module_run <id> [--dry-run|--plan] [--verify] [--yes] [module options...]
 #   apply   (default) root -> lock -> plan -> confirm -> snapshot -> apply ->
 #           verify -> auto-rollback (incl. x-ui.db) when apply or verify fails
@@ -113,13 +126,18 @@ qz_module_run() {
 	qz_enable_file_log
 	qz_lock_acquire
 
+	_qz_run_result failed
 	"${id}_plan" "${margs[@]}" || rc=$?
 	if ((rc == 10)); then
+		_qz_run_result noop
 		log_ok "$id: nothing to change (evidence says current settings are fine)"
 		return 0
 	fi
 	((rc == 0)) || die "$id: planning failed (rc=$rc)"
-	qz_confirm "Apply Phase ${QZ_MOD_PHASE[$id]} changes ($id)?" || die "aborted by user" 1
+	if ! qz_confirm "Apply Phase ${QZ_MOD_PHASE[$id]} changes ($id)?"; then
+		_qz_run_result aborted
+		die "aborted by user" 1
+	fi
 
 	# Snapshot = discovered roots + module-specific roots, replayable on rollback.
 	local roots
@@ -143,6 +161,10 @@ qz_module_run() {
 			log_warn "QZOP_TEST_FAIL_VERIFY=1: simulating a verify failure"
 			rc=1
 		fi
+		if ((rc == 0)) && [[ -n "$QZ_POST_VERIFY_HOOK" ]] && ! "$QZ_POST_VERIFY_HOOK" "$id"; then
+			log_error "$id: post-verify check ($QZ_POST_VERIFY_HOOK) failed"
+			rc=1
+		fi
 	else
 		log_error "$id: apply step failed (rc=$rc)"
 	fi
@@ -150,8 +172,10 @@ qz_module_run() {
 		log_error "$id: apply/verify failed; rolling back to $snap automatically"
 		# --include-db: a failed module may have patched x-ui.db (Phase 3)
 		QZOP_ASSUME_YES=1 rollback_main "$snap" --include-db || true
+		_qz_run_result rolledback "$snap"
 		return 1
 	fi
+	_qz_run_result applied "$snap"
 	log_ok "$id applied and verified. Undo any time with: qzop --rollback $snap"
 	return 0
 }

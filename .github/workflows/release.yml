@@ -1,0 +1,39 @@
+name: release
+
+# Push a tag vX.Y.Z (matching QZOP_VERSION in lib/common.sh) to publish a
+# GitHub release with a source tarball and SHA256SUMS.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: lint + unit gate
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck logrotate nftables >/dev/null
+          shellcheck -x -s bash qzop install.sh lib/*.sh modules/*.sh tests/*.sh
+          sudo tests/unit_kernel.sh && tests/unit_dns.sh && tests/unit_tunnels.sh && tests/unit_disk.sh
+          sudo tests/unit_guardian.sh && sudo tests/unit_compare.sh
+      - name: version matches the tag
+        run: |
+          v=$(sed -n 's/^QZOP_VERSION="\(.*\)"$/\1/p' lib/common.sh)
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME != QZOP_VERSION $v"; exit 1; }
+      - name: build artifacts
+        run: |
+          mkdir -p dist
+          git archive --format=tar.gz --prefix="qzop-${GITHUB_REF_NAME#v}/" -o "dist/qzop-${GITHUB_REF_NAME}.tar.gz" "$GITHUB_SHA"
+          cp install.sh dist/install.sh
+          (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+      - name: publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --title "qzop $GITHUB_REF_NAME" \
+            --notes "Install: curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_REF_NAME}/install.sh | sudo bash -s -- --ref ${GITHUB_REF_NAME}
+          Verify the tarball: sha256sum -c SHA256SUMS"

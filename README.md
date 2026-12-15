@@ -8,15 +8,26 @@ qzop never applies static templates. Every finding and (from Phase 2 on) every
 change is derived from live measurements taken on the server itself. Every
 state-changing action is snapshotted first and can be rolled back.
 
-> **Status: Phase 4.** Phase 1 delivered the deep read-only profiler, live
-> status, atomic snapshots and rollback. Phase 2 added the adaptive kernel /
-> socket / conntrack / limits / NIC+TUN tuner (`--tune-kernel`) and an atomic
-> self-updater (`--update`). Phase 3 added a measured local DNS cache with a
-> transactional 3x-ui sync (`--tune-dns`). Phase 4 adds the Backhaul tunnel
-> optimizer (`--tune-tunnels`: measured PMTU → `mtu`, health-gated one-at-a-time
-> restarts) and the disk guardian (`--tune-disk`: journald cap, logrotate, apt
-> cache, swapfile on small VMs). Phase 5 (`qzop-guardian`, `--audit --compare`,
-> status dashboard) is next.
+> **Status: v1.0.0 (Phase 5, complete).** Deep read-only profiler with a
+> health score; snapshots and rollback; an adaptive kernel / socket / conntrack /
+> NIC+TUN tuner (`--tune-kernel`); a measured local DNS cache with a
+> transactional 3x-ui sync (`--tune-dns`); a Backhaul tunnel optimizer
+> (`--tune-tunnels`: measured PMTU → `mtu`, health-gated restarts, opt-in MSS
+> clamp); a disk guardian (`--tune-disk`); and **qzop-guardian**, a closed-loop
+> self-healing timer that detects drift, snapshots, fixes, verifies the fix live
+> and rolls back what does not hold. `--apply` runs the whole pipeline,
+> `--status` is a one-screen dashboard and `--audit --compare` proves the result.
+
+**Quick start**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash
+sudo qzop --audit                 # read-only: evidence + health score
+sudo qzop --apply --dry-run       # what every module would change, and why
+sudo qzop --apply                 # baseline, then kernel -> dns -> tunnels -> disk -> guardian
+sudo qzop --status                # one-screen dashboard
+sudo qzop --audit --compare <baseline-id>   # IMPROVED / UNCHANGED / REGRESSED
+```
 
 ## Install
 
@@ -27,21 +38,31 @@ curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/in
 Options go after `bash -s --`, for example to install a specific branch or tag:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash -s -- --ref v0.1.0
+curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash -s -- --ref v1.0.0
 ```
 
 The installer puts qzop in `/opt/qzop`, links `/usr/local/bin/qzop`, installs
 only missing lightweight diagnostic packages (`iproute2`, `dnsutils`, `jq`,
 `iputils-ping`, `ethtool`; skip with `--no-deps`), checks every file with
 `bash -n`, swaps the install directory with renames, and verifies the result.
-Uninstall with `sudo bash /opt/qzop/install.sh --uninstall` (snapshots are kept).
+Uninstall with `sudo bash /opt/qzop/install.sh --uninstall`: the command, `/opt/qzop`
+and the qzop-guardian/qzop-logrotate timers go; snapshots and logs are kept, and
+tuning files stay until you roll them back (`sudo qzop --rollback <baseline-id>` first
+to undo everything).
+
+Each release (`vX.Y.Z` tag) also publishes `qzop-vX.Y.Z.tar.gz`, `install.sh` and
+`SHA256SUMS` on the GitHub release page, for offline installs:
+
+```bash
+sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v1.0.0.tar.gz
+```
 
 ### Updating
 
 ```bash
 sudo qzop --update                 # same ref as installed (or QZOP_UPDATE_REF), atomic swap
 sudo qzop --update --check         # is there a newer commit? (rc 10 = yes)
-sudo qzop --update --ref v0.2.0    # a specific branch / tag / commit
+sudo qzop --update --ref v1.0.0    # a specific branch / tag / commit
 sudo qzop --update --from qzop.tar.gz   # offline / air-gapped servers
 sudo qzop --update --revert        # swap back to the previous install
 ```
@@ -60,7 +81,8 @@ A failed download or a bad archive leaves the installed version byte-for-byte in
 `/etc/qzop/qzop.conf` takes `KEY=value` lines. It is never sourced: only these
 keys are accepted, with safe characters only, and environment variables win:
 `QZOP_ROLE` (`iran`|`kharej`), `QZOP_BACKUP_KEEP`, `QZOP_DNS_TEST_DOMAIN`,
-`QZOP_LIVE_BPS`, `QZOP_IDLE_BURN_CPU`, `QZOP_REPO`, `QZOP_UPDATE_REF`, `QZOP_TXQUEUELEN`.
+`QZOP_LIVE_BPS`, `QZOP_IDLE_BURN_CPU`, `QZOP_REPO`, `QZOP_UPDATE_REF`, `QZOP_TXQUEUELEN`,
+`QZOP_BASELINE_KEEP`, and the guardian's `QZOP_GUARD_*` keys (see below).
 
 ## Usage
 
@@ -70,7 +92,15 @@ keys are accepted, with safe characters only, and environment variables win:
 | `sudo qzop --audit` | Deep **read-only** audit + 0–100 health score |
 | `sudo qzop --audit --json` | Same as JSON on stdout (evidence for tickets / later phases) |
 | `sudo qzop --audit --quick` | No DNS/PMTU probes: zero network traffic |
-| `sudo qzop --status` | Live view, refreshed every 2 s (`--once` for a single frame) |
+| `sudo qzop --audit --baseline` | Snapshot whose purpose is its live metrics (compare against it later) |
+| `sudo qzop --audit --compare ID` | Measure now, diff against a snapshot's metrics: IMPROVED / UNCHANGED / REGRESSED (`--json` too) |
+| `sudo qzop --apply [--yes]` | Whole pipeline: baseline snapshot → kernel → dns → backhaul → disk → guardian, each verified with its own auto-rollback |
+| `sudo qzop --apply --dry-run` | Every module's plan; nothing written |
+| `sudo qzop --status` | One-screen dashboard, refreshed every 10 s (`--once` for one frame) |
+| `sudo qzop --status --live` | Per-interface / per-process rates, refreshed every 2 s |
+| `sudo qzop --guardian` / `--verify` / `--remove` | Install / check / remove the qzop-guardian + hourly qzop-logrotate timers |
+| `sudo qzop --guardian-tick [--dry-run] [--only kernel,dns,tunnels,disk]` | One closed-loop pass by hand (what the timer runs) |
+| `sudo qzop --guardian-unfreeze KEY\|all` | Close a circuit breaker / lift the SSH dead-man freeze |
 | `sudo qzop --backup` | Atomic snapshot to `/var/backups/qzop/<timestamp>/` |
 | `sudo qzop --list-backups` | List snapshots |
 | `sudo qzop --rollback --dry-run --diff` | Show exactly what a rollback would change |
@@ -83,6 +113,7 @@ keys are accepted, with safe characters only, and environment variables win:
 | `sudo qzop --tune-dns --verify` | Cache MISS→HIT, SIGUSR1 stats, resolv.conf, x-ui `config.json`; Before/After table (rc 1 = drift) |
 | `sudo qzop --tune-tunnels --dry-run` | Phase 4: DF-ping PMTU per tunnel peer, mtu plan, IDLE-BURNING check; changes nothing |
 | `sudo qzop --tune-tunnels` | mtu + LimitNOFILE drop-ins, one-at-a-time health-gated restarts, verify, auto-rollback |
+| `sudo qzop --tune-tunnels --mss-clamp` | Also clamp TCP MSS to the route MTU on packet tunnels with PMTU < 1500 (own nftables table `inet qzop_mss`) |
 | `sudo qzop --tune-tunnels --clean-idle-tunnels` | Also `disable --now` tunnels confirmed IDLE-BURNING (never without this flag or a per-tunnel "y") |
 | `sudo qzop --tune-disk --dry-run` / `--tune-disk` / `--verify` | Phase 4: journald cap, `/etc/logrotate.d/qzop`, apt cache, swapfile on small VMs |
 | `sudo qzop --update` | Atomic self-update (see above) |
@@ -226,18 +257,23 @@ Files it may create: `/etc/dnsmasq.d/99-qzop-dns.conf`,
 | Evidence | Decision |
 |---|---|
 | transport of every backhaul / backhaul_premium unit (TOML parsed with comments stripped: `#spoof_dst_ip` etc. are ignored) | only raw-packet transports get an `mtu` (`ipx` 40 B, `gre` 24 B, `ip` 20 B overhead). `tcp/ws/wss/*mux` ride TCP (no fragmentation of tunnel packets); `udp/kcp/quic` size their own datagrams: left alone, with the reason |
-| DF-ping path MTU to `dst_ip` / `remote_addr` (2 probes per size, binary search, then confirmed: N fits and N+1 does not) | `mtu = PMTU − overhead` (`--mtu-margin` subtracts more). **Lowered** when `mtu + overhead > PMTU` (silent fragmentation/drops); **raised** only for a gain of at least 20 B. ICMP filtered → `PMTU = blocked`, **no change**; an unreproducible measurement → no change; below 1280 → no change, path anomaly reported |
+| DF-ping path MTU to `dst_ip` / `remote_addr` (2 probes per size, binary search, then confirmed: N fits and N+1 does not) | `mtu = PMTU − overhead − margin`; the margin defaults to **40 B** (`--mtu-margin 40`: a 1500 PMTU on `ipx` gives 1420, headroom for PPPoE/VLAN/provider encapsulation further along the path; `--mtu-margin 0` sizes exactly). **Lowered** when `mtu + overhead > PMTU` (silent fragmentation/drops); **raised** only for a gain of at least 20 B. ICMP filtered → `PMTU = blocked`, **no change**; an unreproducible measurement → no change; below 1280 → no change, path anomaly reported |
 | config `mtu` vs the live TUN/GRE MTU | an edit is made only if this build demonstrably maps `mtu` to the interface (equal before), the tunnel runs under systemd, its config is not shared, and the peer is not routed through the tunnel itself |
 | unit `LimitNOFILE`, process limits | `99-qzop.conf` drop-in `LimitNOFILE=1048576` on every `backhaul*` unit (same content as Phase 2, never a restart: `daemon-reload` + live `prlimit`) |
 | 2 s audit verdict + a 5 s confirmation sample (no traffic, CPU ≥ `QZOP_IDLE_BURN_CPU` % or RSS ≥ 200 MiB) | **IDLE-BURNING**: listed; disabled (`disable --now`) only with `--clean-idle-tunnels` or a per-tunnel "y" on a terminal. `--yes` never implies it |
-| PMTU < 1500 on a packet tunnel, `iptables-save`/`nft` | a `TCPMSS --clamp-mss-to-pmtu` rule is **suggested** when none exists; qzop never edits firewall rules |
+| `mtu` location in the TOML | `Backhaul_Premium` spoof configs keep it under `[tun]`, older ones under `[client]`/`[server]`: the section whose value matches the live interface MTU is edited (`[tun]` first), and only that line |
+| PMTU < 1500 on a packet tunnel, `iptables-save`/`nft` | a `TCPMSS --clamp-mss-to-pmtu` rule is **suggested**. With `--mss-clamp` qzop instead loads its **own** nftables table `inet qzop_mss` (forward hook, SYN only, `maxseg size set rt mtu`) from `/etc/qzop/qzop-mss.nft` via `qzop-mss.service` (survives reboots). Other tables (rtun, x-ui, the admin's) are never touched; `--rollback` deletes the table, unit and file |
 
 The TOML edit changes exactly one line (checked before the atomic same-directory
 rename); comments, tokens, spacing, CRLF and a missing final newline are kept.
 Tunnels are restarted **one at a time**, idle ones first and the busiest LIVE
 tunnel last. Each restart is gated: unit active with a new PID, interface UP
-with the new MTU (its previous `txqueuelen` restored), and for a LIVE tunnel RX
-**and** TX counters moving again within 20 s. A failed gate restores that TOML
+with the new MTU (its previous `txqueuelen` restored), the same PID still running
+after a settle period, and **zero fatal lines** in its journal since the restart
+(panic, bind errors, invalid config, fd exhaustion, ...). For a LIVE tunnel qzop
+also waits up to 20 s for RX and TX to move again; a tunnel that simply gets no
+user traffic in that quiet window is accepted (logged as a warning), never rolled
+back for silence alone. A failed gate restores that TOML
 from the snapshot and restarts the unit immediately; then the runner's full
 rollback runs. `--verify` checks units, interfaces (UP, MTU, txqueuelen),
 the mtu qzop set (drift = FAIL), traffic, `LimitNOFILE` (loaded and live) and
@@ -260,6 +296,81 @@ file off before deleting it and restores `fstab` byte for byte; the swapfile
 itself is recorded by existence only (never copied into a snapshot).
 Rotated/vacuumed logs and the apt cache cannot be restored, by design.
 
+## Phase 5: qzop-guardian (closed-loop self-healing)
+
+`sudo qzop --guardian` (or `--apply`) installs `qzop-guardian.timer`: every
+`QZOP_GUARD_INTERVAL` minutes (default 3) one pass runs under the same
+`/run/qzop.lock` as every other qzop command (it skips a tick, never waits, when
+an admin run holds the lock). It acts only on what qzop manages, and every
+pass is **Detect → Snapshot → Act → Verify live → Confirm or Roll back**:
+
+| Check | Detects | Acts (each through the module runner: snapshot, verify, auto-rollback) |
+|---|---|---|
+| kernel | `--tune-kernel --verify` drift: BBR, fq, `tcp_slow_start_after_idle=0`, buffers, conntrack, txqueuelen | re-applies the kernel module (no tunnel restart) |
+| dns | dnsmasq down or `127.0.0.1` silent; resolv.conf / x-ui.db / xray `config.json` drift (127.0.0.1 + `UseIP*`); cache hit latency | restarts dnsmasq; heals drift seen on 2 consecutive ticks with `--tune-dns --keep-upstreams`; every 6 h re-benchmarks upstreams and switches only when **2 of the last 3** benchmarks agree (cache flushed) |
+| dns emergency | dnsmasq cannot come back | **fail-safe**: resolv.conf → the fastest healthy upstream immediately (snapshotted, `getent` checked, else rolled back); back to the cache once dnsmasq answers |
+| tunnels | unit failed, auto-restart loop, NRestarts jump between ticks (≥ 3), STALLED for 2 consecutive ticks | `reset-failed` + restart, proven by a stable PID and a draining queue; units the admin disabled are never touched |
+| pmtu | every 30 min a dry PMTU plan per packet tunnel | the TOML `mtu` changes only when the same target came out of **2 of 3** probes (`--tune-tunnels --only <unit>`) |
+| disk | root ≥ 85 % (clears below 80 %: hysteresis); journald/logrotate drift | journald vacuum to its cap + `logrotate -f` of `/etc/logrotate.d/qzop` only (copytruncate); re-applies `--tune-disk` |
+
+Guards against flapping and runaway automation:
+
+- **Hysteresis**: stalls must persist, disk pressure has a 5-point band, DNS/PMTU switches need 2 of 3.
+- **Rate limit**: at most `QZOP_GUARD_RATE` (3) remediations per resource per hour.
+- **Exponential backoff** after a failed fix: 2, 4, 8 … min, capped at 1 h.
+- **Circuit breaker**: after `QZOP_GUARD_BREAKER` (3) failures a resource is frozen
+  for 6 h with the reason recorded, then gets one half-open trial (a failure
+  re-freezes at once). A fix the module finds nothing to change for freezes
+  immediately: it needs a human. `qzop --guardian-unfreeze KEY|all` resets it.
+- **SSH dead-man switch**: the SSH ports listening before the tick (sshd,
+  dropbear, socket-activated `ssh.socket`) must still listen after every
+  remediation. If not, the change is rolled back, an enabled but stopped SSH
+  unit is *started* (never restarted), and **every** guardian action is frozen
+  until `qzop --guardian-unfreeze all`.
+- **Audit trail**: one JSON line per detection, action, verification, rollback
+  and freeze in `/var/log/qzop/guardian.jsonl` (rotated by `/etc/logrotate.d/qzop`,
+  which `qzop-logrotate.timer` runs hourly with its own state file).
+  Human-readable module output goes to `/var/log/qzop/guardian.log`.
+
+State (`/var/lib/qzop/guardian/state.tsv`) is deliberately not part of
+snapshots: a rollback must not reset a circuit breaker. Tunables
+(`/etc/qzop/qzop.conf` or the environment): `QZOP_GUARD_INTERVAL`, `_RATE`,
+`_BREAKER`, `_BACKOFF`, `_BACKOFF_MAX`, `_FREEZE`, `_DISK_PCT`, `_DISK_CLEAR`,
+`_DNS_BENCH`, `_PMTU`, `_CONFIRM`, `_CHECKS`.
+
+## Phase 5: `--apply`, `--status`, `--audit --compare`
+
+`qzop --apply` records a **baseline snapshot** (live metrics plus every
+module's files), then runs kernel → dns → backhaul → disk → guardian. Each
+module shows its plan (or runs unattended with `--yes`), snapshots, applies,
+verifies and rolls itself back on failure; one failing module does not stop the
+next. The summary prints the three commands that matter next:
+
+```
+qzop --status                      # dashboard
+qzop --audit --compare <baseline>  # did it help?
+qzop --rollback <baseline>         # undo the whole pipeline
+```
+
+`qzop --status` shows on one screen: role, virtualization, vCPU, load per core,
+steal, health score; kernel (cc, qdisc, slow start, conntrack fill); DNS
+(dnsmasq, 127.0.0.1 latency, cache hit %, upstreams, resolv.conf drift); 3x-ui
+(xray DNS servers and freedom strategy); every Backhaul tunnel with its
+verdict, interface, MTU and live RX/TX; disk and swap; the guardian (timer,
+next run, last tick, the last result of each check), frozen or backing-off
+resources, the latest guardian actions and the latest snapshots. It runs no
+module verify itself: the `[guardian: ...]` column is what the last tick proved.
+
+`qzop --audit --compare <id>` measures again and diffs against the snapshot's
+`state/metrics.tsv` (health score, steal, load, softirq, RAM/swap, TCP RTT
+p50/p90, retransmits, listen overflows, softnet and NIC/TUN drops/s, conntrack
+fill, DNS latency and cache hit %, disk use, journald size, tunnel verdicts and
+MTUs, cc/qdisc). Each metric has a direction and a noise tolerance
+(max(absolute, relative × baseline)): **IMPROVED**, **UNCHANGED**, **REGRESSED**,
+or **CHANGED** for settings with no better/worse. Window metrics follow the
+traffic of the moment: compare at a similar hour. Baselines are pruned
+separately from regular snapshots (`QZOP_BASELINE_KEEP`, default 3).
+
 ## Snapshots and rollback
 
 ```
@@ -273,6 +384,7 @@ Rotated/vacuumed logs and the apt cache cannot be restored, by design.
 ├── sysctl/runtime.conf
 ├── state/netdev.tsv  txqueuelen, root qdisc (mq children too), RPS masks per interface
 ├── state/services.txt active/enabled state of related units (dnsmasq is returned to it)
+├── state/metrics.tsv live metrics at snapshot time (for --audit --compare)
 └── state/units.txt   units a module may stop/disable (e.g. an IDLE-BURNING tunnel)
 ```
 
@@ -319,9 +431,23 @@ sudo tests/unit_kernel.sh  # pure calculations, boot-order simulation, mocked /p
 tests/unit_dns.sh          # fake resolvers (Iran poisoning, SERVFAIL, dead), selection, dnsmasq stats, mocked x-ui.db
 tests/unit_tunnels.sh      # PMTU search vs a scripted ping, mtu math, TOML patching, planning gates, IDLE-BURNING
 tests/unit_disk.sh         # journald cap, swap decision table, logrotate coverage, rendered stanzas (logrotate -d)
+sudo tests/unit_guardian.sh  # backoff, rate limit, breaker + half-open, 2-of-3, stall hysteresis, SSH dead-man, JSON trail
+sudo tests/unit_compare.sh   # compare verdicts/tolerances, baseline pruning, MSS table (nft -c)
 sudo tests/test_update.sh  # updater: staging, corrupt/truncated archives, revert (QZOP_TEST_NETWORK=1 for GitHub)
-sudo tests/smoke.sh        # test VM / CI only: really applies and rolls back Phases 2-4
-                           # (fake TUN tunnels + a veth peer in a netns for --tune-tunnels)
+sudo tests/smoke.sh        # test VM / CI only: really applies and rolls back Phases 2-5
+                           # (fake TUN tunnels + a veth peer in a netns for --tune-tunnels,
+                           #  --apply, guardian drift heal / breaker / dead-man / DNS fail-safe)
+```
+
+### Releasing
+
+```bash
+git tag -a v1.0.0 -m "qzop v1.0.0" && git push origin v1.0.0
+```
+
+The `release` workflow re-runs ShellCheck and the unit tests, checks that the
+tag equals `QZOP_VERSION`, and publishes `qzop-v1.0.0.tar.gz`, `install.sh` and
+`SHA256SUMS` on the GitHub release.
 ```
 
 Requires bash ≥ 4.3 and Ubuntu 18.04+ or Debian 10+ (`--tune-dns` also needs

@@ -33,7 +33,7 @@ _QZOP_UPDATE_LOADED=1
 : "${QZOP_UPDATE_BASE_URL:=https://codeload.github.com}"
 : "${QZOP_BIN_LINK:=/usr/local/bin/qzop}"
 
-QZ_UPDATE_REQUIRED=(qzop lib/common.sh lib/metrics.sh lib/profiler.sh lib/backup.sh lib/status.sh lib/modules.sh lib/update.sh)
+QZ_UPDATE_REQUIRED=(qzop lib/common.sh lib/metrics.sh lib/profiler.sh lib/backup.sh lib/status.sh lib/modules.sh lib/update.sh lib/compare.sh lib/apply.sh)
 _QZ_UP_STAGE=""
 
 _qz_up_cleanup() {

@@ -24,7 +24,7 @@ QZOP_REPO=${QZOP_REPO:-alipersianmizban-cloud/qzop}
 QZOP_REF=${QZOP_REF:-main}
 QZOP_PREFIX=${QZOP_PREFIX:-/opt/qzop}
 QZOP_BIN=${QZOP_BIN:-/usr/local/bin/qzop}
-REQUIRED_FILES=(qzop lib/common.sh lib/metrics.sh lib/profiler.sh lib/backup.sh lib/status.sh lib/modules.sh lib/update.sh)
+REQUIRED_FILES=(qzop lib/common.sh lib/metrics.sh lib/profiler.sh lib/backup.sh lib/status.sh lib/modules.sh lib/update.sh lib/compare.sh lib/apply.sh)
 SRC_COMMIT=""
 SRC_KIND=""
 
@@ -173,6 +173,17 @@ install_tree() {
 }
 
 uninstall() {
+	# The timers run the qzop command: they go with it. Tuning files stay
+	# (undo them first with `qzop --rollback <baseline>` if wanted).
+	local u removed=0
+	for u in qzop-guardian.timer qzop-guardian.service qzop-logrotate.timer qzop-logrotate.service; do
+		[[ -f "/etc/systemd/system/$u" ]] || continue
+		if have systemctl; then systemctl disable --now "$u" >/dev/null 2>&1 || true; fi
+		rm -f -- "/etc/systemd/system/$u"
+		removed=1
+	done
+	if ((removed)) && have systemctl; then systemctl daemon-reload >/dev/null 2>&1 || true; fi
+	((removed)) && ok "qzop-guardian / qzop-logrotate timers removed"
 	[[ -L "$QZOP_BIN" ]] && rm -f -- "$QZOP_BIN"
 	[[ -d "$QZOP_PREFIX" ]] && rm -rf -- "$QZOP_PREFIX"
 	ok "qzop removed. Snapshots kept in /var/backups/qzop, logs in /var/log/qzop (delete manually if unwanted)."
@@ -255,7 +266,9 @@ main() {
   Next steps:
     sudo qzop --doctor           # dependency / environment check
     sudo qzop --audit            # read-only deep audit + health score
-    sudo qzop --backup           # take a snapshot before any future tuning
+    sudo qzop --apply --dry-run  # every module's evidence-based plan, nothing written
+    sudo qzop --apply            # baseline + kernel/dns/backhaul/disk/guardian, verified
+    sudo qzop --status           # one-screen dashboard
     sudo qzop                    # interactive menu
 
 EOF

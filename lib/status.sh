@@ -3,8 +3,15 @@
 #
 # qzop :: lib/status.sh  —  `qzop --status`
 # ---------------------------------------------------------------------------
-# Minimal live view (Phase 1). Read-only. Every refresh is one measurement
-# window, so all rates/percentages describe the last N seconds.
+# Read-only. Two views:
+#   (default)  one-screen dashboard: role, hardware/load/steal, health score,
+#              every module's live state, qzop-guardian (last tick per check,
+#              frozen resources, recent actions) and recent snapshots.
+#              It runs no module verify itself: the "GUARDIAN" column is what
+#              the last closed-loop tick proved, the rest is measured now.
+#   --live     the Phase 1 per-interface / per-process rate view.
+# Every refresh is one measurement window, so all rates/percentages describe
+# the last N seconds.
 # ---------------------------------------------------------------------------
 
 [[ -n "${_QZOP_STATUS_LOADED:-}" ]] && return 0
@@ -92,18 +99,281 @@ _st_render() {
 
 declare -ga _ST_PIDS=()
 
+# ===========================================================================
+# Dashboard
+# ===========================================================================
+# _st_word STATE -> coloured fixed-width state word
+_st_word() {
+	local c=$C_DIM
+	case "$1" in
+	OK) c=$C_GREEN ;;
+	WARN) c=$C_YELLOW ;;
+	FAIL) c=$C_RED ;;
+	esac
+	printf '%s%-5s%s' "$c" "$1" "$C_RESET"
+}
+
+# _st_row NAME STATE DETAIL [GUARDIAN]
+_st_row() {
+	printf ' %-10s %s %s' "$1" "$(_st_word "$2")" "$3"
+	[[ -n "${4:-}" ]] && printf '  %s[guardian: %s]%s' "$C_DIM" "$4" "$C_RESET"
+	printf '\n'
+}
+
+# _st_ago EPOCH -> "42s ago" / "3m ago" / "2h ago"
+_st_ago() {
+	local d=$(($(date +%s) - ${1:-0}))
+	((d < 0)) && d=0
+	if ((d < 120)); then printf '%ss ago' "$d"
+	elif ((d < 7200)); then printf '%sm ago' $((d / 60))
+	else printf '%sh ago' $((d / 3600)); fi
+}
+
+# Guardian's last word per check, from last.tsv: "status: detail"
+declare -gA _ST_GD=()
+_st_gd_last_load() {
+	_ST_GD=()
+	local f=${QZOP_GD_STATE_DIR:-/var/lib/qzop/guardian}/last.tsv ck st ep det
+	[[ -r "$f" ]] || return 0
+	while IFS=$'\t' read -r ck st ep det; do
+		[[ -n "$ck" ]] || continue
+		_ST_GD[$ck]="$st${det:+: $det}"
+		_ST_GD[$ck/epoch]=$ep
+		_ST_GD[$ck/status]=$st
+	done <"$f"
+	return 0
+}
+
+# Pull one string field out of a guardian.jsonl line (flat, string-only
+# objects written by gd_json, so a regex is exact enough).
+_st_jfield() { # LINE KEY
+	local re="\"$2\":\"(([^\"\\\\]|\\\\.)*)\""
+	[[ "$1" =~ $re ]] && printf '%s' "${BASH_REMATCH[1]//\\\"/\"}"
+	return 0
+}
+
+_st_kernel() {
+	local cc qd ssai ctp managed=0 st=OK det
+	[[ -f "${QZOP_KZ_ROOT:-}${KZ_F_SYSCTL:-/etc/sysctl.d/99-qzop-net.conf}" ]] && managed=1
+	cc=$(m_get kernel/tcp_congestion_control)
+	qd=$(m_get kernel/default_qdisc)
+	ssai=$(read_first_line /proc/sys/net/ipv4/tcp_slow_start_after_idle 2>/dev/null || echo '?')
+	ctp=$(m_get kernel/conntrack_pct)
+	det="${cc:-?} + ${qd:-?}, slow_start_after_idle=$ssai${ctp:+, conntrack ${ctp}%}"
+	if [[ "$cc" != bbr* || "$qd" != fq* || "$ssai" != 0 ]]; then
+		if ((managed)); then st=WARN; else st=INFO; fi
+	fi
+	((managed)) || det+=" (not tuned by qzop: qzop --tune-kernel)"
+	_st_row Kernel "$st" "$det" "${_ST_GD[kernel]:-}"
+}
+
+_st_dns() {
+	local conf="${QZOP_DZ_ROOT:-}${DZ_F_CONF:-/etc/dnsmasq.d/99-qzop-dns.conf}" st=OK det ns r rc ms hit up
+	ns=$(awk '$1 == "nameserver" { print $2; exit }' /etc/resolv.conf 2>/dev/null || true)
+	if [[ ! -f "$conf" ]]; then
+		_st_row DNS INFO "resolver ${ns:-none} (no local cache by qzop: qzop --tune-dns)" "${_ST_GD[dns]:-}"
+		return 0
+	fi
+	up=""
+	if declare -F _dz_our_upstreams >/dev/null; then up=$(_dz_our_upstreams); fi
+	if ! qz_svc_active dnsmasq; then
+		_st_row DNS FAIL "dnsmasq NOT running; resolv.conf -> ${ns:-none}" "${_ST_GD[dns]:-}"
+		return 0
+	fi
+	r=$(declare -F dz_query >/dev/null && dz_query 127.0.0.1 "${QZOP_DNS_TEST_DOMAIN:-cloudflare.com}" 2 || echo timeout)
+	read -r rc ms _ <<<"$r"
+	hit=$(_cmp_cache_hit 2>/dev/null || true)
+	det="dnsmasq up, 127.0.0.1 "
+	if [[ "$rc" == 0 ]] && is_num "$ms"; then det+="${ms} ms"; else det+="no answer"; st=FAIL; fi
+	det+=", cache hit ${hit:-?}%, upstreams ${up:-?}"
+	if [[ "$ns" != 127.0.0.1 ]]; then
+		[[ "$st" == OK ]] && st=WARN
+		det+=", resolv.conf -> ${ns:-none} (drift)"
+	fi
+	_st_row DNS "$st" "$det" "${_ST_GD[dns]:-}"
+}
+
+_st_xui() {
+	local cfg=${XRAY_CONFIG:-} srv strat fr st=OK
+	if [[ "$(m_get xui/installed)" != yes && -z "$cfg" ]]; then
+		_st_row 3x-ui - "not installed"
+		return 0
+	fi
+	if [[ -z "$cfg" || ! -r "$cfg" ]] || ! declare -F _dz_cfg_state >/dev/null || ! have python3; then
+		_st_row 3x-ui INFO "installed (xray config.json not readable here)"
+		return 0
+	fi
+	read -r srv strat fr <<<"$(_dz_cfg_state "$cfg")"
+	if [[ ",$srv," != *",127.0.0.1,"* || "$fr" != *UseIP* ]]; then
+		st=WARN
+		[[ -f "${QZOP_DZ_ROOT:-}${DZ_F_CONF:-/etc/dnsmasq.d/99-qzop-dns.conf}" ]] || st=INFO
+	fi
+	_st_row 3x-ui "$st" "xray dns ${srv:-?} (${strat:--}), freedom ${fr:--}, x-ui $(m_get xui/service_active)"
+}
+
+_st_tunnels() {
+	local id u v ifc mtu good=0 bad=0 st=OK
+	local -a lines=()
+	if ((${#BH_IDS[@]} == 0)); then
+		_st_row Tunnels - "no Backhaul units found" "${_ST_GD[tunnels]:-}"
+		return 0
+	fi
+	for id in "${BH_IDS[@]}"; do
+		u=${BH[$id/unit]:-$id}
+		v=$(m_get "backhaul/$id/verdict")
+		ifc=${BH[$id/ifaces]:-}
+		ifc=${ifc%% *}
+		mtu=""
+		[[ -n "$ifc" && -r "/sys/class/net/$ifc/mtu" ]] && mtu=$(read_first_line "/sys/class/net/$ifc/mtu")
+		case "$v" in
+		LIVE | IDLE) good=$((good + 1)) ;;
+		STALLED | FAILED | CRASH-LOOP | IDLE-BURNING) bad=$((bad + 1)) ;;
+		esac
+		lines+=("$(printf '   %-34s %-12s %-10s mtu %-5s RX %-11s TX %s' "${u:0:34}" "${v:-?}" "${ifc:--}" "${mtu:--}" \
+			"$(human_rate "${W_RX_BPS[${ifc:-_}]:-0}")" "$(human_rate "${W_TX_BPS[${ifc:-_}]:-0}")")")
+	done
+	((bad)) && st=FAIL
+	_st_row Tunnels "$st" "$good healthy, $bad unhealthy (of ${#BH_IDS[@]})" "${_ST_GD[tunnels]:-}"
+	printf '%s\n' "${lines[@]}"
+}
+
+_st_disk() {
+	local pct jb sw stk st=OK
+	stk=$(m_get mem/swap_total_kb)
+	is_uint "$stk" || stk=0
+	pct=$(m_get disk/root_used_pct)
+	jb=$(m_get disk/journald_bytes)
+	sw=$(m_get mem/swap_used_pct)
+	if is_uint "${pct%%.*}"; then
+		((${pct%%.*} >= ${QZOP_GUARD_DISK_PCT:-85})) && st=WARN
+		((${pct%%.*} >= 95)) && st=FAIL
+	fi
+	_st_row Disk/Swap "$st" "root ${pct:-?}% used, journald $(human_bytes "${jb:-0}"), swap ${sw:-0}% used of $(human_bytes $((stk * 1024)))" "${_ST_GD[disk]:-}"
+}
+
+_st_guardian() {
+	local timer=${GD_TIMER:-qzop-guardian.timer} st=OK det next tick="" iv
+	iv=${QZOP_GUARD_INTERVAL:-3}
+	if ! has_systemd; then
+		_st_row Guardian - "needs systemd"
+		return 0
+	fi
+	if [[ ! -f "/etc/systemd/system/$timer" ]]; then
+		_st_row Guardian - "not installed (qzop --guardian, or qzop --apply)"
+		return 0
+	fi
+	if qz_svc_active "$timer"; then
+		next=$(run_to 5 systemctl show "$timer" -p NextElapseUSecRealtime --value 2>/dev/null || true)
+		det="timer active, next ${next:-?}"
+	else
+		st=FAIL det="timer NOT active (systemctl enable --now $timer)"
+	fi
+	if [[ -n "${_ST_GD[tick/epoch]:-}" ]]; then
+		tick=${_ST_GD[tick/epoch]}
+		det+=", last tick $(_st_ago "$tick") (${_ST_GD[tick/status]:-?})"
+		(($(date +%s) - tick > iv * 120 + 120)) && [[ "$st" == OK ]] && st=WARN det+=" - overdue"
+	else
+		det+=", no tick yet"
+	fi
+	[[ "${_ST_GD[tick/status]:-}" == deadman ]] && st=FAIL
+	_st_row Guardian "$st" "$det"
+}
+
+_st_frozen() {
+	declare -F gd_state_load >/dev/null || return 0
+	[[ -r "${QZOP_GD_STATE_DIR:-/var/lib/qzop/guardian}/state.tsv" ]] || return 0
+	local rows k w why
+	gd_state_load
+	rows=$(gd_frozen_list 2>/dev/null || true)
+	[[ -n "$rows" ]] || return 0
+	printf ' %sCircuit breaker / backoff%s  (clear: qzop --guardian-unfreeze <key|all>)\n' "$C_BOLD" "$C_RESET"
+	while IFS=$'\t' read -r k w why; do
+		printf '   %s%-14s%s %-26s %s\n' "$C_YELLOW" "$k" "$C_RESET" "$w" "${why:0:70}"
+	done <<<"$rows"
+}
+
+_st_events() {
+	local f=${QZOP_LOG_DIR:-/var/log/qzop}/guardian.jsonl line ev res c ts
+	local -a ls=()
+	[[ -r "$f" ]] || return 0
+	mapfile -t ls < <(tail -n 400 -- "$f" 2>/dev/null | grep -v '"dry":"1"' | grep -vE '"event":"(probe|skip)"' | tail -n "${1:-6}" || true)
+	((${#ls[@]})) || return 0
+	printf ' %sRecent guardian actions%s  (%s)\n' "$C_BOLD" "$C_RESET" "$f"
+	for line in "${ls[@]}"; do
+		ts=$(_st_jfield "$line" ts)
+		res=$(_st_jfield "$line" res)
+		ev=$(_st_jfield "$line" event)
+		c=$(_st_jfield "$line" result)
+		case "$c" in
+		ok | start | healed | cleared | unfrozen) c="$C_GREEN$c$C_RESET" ;;
+		fail | frozen | rolledback | deadman | down | drift) c="$C_YELLOW$c$C_RESET" ;;
+		esac
+		printf '   %s %-12s %-10s %s  %s\n' "${ts:5:11}" "${res:0:12}" "${ev:0:10}" "$c" "$(_st_jfield "$line" detail | cut -c1-70)"
+	done
+}
+
+_st_snapshots() {
+	local id
+	local -a ids=()
+	mapfile -t ids < <(bk_list_ids 2>/dev/null | tail -n "${1:-3}")
+	((${#ids[@]})) || return 0
+	printf ' %sRecent snapshots%s  (qzop --rollback ID | qzop --audit --compare ID)\n' "$C_BOLD" "$C_RESET"
+	for id in "${ids[@]}"; do
+		printf '   %-22s %-28s %s\n' "$id" "$(bk_meta "$id" REASON 2>/dev/null | cut -c1-28)" \
+			"$([[ -r "$QZOP_BACKUP_ROOT/$id/state/metrics.tsv" ]] && echo "(has metrics)")"
+	done
+}
+
+_st_dashboard() {
+	local col=$C_GREEN sc=${SCORE_TOTAL:-?} st
+	is_uint "$sc" && { ((sc < 75)) && col=$C_YELLOW; ((sc < 60)) && col=$C_RED; }
+	printf '%sqzop %s status%s  %s  %(%Y-%m-%d %H:%M:%S)T  role %s%s%s (%s)\n' "$C_BOLD" "$QZOP_VERSION" "$C_RESET" \
+		"$(m_get system/hostname)" -1 "$C_BOLD" "$(m_get role/detected)" "$C_RESET" "$(m_get role/confidence)"
+	st=OK
+	fcmp "$(m_get cpu/steal_pct || echo 0)" ">" 5 && st=WARN
+	fcmp "$(m_get cpu/load_ratio1 || echo 0)" ">" 1.5 && st=WARN
+	fcmp "$(m_get cpu/steal_pct || echo 0)" ">" 15 && st=FAIL
+	_st_row System "$st" "$(m_get system/virtualization) $(m_get cpu/vcpus) vCPU, load/core $(m_get cpu/load_ratio1), steal $(m_get cpu/steal_pct)%, softirq $(m_get cpu/softirq_pct)%, mem avail $(m_get mem/available_pct)%"
+	printf ' %-10s %s%s / 100 (grade %s)%s   %s(qzop --audit for the findings)%s\n\n' "Health" "$col$C_BOLD" "$sc" \
+		"${SCORE_GRADE:-?}" "$C_RESET" "$C_DIM" "$C_RESET"
+	_st_gd_last_load
+	_st_kernel
+	_st_dns
+	_st_xui
+	_st_tunnels
+	_st_disk
+	_st_guardian
+	printf '\n'
+	_st_frozen
+	_st_events 6
+	_st_snapshots 3
+	return 0
+}
+
+status_usage() {
+	cat <<EOF
+Usage: qzop --status [--once] [--interval SECONDS] [--live]
+
+  (default)   one-screen dashboard; refreshes every 10s on a terminal
+  --once      print one screen and exit (default when not on a terminal)
+  --interval  refresh period (dashboard: 5..300, --live: 1..60 seconds)
+  --live      per-interface / per-process rates (Phase 1 view, 2s refresh)
+EOF
+}
+
 status_main() {
-	local once=0 interval=2
+	local once=0 interval="" live=0
 	while (($#)); do
 		case "$1" in
 		--once) once=1 ;;
+		--live) live=1 ;;
 		--interval)
 			shift
-			if ! { is_uint "${1:-}" && (($1 >= 1 && $1 <= 60)); }; then die "--interval needs 1..60 seconds"; fi
+			if ! { is_uint "${1:-}" && (($1 >= 1 && $1 <= 300)); }; then die "--interval needs 1..300 seconds"; fi
 			interval=$1
 			;;
 		-h | --help)
-			printf 'Usage: qzop --status [--once] [--interval SECONDS]\n'
+			status_usage
 			return 0
 			;;
 		*) die "unknown status option: $1" 2 ;;
@@ -117,14 +387,29 @@ status_main() {
 		printf '\e[?25l'
 	fi
 	local out
+	if ((live)); then
+		interval=${interval:-2}
+		((interval <= 60)) || die "--live --interval needs 1..60 seconds"
+		while :; do
+			mx_proc_scan
+			mapfile -t _ST_PIDS < <(mx_find_pids '^(xray|x-ui$|[Bb]ackhaul|gost$|realm$|haproxy$)')
+			mx_window_sample "$interval" "${_ST_PIDS[@]}"
+			out=$(_st_render)
+			((once)) || printf '\e[H\e[2J'
+			printf '%s\n' "$out"
+			((once)) && break
+		done
+		return 0
+	fi
+	interval=${interval:-10}
+	((interval >= 5)) || interval=5
 	while :; do
-		mx_proc_scan
-		mapfile -t _ST_PIDS < <(mx_find_pids '^(xray|x-ui$|[Bb]ackhaul|gost$|realm$|haproxy$)')
-		mx_window_sample "$interval" "${_ST_PIDS[@]}"
-		out=$(_st_render)
+		audit_collect 2 >/dev/null 2>&1 || true
+		out=$(_st_dashboard)
 		((once)) || printf '\e[H\e[2J'
 		printf '%s\n' "$out"
 		((once)) && break
+		sleep "$((interval > 2 ? interval - 2 : 1))"
 	done
 	return 0
 }

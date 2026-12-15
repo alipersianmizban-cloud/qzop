@@ -372,7 +372,8 @@ _dk_plan_logrotate() {
 	done
 	pats=$(dk_lr_patterns "${others[@]}")
 	if ((DK_SMALL)); then xmax=20M xrot=2; else xmax=50M xrot=3; fi
-	cands=("$QZOP_LOG_DIR/*.log")
+	# qzop logs + the guardian audit trail (guardian.jsonl, appended with >>)
+	cands=("$QZOP_LOG_DIR/*.log" "$QZOP_LOG_DIR/*.jsonl")
 	if [[ -f "$DK_DNSMASQ_LOG" ]] || grep -qs "^log-facility=$DK_DNSMASQ_LOG" /etc/dnsmasq.d/99-qzop-dns.conf; then
 		cands+=("$DK_DNSMASQ_LOG")
 	fi

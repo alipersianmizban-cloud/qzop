@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# shellcheck shell=bash
+# shellcheck disable=SC2034  # runner globals set in subshells are read by lib/modules.sh
+#
+# qzop :: lib/apply.sh  —  `qzop --apply`: the whole pipeline in one run
+# ---------------------------------------------------------------------------
+#   baseline snapshot (live metrics, for `qzop --audit --compare`)
+#   -> kernel -> dns -> backhaul -> disk -> guardian
+#
+# Every module keeps its own contract: fresh evidence -> plan -> confirm ->
+# snapshot -> apply -> closed-loop verify -> automatic rollback on failure.
+# A module that fails (or is declined) does not stop the next one: they are
+# independent and each is rolled back on its own. One lock covers the run,
+# so qzop-guardian never interleaves with it.
+# ---------------------------------------------------------------------------
+
+[[ -n "${_QZOP_APPLY_LOADED:-}" ]] && return 0
+_QZOP_APPLY_LOADED=1
+
+QZ_APPLY_STEPS=(kernel dns backhaul disk guardian)
+
+apply_usage() {
+	cat <<EOF
+Usage: qzop --apply [--yes] [--dry-run] [--skip LIST] [--mss-clamp] [--no-baseline]
+
+Runs the whole pipeline: baseline snapshot, then ${QZ_APPLY_STEPS[*]}.
+  --yes          no prompts (idle tunnels are still never disabled unattended)
+  --dry-run      every module's plan only; nothing is written
+  --skip LIST    e.g. --skip backhaul,guardian
+  --mss-clamp    also clamp TCP MSS on packet tunnels whose PMTU < 1500
+                 (nftables table inet qzop_mss; removed by --rollback)
+  --no-baseline  do not record the metrics baseline snapshot
+Each module snapshots first and rolls itself back when its verify fails.
+Undo everything: qzop --rollback <baseline id printed at the end>
+EOF
+}
+
+# _ap_args_for ID -> module arguments for this step (one per line)
+_ap_args_for() {
+	case "$1" in
+	backhaul) ((AP_MSS)) && printf '%s\n' --mss-clamp ;;
+	esac
+	return 0
+}
+
+AP_MSS=0
+
+apply_main() {
+	local dry=0 skip="" baseline=1 id rc res snap rf base=""
+	local -a steps=() margs=() rows=()
+	while (($#)); do
+		case "$1" in
+		--yes | -y) QZOP_ASSUME_YES=1 ;;
+		--dry-run | --plan) dry=1 ;;
+		--skip)
+			shift
+			[[ "${1:-}" =~ ^[a-z,]+$ ]] || die "--skip needs a list like backhaul,guardian" 2
+			skip=$1
+			;;
+		--mss-clamp) AP_MSS=1 ;;
+		--no-baseline) baseline=0 ;;
+		-h | --help)
+			apply_usage
+			return 0
+			;;
+		*) die "--apply: unknown option $1 (see qzop --apply --help)" 2 ;;
+		esac
+		shift
+	done
+	for id in "${QZ_APPLY_STEPS[@]}"; do
+		[[ ",$skip," == *",$id,"* ]] && continue
+		[[ "${QZ_MOD_STATUS[$id]:-}" == ready ]] || continue
+		steps+=("$id")
+	done
+	((${#steps[@]})) || die "--apply: nothing left to run" 2
+
+	if ((dry)); then
+		for id in "${steps[@]}"; do
+			printf '\n%s%s== [%s] %s (dry run) ==%s\n' "$C_BOLD" "$C_MAGENTA" "$id" "${QZ_MOD_TITLE[$id]}" "$C_RESET"
+			mapfile -t margs < <(_ap_args_for "$id")
+			rc=0
+			(
+				qz_subshell_init
+				qz_module_run "$id" --dry-run "${margs[@]}"
+			) || rc=$?
+			rows+=("$id"$'\t'"$( ((rc == 0)) && echo planned || echo "plan failed (rc=$rc)")"$'\t'"-")
+		done
+		_ap_summary "" "${rows[@]}"
+		log_info "dry run: nothing was changed. Apply with: qzop --apply --yes"
+		return 0
+	fi
+
+	require_root --apply
+	qz_enable_file_log
+	qz_lock_acquire
+	printf '%sqzop %s --apply%s: baseline -> %s\n' "$C_BOLD" "$QZOP_VERSION" "$C_RESET" "${steps[*]// / -> }"
+	printf '  each module shows its plan, snapshots, verifies live and rolls itself back on failure\n'
+	qz_confirm "Run the pipeline now?" || die "aborted by user" 1
+
+	if ((baseline)); then
+		log_info "recording the metrics baseline (live measurement before any change) ..."
+		audit_collect 2 >/dev/null 2>&1 || true
+		local roots
+		roots=$(mktemp)
+		# every module's own roots too, so that rolling back to the baseline
+		# undoes the whole pipeline (files qzop creates later are removed)
+		{
+			bk_collect_roots
+			for id in "${steps[@]}"; do "${id}_backup_roots" || true; done
+		} >"$roots" 2>/dev/null || true
+		if backup_create "baseline:apply" "$roots" >/dev/null; then
+			base=$QZOP_LAST_SNAPSHOT
+			log_ok "baseline $base (health score ${SCORE_TOTAL:-?})"
+		else
+			log_warn "baseline snapshot failed: continuing without it"
+		fi
+		rm -f -- "$roots"
+	fi
+
+	local failed=0
+	for id in "${steps[@]}"; do
+		printf '\n%s%s== [%s] %s ==%s\n' "$C_BOLD" "$C_MAGENTA" "$id" "${QZ_MOD_TITLE[$id]}" "$C_RESET"
+		mapfile -t margs < <(_ap_args_for "$id")
+		rf=$(mktemp)
+		rc=0
+		(
+			qz_subshell_init
+			# the module measures for itself: its snapshot must not carry the
+			# baseline's (now stale) metrics
+			QZ_AUDIT_DONE=0
+			QZOP_RUN_RESULT_FILE=$rf
+			qz_module_run "$id" "${margs[@]}"
+		) || rc=$?
+		res="" snap=""
+		read -r res snap <"$rf" 2>/dev/null || true
+		rm -f -- "$rf"
+		if [[ -z "$res" ]]; then
+			if ((rc == 0)); then res="done"; else res="failed (rc=$rc)"; fi
+		fi
+		case "$res" in
+		applied | noop | done | aborted) : ;;
+		*) failed=$((failed + 1)) ;;
+		esac
+		rows+=("$id"$'\t'"$res"$'\t'"${snap:--}")
+	done
+	_ap_summary "$base" "${rows[@]}"
+	((failed == 0))
+}
+
+# _ap_summary BASELINE ROW... (row: id<TAB>result<TAB>snapshot)
+_ap_summary() {
+	local base=$1 r id res snap c
+	shift
+	printf '\n%s%-10s %-22s %s%s\n' "$C_BOLD" MODULE RESULT SNAPSHOT "$C_RESET"
+	for r in "$@"; do
+		IFS=$'\t' read -r id res snap <<<"$r"
+		case "$res" in
+		applied | planned) c=$C_GREEN ;;
+		noop) c=$C_DIM res="no change needed" ;;
+		aborted) c=$C_YELLOW res="declined" ;;
+		*) c=$C_RED ;;
+		esac
+		printf '%-10s %s%-22s%s %s\n' "$id" "$c" "$res" "$C_RESET" "$snap"
+	done
+	if [[ -n "$base" ]]; then
+		printf '\nbaseline: %s\n' "$base"
+		printf '  live dashboard     qzop --status\n'
+		printf '  before vs after    qzop --audit --compare %s\n' "$base"
+		printf '  undo everything    qzop --rollback %s\n' "$base"
+	fi
+	return 0
+}

@@ -1,0 +1,411 @@
+#!/usr/bin/env bash
+#
+# Unit tests for modules/50-guardian.sh: backoff, rate limit, circuit breaker
+# (closed -> open -> half-open -> closed/re-open), skip-event de-duplication,
+# 2-of-3 anti-flapping (DNS bench, PMTU), stall hysteresis and NRestarts
+# deltas for tunnels, disk-pressure hysteresis, the SSH dead-man switch (with
+# a scripted `ss`), transaction outcomes (applied / rolled back / noop /
+# dead-man), state persistence, JSON audit-trail validity and unfreeze.
+# Everything runs against a temp state/log dir with stubbed side effects.
+#
+# shellcheck disable=SC2034  # globals below are read by the sourced modules
+# shellcheck disable=SC2317  # stubs are called by the module under test
+set -euo pipefail
+
+REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+T=$(mktemp -d /tmp/qzop-unit.XXXXXX)
+trap 'rm -rf -- "$T"' EXIT
+pass=0 fail=0
+
+ok() { pass=$((pass + 1)); }
+eq() { # NAME GOT WANT
+	if [[ "$2" == "$3" ]]; then
+		ok
+	else
+		fail=$((fail + 1))
+		printf 'FAIL %s: got [%s] want [%s]\n' "$1" "$2" "$3" >&2
+	fi
+}
+yes_() { # NAME cmd...
+	local n=$1
+	shift
+	if "$@"; then ok; else
+		fail=$((fail + 1))
+		printf 'FAIL %s\n' "$n" >&2
+	fi
+}
+no_() { # NAME cmd...
+	local n=$1
+	shift
+	if "$@"; then
+		fail=$((fail + 1))
+		printf 'FAIL %s (expected false)\n' "$n" >&2
+	else ok; fi
+}
+
+export QZOP_HOME=$REPO NO_COLOR=1
+export QZOP_GD_STATE_DIR="$T/state" QZOP_LOG_DIR="$T/log" QZOP_LOCK_FILE="$T/qzop.lock"
+export QZOP_GD_SS="$T/ss"
+mkdir -p "$QZOP_GD_STATE_DIR" "$QZOP_LOG_DIR"
+# shellcheck source=lib/common.sh
+source "$REPO/lib/common.sh"
+# shellcheck source=lib/metrics.sh
+source "$REPO/lib/metrics.sh"
+# shellcheck source=lib/profiler.sh
+source "$REPO/lib/profiler.sh"
+# shellcheck source=lib/backup.sh
+source "$REPO/lib/backup.sh"
+# shellcheck source=lib/compare.sh
+source "$REPO/lib/compare.sh"
+# shellcheck source=lib/modules.sh
+source "$REPO/lib/modules.sh"
+qz_modules_load
+qz_init_colors
+QZOP_QUIET=1
+JL="$QZOP_LOG_DIR/guardian.jsonl"
+NOW0=$(date +%s)
+
+# fresh in-memory state at time NOW
+reset_state() {
+	GD_FAILS=() GD_NEXT=() GD_FROZEN=() GD_REASON=() GD_ACTS=() GD_STREAK=() GD_HIST=() GD_EXTRA=() GD_KEYS=()
+	GD_NOW=${1:-1000000} GD_DRY=0 GD_TICK=test GD_SSH0="" GD_DEADMAN=0 GD_LAST=()
+	: >"$JL"
+	rm -f -- "$QZOP_GD_STATE_DIR"/*
+}
+events() { grep -c "\"res\":\"$1\",\"event\":\"$2\"" "$JL" || true; }
+
+# --- backoff -----------------------------------------------------------------
+eq "backoff 0 failures" "$(gd_backoff 0)" 0
+eq "backoff 1" "$(gd_backoff 1)" 120
+eq "backoff 2 doubles" "$(gd_backoff 2)" 240
+eq "backoff 3" "$(gd_backoff 3)" 480
+eq "backoff capped" "$(gd_backoff 12)" 3600
+
+# --- recent / count ----------------------------------------------------------
+eq "recent keeps the last hour" "$(gd_recent "100,4000,6900" 7000)" "4000,6900"
+eq "recent custom window" "$(gd_recent "100,4000,6900" 7000 101)" "6900"
+eq "recent ignores junk" "$(gd_recent "x,6999" 7000)" "6999"
+eq "count empty" "$(gd_count "")" 0
+eq "count 3" "$(gd_count "1,2,3")" 3
+
+# --- gate --------------------------------------------------------------------
+N=100000
+eq "gate ok" "$(gd_gate 0 0 0 "" $N)" ok
+eq "gate frozen" "$(gd_gate 3 0 $((N + 10)) "" $N)" frozen
+eq "gate half-open after the freeze" "$(gd_gate 3 0 $((N - 10)) "" $N)" halfopen
+eq "gate backoff" "$(gd_gate 1 $((N + 60)) 0 "" $N)" backoff
+eq "gate backoff over" "$(gd_gate 1 $((N - 1)) 0 "" $N)" ok
+eq "gate rate limit (3/h)" "$(gd_gate 0 0 0 "$((N - 100)),$((N - 50)),$((N - 10))" $N)" rate
+eq "gate rate window slides" "$(gd_gate 0 0 0 "$((N - 4000)),$((N - 50)),$((N - 10))" $N)" ok
+yes_ "breaker at 3 failures" gd_breaker 3 ok
+no_ "no breaker at 2" gd_breaker 2 ok
+yes_ "half-open failure re-opens at once" gd_breaker 1 halfopen
+
+# --- 2-of-3 anti-flapping -----------------------------------------------------
+hs=$(gd_hist_push "" a)
+hs=$(gd_hist_push "$hs" b)
+hs=$(gd_hist_push "$hs" c)
+hs=$(gd_hist_push "$hs" d)
+eq "history keeps the last 3" "$hs" "b,c,d"
+yes_ "2of3 a,b,a" gd_2of3 "a,b,a" a
+no_ "2of3 a,b,c" gd_2of3 "a,b,c" a
+no_ "2of3 one probe is not enough" gd_2of3 "keep,keep,raise:1420" "raise:1420"
+yes_ "2of3 raise,keep,raise" gd_2of3 "raise:1420,keep,raise:1420" "raise:1420"
+no_ "2of3 flapping raise/lower" gd_2of3 "raise:1420,lower:1360,keep" "raise:1420"
+
+# --- disk hysteresis ----------------------------------------------------------
+eq "disk 84% idle" "$(gd_disk_state 84 0)" idle
+eq "disk 85% act" "$(gd_disk_state 85 0)" act
+eq "disk 83% while active holds" "$(gd_disk_state 83 1)" hold
+eq "disk 80% while active holds" "$(gd_disk_state 80 1)" hold
+eq "disk 79% clears" "$(gd_disk_state 79 1)" clear
+eq "disk junk" "$(gd_disk_state x 1)" idle
+seq_states=""
+active=0
+for p in 84 86 84 83 86 82 79 84; do
+	st=$(gd_disk_state "$p" "$active")
+	seq_states+="$st "
+	case "$st" in act) active=1 ;; clear) active=0 ;; esac
+done
+eq "no flapping around 85%" "$seq_states" "idle act hold hold act hold clear idle "
+
+# --- tunnel verdicts ----------------------------------------------------------
+eq "tunnel failed" "$(gd_tunnel_bad FAILED failed failed 0)" failed
+eq "tunnel auto-restart" "$(gd_tunnel_bad UNKNOWN activating auto-restart 0)" restart-loop
+eq "tunnel NRestarts +3 between ticks" "$(gd_tunnel_bad LIVE active running 3)" restart-loop
+eq "old CRASH-LOOP verdict, running fine now" "$(gd_tunnel_bad CRASH-LOOP active running 0)" ""
+eq "tunnel stalled" "$(gd_tunnel_bad STALLED active running 0)" stalled
+eq "tunnel live" "$(gd_tunnel_bad LIVE active running 0)" ""
+eq "tunnel stopped by admin" "$(gd_tunnel_bad STOPPED inactive dead 0)" ""
+
+# --- SSH port detection -------------------------------------------------------
+SS_OUT='LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=812,fd=3))
+LISTEN 0 128 [::]:22 [::]:* users:(("sshd",pid=812,fd=4))
+LISTEN 0 4096 0.0.0.0:2222 0.0.0.0:* users:(("systemd",pid=1,fd=50))
+LISTEN 0 4096 0.0.0.0:80 0.0.0.0:* users:(("nginx",pid=99,fd=6))
+LISTEN 0 4096 0.0.0.0:2053 0.0.0.0:* users:(("x-ui",pid=77,fd=9))'
+eq "ssh ports: sshd + socket-activated configured port" "$(gd_ssh_parse "22 2222" <<<"$SS_OUT")" "22 2222"
+eq "ssh ports: systemd socket on an unconfigured port ignored" "$(gd_ssh_parse "22" <<<"$SS_OUT")" "22"
+eq "ssh ports: no owner info (container) -> configured ports" \
+	"$(gd_ssh_parse "22" <<<'LISTEN 0 128 0.0.0.0:22 0.0.0.0:*')" "22"
+eq "ssh ports: dropbear" "$(gd_ssh_parse "22" <<<'LISTEN 0 10 0.0.0.0:2200 0.0.0.0:* users:(("dropbear",pid=5,fd=3))')" "2200"
+yes_ "ssh ok: same ports" gd_ssh_ok "22 2222" "22 2222"
+yes_ "ssh ok: extra port appeared" gd_ssh_ok "22" "22 2222"
+no_ "ssh lost a port" gd_ssh_ok "22 2222" "22"
+no_ "ssh gone" gd_ssh_ok "22" ""
+yes_ "nothing listened before: nothing to protect" gd_ssh_ok "" ""
+
+# --- JSON audit trail ---------------------------------------------------------
+j=$(gd_json a 'x"y' b 'back\slash' c $'tab\there')
+if have python3; then
+	eq "gd_json is valid JSON" "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["a"]+"|"+d["b"]+"|"+d["c"])' "$j")" $'x"y|back\\slash|tab\there'
+fi
+
+# --- circuit breaker end to end ----------------------------------------------
+reset_state $((NOW0 + 100000000))
+_gd_gate k1
+eq "gate: fresh key ok" "$GD_G" ok
+_gd_failure k1 ok "boom 1"
+_gd_gate k1
+eq "after 1 failure: backoff" "$GD_G" backoff
+eq "backoff is 120s" "${GD_NEXT[k1]}" $((GD_NOW + 120))
+GD_NOW=$((GD_NOW + 121))
+_gd_gate k1
+eq "backoff expired: ok" "$GD_G" ok
+_gd_failure k1 ok "boom 2"
+eq "second backoff 240s" "${GD_NEXT[k1]}" $((GD_NOW + 240))
+GD_NOW=$((GD_NOW + 241))
+_gd_failure k1 ok "boom 3"
+_gd_gate k1
+eq "3rd failure opens the breaker" "$GD_G" frozen
+eq "frozen reason recorded" "${GD_REASON[k1]}" "boom 3"
+eq "freeze event logged" "$(events k1 breaker)" 1
+# the skip is announced once, not every tick
+_gd_gate k1
+_gd_gate k1
+eq "frozen skip logged once" "$(grep -c '"res":"k1","event":"skip","result":"frozen"' "$JL" || true)" 1
+yes_ "frozen list shows k1" grep -q '^k1	frozen until' <(gd_frozen_list)
+# half-open after the freeze: one trial; failure re-opens immediately
+GD_NOW=$((GD_FROZEN[k1] + 1))
+GD_NEXT[k1]=0
+_gd_gate k1
+eq "half-open after the freeze" "$GD_G" halfopen
+_gd_failure k1 halfopen "still broken"
+_gd_gate k1
+eq "half-open failure re-opens" "$GD_G" frozen
+GD_NOW=$((GD_FROZEN[k1] + 1))
+GD_NEXT[k1]=0
+_gd_gate k1
+eq "half-open again" "$GD_G" halfopen
+_gd_success k1 "fixed"
+eq "success closes the breaker" "${GD_FAILS[k1]}/${GD_FROZEN[k1]}" "0/0"
+_gd_gate k1
+eq "closed: ok" "$GD_G" ok
+
+# --- rate limit ---------------------------------------------------------------
+reset_state $((NOW0 + 200000000))
+for i in 1 2 3; do
+	_gd_success r1 "heal $i"
+	GD_NOW=$((GD_NOW + 60))
+done
+_gd_gate r1
+eq "3 heals in an hour: rate limited" "$GD_G" rate
+GD_NOW=$((GD_NOW + 3600))
+_gd_gate r1
+eq "an hour later: ok" "$GD_G" ok
+
+# --- state persistence --------------------------------------------------------
+reset_state $((NOW0 + 300000000))
+_gd_failure p1 ok "why not"
+gd_x_set p1 nrst 7
+gd_x_set p1 emergency "1.1.1.1"
+GD_HIST["p1"]="keep,raise:1420"
+GD_STREAK["p1"]=2
+GD_ACTS["p1"]="$((GD_NOW - 90000)),$((GD_NOW - 10))"
+gd_state_save
+GD_FAILS=() GD_EXTRA=() GD_HIST=() GD_STREAK=() GD_KEYS=() GD_ACTS=()
+gd_state_load
+eq "state: fails" "${GD_FAILS[p1]}" 1
+eq "state: extra nrst" "$(gd_x_get p1 nrst)" 7
+eq "state: extra emergency" "$(gd_x_get p1 emergency)" "1.1.1.1"
+eq "state: history" "${GD_HIST[p1]}" "keep,raise:1420"
+eq "state: streak" "${GD_STREAK[p1]}" 2
+eq "state: actions older than 24h pruned" "${GD_ACTS[p1]}" "$((GD_NOW - 10))"
+eq "state file mode 0600" "$(stat -c %a "$QZOP_GD_STATE_DIR/state.tsv")" 600
+gd_x_set p1 nrst ""
+eq "extra field removed" "$(gd_x_get p1 nrst)" ""
+eq "other extra field kept" "$(gd_x_get p1 emergency)" "1.1.1.1"
+
+# --- SSH dead-man switch ------------------------------------------------------
+cat >"$T/ss" <<EOF
+#!/usr/bin/env bash
+cat "$T/ss.out"
+EOF
+chmod +x "$T/ss"
+printf '%s\n' "$SS_OUT" >"$T/ss.out"
+printf 'Port 22\n' >"$T/sshd_config"
+_gd_sshd_cfg_ports() { printf '22 2222\n'; }
+reset_state $((NOW0 + 400000000))
+GD_SSH0=$(gd_ssh_ports)
+eq "dead-man baseline ports" "$GD_SSH0" "22 2222"
+yes_ "dead-man: ssh still listening" _gd_deadman_check k2
+eq "no deadman flag" "$GD_DEADMAN" 0
+# post-verify hook: sshd vanished during a module transaction
+grep -v sshd "$T/ss.out" >"$T/ss.tmp" && mv "$T/ss.tmp" "$T/ss.out"
+no_ "dead-man hook fails the transaction" _gd_deadman_hook kernel
+yes_ "dead-man marker written" test -e "$QZOP_GD_STATE_DIR/deadman"
+has_systemd() { return 1; } # never start real units from a test
+no_ "dead-man check trips" _gd_deadman_check kernel
+eq "global freeze recorded" "$(gd_x_get global deadman)" "$GD_NOW"
+eq "deadman flag" "$GD_DEADMAN" 1
+_gd_gate anything
+eq "every resource is frozen globally" "$GD_G" global
+eq "deadman event logged" "$(events kernel deadman)" 1
+yes_ "frozen list shows the global freeze" grep -q '^global	frozen' <(gd_frozen_list)
+# marker alone (ports back) still trips: the transaction was rolled back
+printf '%s\n' "$SS_OUT" >"$T/ss.out"
+reset_state $((NOW0 + 410000000))
+GD_SSH0="22 2222"
+: >"$QZOP_GD_STATE_DIR/deadman"
+no_ "marker trips even when ports are back" _gd_deadman_check dns
+
+# --- transactions -------------------------------------------------------------
+TXN_RESULT="applied 20261215-000001"
+qz_module_run() { # stub: writes what the real runner would
+	printf '%s\n' "$TXN_RESULT" >"$QZOP_RUN_RESULT_FILE"
+	[[ "$TXN_RESULT" == applied* || "$TXN_RESULT" == noop ]]
+}
+reset_state $((NOW0 + 500000000))
+GD_SSH0="22 2222"
+yes_ "txn applied -> healed" _gd_txn kernel ok kernel
+eq "txn success event" "$(grep -c '"res":"kernel","event":"verify","result":"ok"' "$JL")" 1
+yes_ "txn records the snapshot" grep -q '"snapshot":"20261215-000001"' "$JL"
+TXN_RESULT="rolledback 20261215-000002"
+no_ "txn rolled back -> failure" _gd_txn kernel ok kernel
+eq "rolled-back txn counts a failure" "${GD_FAILS[kernel]}" 1
+TXN_RESULT="noop"
+no_ "txn noop -> needs an admin" _gd_txn dns ok dns
+_gd_gate dns
+eq "noop freezes at once" "$GD_G" frozen
+TXN_RESULT="applied 20261215-000003"
+: >"$QZOP_GD_STATE_DIR/deadman"
+no_ "txn followed by a dead-man trip fails" _gd_txn disk ok disk
+_gd_gate disk
+eq "dead-man after txn freezes globally" "$GD_G" global
+unset -f qz_module_run
+
+# --- tunnels: stall hysteresis and NRestarts deltas --------------------------
+has_systemd() { return 0; }
+# keep the real PMTU check for its own section below
+eval "$(declare -f _gd_check_pmtu | sed '1s/^_gd_check_pmtu /_gd_check_pmtu_real /')"
+RESTARTS=0
+_gd_tunnel_restart() { RESTARTS=$((RESTARTS + 1)); return 0; }
+_gd_check_pmtu() { :; }
+_gd_deadman_check() { return 0; }
+reset_state $((NOW0 + 600000000))
+BH_IDS=(t1)
+declare -gA BH=([t1/unit]=bh1.service [t1/active]=active [t1/sub]=running [t1/restarts]=0 [t1/enabled]=enabled [t1/ifaces]=tun9)
+M=()
+m_set backhaul/t1/verdict STALLED
+_gd_check_tunnels
+eq "first STALLED tick: no restart (hysteresis)" "$RESTARTS" 0
+_gd_check_tunnels
+eq "second STALLED tick: restart" "$RESTARTS" 1
+eq "streak reset after a heal" "${GD_STREAK[tunnel:bh1.service]}" 0
+m_set backhaul/t1/verdict LIVE
+_gd_check_tunnels
+eq "live: nothing to do" "$RESTARTS" 1
+# NRestarts since boot alone is history; a jump between ticks is a crash loop
+reset_state $((NOW0 + 610000000))
+RESTARTS=0
+BH[t1/restarts]=7
+m_set backhaul/t1/verdict CRASH-LOOP
+_gd_check_tunnels
+eq "NRestarts=7 since boot, first sight: no action" "$RESTARTS" 0
+BH[t1/restarts]=8
+_gd_check_tunnels
+eq "+1 restart: no action" "$RESTARTS" 0
+BH[t1/restarts]=12
+_gd_check_tunnels
+eq "+4 restarts between ticks: restart" "$RESTARTS" 1
+# disabled by the admin: never touched
+reset_state $((NOW0 + 620000000))
+RESTARTS=0
+BH[t1/enabled]=disabled BH[t1/active]=failed
+m_set backhaul/t1/verdict FAILED
+_gd_check_tunnels
+_gd_check_tunnels
+eq "disabled unit is the admin's: no restart" "$RESTARTS" 0
+# failing restarts: backoff then breaker, never a restart storm
+reset_state $((NOW0 + 630000000))
+RESTARTS=0
+BH[t1/enabled]=enabled
+_gd_tunnel_restart() { RESTARTS=$((RESTARTS + 1)); return 1; }
+for i in $(seq 1 30); do
+	_gd_check_tunnels
+	GD_NOW=$((GD_NOW + 180))
+done
+eq "30 ticks (90 min) of a dead tunnel: 3 restart attempts" "$RESTARTS" 3
+_gd_gate tunnel:bh1.service
+eq "then frozen" "$GD_G" frozen
+
+# --- PMTU 2-of-3 -------------------------------------------------------------
+PROBES=() TXNS=0
+backhaul_plan() { # stub: the next scripted probe result
+	local r=${PROBES[0]}
+	BT_LIST=(t1)
+	declare -gA BT_ACT=([t1]=${r%%:*}) BT_NEW=([t1]=${r##*:})
+}
+_gd_txn() { TXNS=$((TXNS + 1)); return 0; }
+pmtu_tick() { _gd_check_pmtu_real; }
+reset_state $((NOW0 + 700000000))
+BH[t1/unit]=bh1.service
+for r in raise:1420 keep:1380 raise:1420; do
+	PROBES=("$r")
+	pmtu_tick
+	GD_NOW=$((GD_NOW + QZOP_GUARD_PMTU))
+done
+eq "PMTU raise seen in 2 of 3 probes: one update" "$TXNS" 1
+TXNS=0
+reset_state $((NOW0 + 710000000))
+for r in raise:1420 lower:1360 raise:1440 lower:1340; do
+	PROBES=("$r")
+	pmtu_tick
+	GD_NOW=$((GD_NOW + QZOP_GUARD_PMTU))
+done
+eq "flapping PMTU targets: no update" "$TXNS" 0
+reset_state $((NOW0 + 720000000))
+PROBES=("raise:1420")
+pmtu_tick
+pmtu_tick
+eq "re-probe waits QZOP_GUARD_PMTU seconds" "${GD_HIST[pmtu:bh1.service]}" "raise:1420"
+
+# --- audit trail is JSON lines -----------------------------------------------
+if have python3; then
+	bad=$(python3 -c '
+import json, sys
+n = 0
+for line in open(sys.argv[1]):
+    d = json.loads(line)
+    assert {"ts", "tick", "res", "event", "result", "detail"} <= set(d)
+    n += 1
+print("ok" if n else "empty")' "$JL" 2>&1 || true)
+	eq "guardian.jsonl: every line is a full JSON event" "$bad" ok
+fi
+
+# --- unfreeze ----------------------------------------------------------------
+if ((EUID == 0)); then
+	reset_state "$(date +%s)"
+	_gd_failure u1 ok x
+	_gd_failure u1 ok x
+	_gd_failure u1 ok x
+	gd_x_set global deadman "$GD_NOW"
+	gd_state_save
+	(guardian_unfreeze_main all >/dev/null 2>&1)
+	gd_state_load
+	eq "unfreeze all: breaker closed" "${GD_FAILS[u1]}/${GD_FROZEN[u1]}" "0/0"
+	eq "unfreeze all: dead-man cleared" "$(gd_x_get global deadman)" ""
+fi
+
+printf '\nguardian unit tests: %d passed, %d failed\n' "$pass" "$fail"
+((fail == 0))

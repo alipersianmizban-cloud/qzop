@@ -29,6 +29,10 @@ jobs:
         run: tests/unit_tunnels.sh
       - name: disk guardian unit tests (journald cap, swap decision, logrotate coverage + logrotate -d)
         run: sudo apt-get update -qq && sudo apt-get install -y -qq logrotate >/dev/null && tests/unit_disk.sh
+      - name: guardian unit tests (backoff, rate limit, circuit breaker, 2-of-3 anti-flapping, SSH dead-man, audit trail)
+        run: sudo tests/unit_guardian.sh
+      - name: compare unit tests (verdicts, tolerances, baseline pruning) + MSS clamp rendering checked by nft -c
+        run: sudo apt-get install -y -qq nftables >/dev/null && sudo tests/unit_compare.sh
       - name: self-updater tests (staging, corrupt archives, revert) + real GitHub download
         run: sudo QZOP_TEST_NETWORK=1 QZOP_TEST_REF=${{ github.sha }} tests/test_update.sh
 
@@ -40,13 +44,19 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      # nftables: exercises the opt-in --mss-clamp path end to end
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq nftables
       - run: sudo ./install.sh
       - run: sudo qzop --audit --no-color
       - run: sudo qzop --tune-kernel --dry-run --no-color
       - run: sudo qzop --tune-dns --dry-run --no-color
       - run: sudo qzop --tune-tunnels --dry-run --no-color
       - run: sudo qzop --tune-disk --dry-run --no-color
+      - run: sudo qzop --apply --dry-run --no-color
       - run: sudo QZ=/usr/local/bin/qzop tests/smoke.sh
+      - name: guardian trail (on failure)
+        if: failure()
+        run: sudo sh -c 'tail -n 60 /var/log/qzop/guardian.jsonl; tail -n 120 /var/log/qzop/guardian.log' || true
 
   smoke-debian-container:
     needs: lint

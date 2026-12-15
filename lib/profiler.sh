@@ -2110,12 +2110,18 @@ print(json.dumps(root, indent=2))'
 audit_usage() {
 	cat <<EOF
 Usage: qzop --audit [--json] [--quick] [--window SECONDS] [--no-pmtu] [--role iran|kharej]
+       qzop --audit --baseline [--window SECONDS]
+       qzop --audit --compare <snapshot-id|latest> [--window SECONDS] [--json]
 
   --json          machine-readable JSON on stdout (nothing else on stdout)
   --quick         skip DNS latency and PMTU probes (no network traffic)
   --window N      measurement window in seconds (default 2, 1..30)
   --no-pmtu       skip DF-ping path MTU probes
   --role R        override the role heuristic (also: QZOP_ROLE=R in /etc/qzop/qzop.conf)
+  --baseline      record the live metrics in a snapshot (root; kept apart from
+                  pruning, the newest $QZOP_BASELINE_KEEP survive)
+  --compare ID    measure again and diff against the metrics stored in snapshot
+                  ID: IMPROVED / UNCHANGED / REGRESSED / CHANGED per metric
 EOF
 }
 
@@ -2146,13 +2152,21 @@ audit_collect() {
 	section_backhaul
 	compute_score
 	AUDIT_SILENT=$saved_silent
+	QZ_AUDIT_DONE=1
 	return 0
 }
 
 audit_main() {
+	local cmp="" base=0
 	while (($#)); do
 		case "$1" in
 		--json) AUDIT_JSON=1 ;;
+		--compare)
+			shift
+			[[ -n "${1:-}" ]] || die "--compare needs a snapshot id (see qzop --list-backups)" 2
+			cmp=$1
+			;;
+		--baseline) base=1 ;;
 		--role)
 			shift
 			[[ "${1:-}" =~ ^(iran|kharej)$ ]] || die "--role needs iran or kharej"
@@ -2173,6 +2187,16 @@ audit_main() {
 		esac
 		shift
 	done
+	if [[ -n "$cmp" ]]; then
+		_qz_init_glyphs
+		compare_main "$cmp" "$AUDIT_WINDOW" "$AUDIT_JSON"
+		return
+	fi
+	if ((base)); then
+		_qz_init_glyphs
+		baseline_main "$AUDIT_WINDOW"
+		return
+	fi
 	((AUDIT_JSON)) && QZOP_QUIET=1
 	_qz_init_glyphs
 	is_root || log_warn "not running as root: per-process I/O, FD and socket ownership data will be incomplete"
@@ -2206,6 +2230,7 @@ audit_main() {
 	section_xui
 	section_backhaul
 	section_score
+	QZ_AUDIT_DONE=1
 
 	if ((AUDIT_JSON)); then
 		emit_json

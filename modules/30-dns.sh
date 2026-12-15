@@ -763,7 +763,7 @@ _dz_dhclient_running() { have pgrep && pgrep -x 'dhclient' >/dev/null 2>&1; }
 # ===========================================================================
 declare -gA DZ_FILE=() DZ_VERDICT=() DZ_VDETAIL=()
 declare -ga DZ_FILE_ORDER=() DZ_PICKS=() DZ_CONFLICTS=() DZ_FOREIGN=() DZ_ADMIN=() DZ_NOTES=() DZ_ACTIONS_L=() DZ_BENCH_ORDER=()
-DZ_QUERIES=5 DZ_FORCE_XUI=0 DZ_NO_XUI=0 DZ_STRATEGY_OPT="" DZ_TAKEOVER=0 DZ_NO_XFB=0 DZ_XUI_FB="" DZ_UP_CHANGED=0
+DZ_QUERIES=5 DZ_FORCE_XUI=0 DZ_NO_XUI=0 DZ_STRATEGY_OPT="" DZ_TAKEOVER=0 DZ_NO_XFB=0 DZ_XUI_FB="" DZ_UP_CHANGED=0 DZ_KEEP_UP=0
 DZ_PLANNED=0 DZ_MODE="" DZ_WHY="" DZ_IRAN=0 DZ_ROLE="" DZ_CACHE=10000 DZ_VER="" DZ_INSTALL=0 DZ_PKG=""
 DZ_INCLUDE=0 DZ_RESOLVED=0 DZ_NM=0 DZ_STRATEGY="UseIPv4" DZ_STRATEGY_WHY=""
 DZ_XUI="absent" DZ_XUI_WHY="" DZ_XUI_BEFORE="-" DZ_XUI_AFTER="-" DZ_XUI_SOURCE="" DZ_SKIP_ALL="" DZ_BEFORE_LINE=""
@@ -786,6 +786,10 @@ qzop --tune-dns [--dry-run | --verify] [--yes] [options]
   --no-xui-fallback     only 127.0.0.1 in xray's dns.servers (default adds the
                         fastest clean upstream second, for dnsmasq restarts)
   --takeover            manage a dnsmasq that also serves LAN/DHCP/other ports
+  --keep-upstreams      repair only: keep qzop's current upstreams while every
+                        one of them still benchmarks healthy (qzop-guardian
+                        heals drift with this; upstream switches go through
+                        its 2-of-3 re-benchmark instead)
 
 Apply = lock -> benchmark -> plan -> confirm -> snapshot (x-ui.db included)
 -> dnsmasq -> resolv.conf -> x-ui -> verify, with automatic rollback
@@ -810,6 +814,7 @@ _dz_args() {
 		--no-xui) DZ_NO_XUI=1 ;;
 		--no-xui-fallback) DZ_NO_XFB=1 ;;
 		--takeover) DZ_TAKEOVER=1 ;;
+		--keep-upstreams) DZ_KEEP_UP=1 ;;
 		-h | --help)
 			dns_usage
 			exit 0
@@ -897,6 +902,22 @@ _dz_plan_upstreams() {
 		why) DZ_WHY=$a ;;
 		esac
 	done < <(dz_select "$DZ_IRAN" "$(_dz_our_upstreams)" <<<"$DZ_BENCH")
+	if ((DZ_KEEP_UP)); then
+		# repair mode: the current set stays unless one of them is broken now
+		local u ok=1
+		local -a cur=()
+		read -r -a cur <<<"$(_dz_our_upstreams)"
+		for u in "${cur[@]}"; do
+			[[ "${DZ_VERDICT[$u]:-}" == healthy ]] || ok=0
+		done
+		if ((${#cur[@]} && ok)); then
+			DZ_PICKS=("${cur[@]}")
+			DZ_MODE=keep
+			DZ_WHY="current upstreams kept (--keep-upstreams; all still healthy)"
+		elif ((${#cur[@]})); then
+			_dz_note "--keep-upstreams: a current upstream is not healthy now, normal selection used"
+		fi
+	fi
 	if [[ "$DZ_MODE" == none ]]; then
 		DZ_SKIP_ALL=$DZ_WHY
 		return 0
@@ -1557,8 +1578,7 @@ dns_verify() {
 	# A real answer for the test domain, then MISS -> HIT on a name nobody
 	# asked before (a nonce under the test domain: NOERROR or NXDOMAIN both
 	# prove the forward path, and the repeat must come from the cache).
-	local s0 s1 s2 r0 r1 r2 ms0 ms1 ms2 rc1 rc2 f0 f1 f2 l1 l2 nonce
-	nonce="qzop-$(date +%s)-$RANDOM.$QZOP_DNS_TEST_DOMAIN"
+	local s0 s1 s2 r0 r1 r2 ms0 ms1 ms2 rc1 rc2 f0 f1 f2 l1 l2 nonce try
 	r0=$(dz_query 127.0.0.1 "$QZOP_DNS_TEST_DOMAIN" 3)
 	read -r _ ms0 _ <<<"$r0"
 	if [[ "$r0" == "0 "* && "$r0" != *" -" ]]; then
@@ -1566,13 +1586,20 @@ dns_verify() {
 	else
 		_dz_vrow "resolve $QZOP_DNS_TEST_DOMAIN" "${b_ms:-?} ms (system ns)" "$r0" FAIL "127.0.0.1 gives no A record"
 	fi
-	s0=$(_dz_stats || true)
-	r1=$(dz_query 127.0.0.1 "$nonce" 3)
-	s1=$(_dz_stats || true)
-	r2=$(dz_query 127.0.0.1 "$nonce" 3)
-	s2=$(_dz_stats || true)
-	read -r rc1 ms1 _ <<<"$r1"
-	read -r rc2 ms2 _ <<<"$r2"
+	# One lost UDP packet upstream must not fail (and roll back) a working
+	# cache: a timed-out MISS is retried once with a fresh name.
+	for try in 1 2; do
+		nonce="qzop-$(date +%s)-$RANDOM.$QZOP_DNS_TEST_DOMAIN"
+		s0=$(_dz_stats || true)
+		r1=$(dz_query 127.0.0.1 "$nonce" 3)
+		s1=$(_dz_stats || true)
+		r2=$(dz_query 127.0.0.1 "$nonce" 3)
+		s2=$(_dz_stats || true)
+		read -r rc1 ms1 _ <<<"$r1"
+		read -r rc2 ms2 _ <<<"$r2"
+		[[ "$rc1" == 0 || "$rc1" == 3 ]] && break
+		((try == 1)) && log_info "cache-miss probe got '$r1': retrying once with a fresh name"
+	done
 	f0=$(dz_stat forwarded "$s0")
 	f1=$(dz_stat forwarded "$s1")
 	f2=$(dz_stat forwarded "$s2")

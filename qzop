@@ -7,6 +7,8 @@
 # Phase 2: adaptive kernel/socket/conntrack/limits/NIC tuner, atomic self-update.
 # Phase 3: measured local DNS cache (dnsmasq) + transactional 3x-ui DNS sync.
 # Phase 4: Backhaul tunnel optimizer (PMTU-sized mtu) + disk/logrotate/swap guardian.
+# Phase 5: qzop-guardian (closed-loop self-healing), --status dashboard,
+#          --audit --compare, unified --apply, opt-in MSS clamping.
 # https://github.com/alipersianmizban-cloud/qzop    License: MIT
 #
 set -euo pipefail
@@ -24,12 +26,16 @@ source "$QZOP_HOME/lib/metrics.sh"
 source "$QZOP_HOME/lib/profiler.sh"
 # shellcheck source=lib/backup.sh
 source "$QZOP_HOME/lib/backup.sh"
+# shellcheck source=lib/compare.sh
+source "$QZOP_HOME/lib/compare.sh"
 # shellcheck source=lib/status.sh
 source "$QZOP_HOME/lib/status.sh"
 # shellcheck source=lib/modules.sh
 source "$QZOP_HOME/lib/modules.sh"
 # shellcheck source=lib/update.sh
 source "$QZOP_HOME/lib/update.sh"
+# shellcheck source=lib/apply.sh
+source "$QZOP_HOME/lib/apply.sh"
 
 require_bash
 
@@ -70,19 +76,29 @@ ${C_BOLD}qzop ${QZOP_VERSION}${C_RESET} - evidence-first audit & tuning toolkit 
 
 ${C_BOLD}USAGE${C_RESET}
   qzop                          interactive menu (on a terminal)
+  qzop --apply [--yes] [--dry-run] [--skip LIST] [--mss-clamp]
+                                whole pipeline: baseline snapshot, then kernel -> dns ->
+                                backhaul -> disk -> guardian (each verified, self-rollback)
   qzop --audit [opts]           deep read-only profiler + health score
         --json                  JSON on stdout (pipe to jq / save as evidence)
         --quick                 no DNS/PMTU probes (zero network traffic)
         --window N              measurement window in seconds (default 2)
         --no-pmtu               skip DF-ping path-MTU probes
-  qzop --status [--once] [--interval N]
-                                live view: CPU/steal, TCP, conntrack, NIC & tunnel rates
+        --baseline              record a metrics snapshot to compare against later
+        --compare ID            live metrics vs a snapshot: IMPROVED/UNCHANGED/REGRESSED
+  qzop --status [--once] [--interval N] [--live]
+                                one-screen dashboard (modules, tunnels, guardian, snapshots);
+                                --live = per-interface/per-process rates
   qzop --backup [--reason TEXT] atomic snapshot to $QZOP_BACKUP_ROOT/<timestamp>/
   qzop --list-backups           list snapshots
   qzop --rollback [latest|undo|ID] [--dry-run] [--diff] [--yes] [--no-restart] [--include-db]
                                 restore a snapshot (a safety snapshot is taken first)
   qzop --update [--ref REF] [--from FILE] [--check] [--force] [--revert]
                                 atomic self-update from GitHub (snapshots/config kept)
+  qzop --guardian-tick [--dry-run] [--only LIST]
+                                one qzop-guardian pass (what the timer runs)
+  qzop --guardian-unfreeze KEY|all
+                                reset a circuit breaker (keys: qzop --status)
   qzop --doctor                 check dependencies and environment
   qzop --version | --help
 
@@ -106,10 +122,11 @@ ${C_BOLD}GLOBAL OPTIONS${C_RESET}
 ${C_BOLD}SAFETY${C_RESET}
   --audit, --status and --dry-run/--verify never modify the system. State
   changes take ${QZOP_LOCK_FILE} and snapshot first. Backhaul units are restarted
-  only by --tune-tunnels, one at a time and health-gated, when their mtu changed;
-  x-ui only by --tune-dns, when its DNS template really changed. Idle tunnels are
-  disabled only with --clean-idle-tunnels or your "y". sshd and firewall rules
-  are never touched.
+  only by --tune-tunnels (or the guardian, rate-limited, for a stalled/crashed
+  unit), one at a time and health-gated; x-ui only when its DNS template really
+  changed. Idle tunnels are disabled only with --clean-idle-tunnels or your "y".
+  sshd and firewall rules are never touched; every guardian action is followed by
+  an SSH dead-man check that rolls the action back if sshd stopped listening.
 EOF
 }
 
@@ -161,11 +178,13 @@ menu() {
 		printf '\n%s%sqzop %s%s  -  Phase %s\n' "$C_BOLD" "$C_MAGENTA" "$QZOP_VERSION" "$C_RESET" "$QZOP_PHASE"
 		printf '  1) Deep audit (read-only)\n'
 		printf '  2) Deep audit as JSON\n'
-		printf '  3) Live status (Ctrl-C to return)\n'
+		printf '  3) Status dashboard (Ctrl-C to return)\n'
 		printf '  4) Create backup snapshot\n'
 		printf '  5) List snapshots\n'
 		printf '  6) Rollback (plan shown first)\n'
 		printf '  7) Doctor (dependency check)\n'
+		printf '  a) Apply everything: kernel -> dns -> backhaul -> disk -> guardian (plans shown first)\n'
+		printf '  c) Compare live metrics with a snapshot\n'
 		printf '  u) Update qzop (atomic; snapshots and config are kept)\n'
 		printf '  %s-- tuning modules --%s\n' "$C_DIM" "$C_RESET"
 		n=8
@@ -193,6 +212,13 @@ menu() {
 			(qz_install_traps; rollback_main "${spec:-latest}") || true
 			;;
 		7) (qz_install_traps; doctor) || true ;;
+		a | A) (qz_install_traps; apply_main) || true ;;
+		c | C)
+			local cspec=""
+			(qz_install_traps; backup_list) || true
+			read -r -p "Snapshot to compare with [latest]: " cspec || true
+			(qz_install_traps; audit_main --compare "${cspec:-latest}") || true
+			;;
 		u | U)
 			local urc=0
 			(qz_install_traps; update_main --check) || urc=$?
@@ -260,6 +286,9 @@ main() {
 	[[ "$cmd" == -* ]] || cmd="--$cmd"
 	case "$cmd" in
 	--audit) audit_main "${rest[@]}" ;;
+	--apply) apply_main "${rest[@]}" ;;
+	--guardian-tick) guardian_tick_main "${rest[@]}" ;;
+	--guardian-unfreeze) guardian_unfreeze_main "${rest[@]}" ;;
 	--status) status_main "${rest[@]}" ;;
 	--backup) backup_main "${rest[@]}" ;;
 	--list-backups | --backups | --list) backup_list ;;

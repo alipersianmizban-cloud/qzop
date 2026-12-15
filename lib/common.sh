@@ -22,8 +22,8 @@ _QZOP_COMMON_LOADED=1
 # ---------------------------------------------------------------------------
 # Constants & tunables (all overridable through the environment)
 # ---------------------------------------------------------------------------
-QZOP_VERSION="0.4.0"
-QZOP_PHASE="4"
+QZOP_VERSION="1.0.0"
+QZOP_PHASE="5"
 : "${QZOP_CONFIG:=/etc/qzop/qzop.conf}"
 : "${QZOP_HOME:=/opt/qzop}"
 : "${QZOP_BACKUP_ROOT:=/var/backups/qzop}"
@@ -119,7 +119,7 @@ qz_enable_file_log() {
 # ---------------------------------------------------------------------------
 # Never `source`d: only KEY=VALUE lines for whitelisted keys are accepted, and
 # a variable already set in the environment always wins over the file.
-_QZ_CONFIG_KEYS=" QZOP_ROLE QZOP_BACKUP_KEEP QZOP_DNS_TEST_DOMAIN QZOP_LIVE_BPS QZOP_IDLE_BURN_CPU QZOP_REPO QZOP_UPDATE_REF QZOP_TXQUEUELEN "
+_QZ_CONFIG_KEYS=" QZOP_ROLE QZOP_BACKUP_KEEP QZOP_BASELINE_KEEP QZOP_DNS_TEST_DOMAIN QZOP_LIVE_BPS QZOP_IDLE_BURN_CPU QZOP_REPO QZOP_UPDATE_REF QZOP_TXQUEUELEN QZOP_GUARD_INTERVAL QZOP_GUARD_RATE QZOP_GUARD_BREAKER QZOP_GUARD_BACKOFF QZOP_GUARD_BACKOFF_MAX QZOP_GUARD_FREEZE QZOP_GUARD_DISK_PCT QZOP_GUARD_DISK_CLEAR QZOP_GUARD_DNS_BENCH QZOP_GUARD_PMTU QZOP_GUARD_CONFIRM QZOP_GUARD_CHECKS "
 
 qz_load_config() {
 	local f=${1:-$QZOP_CONFIG} line key val
@@ -190,6 +190,14 @@ qz_install_traps() {
 	trap 'exit 130' INT
 	trap 'exit 143' TERM
 	trap 'exit 129' HUP
+}
+
+# First thing in a `( ... )` that runs a module while the parent holds the
+# lock: the subshell gets its own exit hooks (temp files, snapshot staging)
+# but not the parent's, whose lock release would unlock the shared flock fd.
+qz_subshell_init() {
+	_QZ_EXIT_HOOKS=()
+	qz_install_traps
 }
 
 # ---------------------------------------------------------------------------
@@ -352,18 +360,28 @@ qz_is_mountpoint() {
 	awk -v p="$1" '$5 == p { f = 1 } END { exit !f }' /proc/self/mountinfo 2>/dev/null
 }
 
+# Full unit name: "dnsmasq" -> dnsmasq.service; timers/sockets/... kept.
+qz_unit() {
+	case "$1" in
+	*.service | *.timer | *.socket | *.path | *.target | *.mount) printf '%s\n' "$1" ;;
+	*) printf '%s.service\n' "$1" ;;
+	esac
+}
+
 # Service control that also works without systemd (LXC/OpenVZ guests and
 # containers ship sysvinit/OpenRC scripts): start|stop|restart|enable|disable.
 # enable/disable are boot-time settings and a no-op without systemd.
 qz_svc() {
-	local act=$1 name=${2%.service}
+	local act=$1 name=${2%.service} unit
+	unit=$(qz_unit "$2")
 	if has_systemd; then
 		case "$act" in
-		enable | disable) run_to 60 systemctl "$act" --quiet "$name.service" 2>/dev/null ;;
-		*) run_to 90 systemctl "$act" "$name.service" ;;
+		enable | disable) run_to 60 systemctl "$act" --quiet "$unit" 2>/dev/null ;;
+		*) run_to 90 systemctl "$act" "$unit" ;;
 		esac
 		return
 	fi
+	[[ "$unit" == *.service ]] || return 1
 	case "$act" in enable | disable) return 0 ;; esac
 	local rc=0
 	if have service; then
@@ -383,7 +401,7 @@ qz_svc() {
 qz_svc_active() {
 	local name=${1%.service}
 	if has_systemd; then
-		run_to 10 systemctl is-active --quiet "$name.service" 2>/dev/null
+		run_to 10 systemctl is-active --quiet "$(qz_unit "$1")" 2>/dev/null
 		return
 	fi
 	# a live process with that name; zombies (state Z) do not count
@@ -397,7 +415,7 @@ qz_svc_active() {
 }
 
 qz_svc_enabled() {
-	has_systemd && [[ "$(run_to 10 systemctl is-enabled "${1%.service}.service" 2>/dev/null || true)" == enabled ]]
+	has_systemd && [[ "$(run_to 10 systemctl is-enabled "$(qz_unit "$1")" 2>/dev/null || true)" == enabled ]]
 }
 
 # ---------------------------------------------------------------------------
@@ -422,7 +440,15 @@ QZOP_LOCK_FD=""
 _QZOP_LOCK_DIR=""
 
 qz_lock_acquire() {
-	local lock=$QZOP_LOCK_FILE holder=""
+	qz_lock_try || die "another qzop instance is running (lock: $QZOP_LOCK_FILE, pid: ${QZOP_LOCK_HOLDER:-?})" 75
+}
+
+# qz_lock_try: like qz_lock_acquire, but rc 1 (holder pid in QZOP_LOCK_HOLDER)
+# instead of exiting when another instance holds the lock (qzop-guardian
+# skips a tick rather than queueing behind an admin's run).
+QZOP_LOCK_HOLDER=""
+qz_lock_try() {
+	local lock=$QZOP_LOCK_FILE
 	# Re-entrant: a nested call (e.g. auto-rollback inside a module run) keeps
 	# the lock this process already holds.
 	[[ -n "$QZOP_LOCK_FD" || -n "$_QZOP_LOCK_DIR" ]] && return 0
@@ -431,27 +457,32 @@ qz_lock_acquire() {
 		# wipes the PID written by the current holder.
 		exec {QZOP_LOCK_FD}<>"$lock" || die "cannot open lock file $lock"
 		if ! flock -n "$QZOP_LOCK_FD"; then
-			holder=$(read_first_line "$lock" 2>/dev/null || true)
-			die "another qzop instance is running (lock: $lock, pid: ${holder:-?})" 75
+			QZOP_LOCK_HOLDER=$(read_first_line "$lock" 2>/dev/null || true)
+			exec {QZOP_LOCK_FD}>&- 2>/dev/null || true
+			QZOP_LOCK_FD=""
+			return 1
 		fi
 		printf '%s\n' "$$" >"$lock" 2>/dev/null || true
 	else
 		# Fallback: atomic mkdir lock with stale-PID detection.
-		_QZOP_LOCK_DIR="${lock}.d"
-		if ! mkdir "$_QZOP_LOCK_DIR" 2>/dev/null; then
-			holder=$(read_first_line "$_QZOP_LOCK_DIR/pid" 2>/dev/null || true)
+		local dir="${lock}.d" holder=""
+		if ! mkdir "$dir" 2>/dev/null; then
+			holder=$(read_first_line "$dir/pid" 2>/dev/null || true)
 			if [[ -n "$holder" ]] && ! kill -0 "$holder" 2>/dev/null; then
 				log_warn "removing stale lock left by pid $holder"
-				rm -rf -- "$_QZOP_LOCK_DIR"
-				mkdir "$_QZOP_LOCK_DIR" || die "cannot create lock $_QZOP_LOCK_DIR"
+				rm -rf -- "$dir"
+				mkdir "$dir" || die "cannot create lock $dir"
 			else
-				die "another qzop instance is running (lock: $_QZOP_LOCK_DIR, pid: ${holder:-?})" 75
+				QZOP_LOCK_HOLDER=$holder
+				return 1
 			fi
 		fi
+		_QZOP_LOCK_DIR=$dir
 		printf '%s\n' "$$" >"$_QZOP_LOCK_DIR/pid"
 	fi
 	qz_on_exit qz_lock_release
 	log_debug "lock acquired ($lock)"
+	return 0
 }
 
 qz_lock_release() {

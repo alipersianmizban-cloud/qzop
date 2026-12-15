@@ -492,6 +492,19 @@ EOF
 	"$QZ" --tune-tunnels --yes --mtu-margin 0 >"$T0.out" 2>&1 || bad "tunnels lower failed: $(grep -E 'FAIL|ERROR' "$T0.out" | head -8)"
 	must "PMTU 1400 measured -> mtu lowered to 1360" bash -c "grep -qx 'mtu = 1360  # hand-sized' $BHD/live.toml && [ \"\$(cat /sys/class/net/qzbh0/mtu)\" == 1360 ]"
 	must "PMTU < 1500: TCP MSS clamp suggested, never applied" bash -c "grep -q 'clamp-mss-to-pmtu' '$T0.out' && ! iptables-save -t mangle 2>/dev/null | grep -q TCPMSS"
+	# opt-in MSS clamp: own nftables table, verified, removed by rollback
+	if command -v nft >/dev/null && nft list tables >/dev/null 2>&1; then
+		"$QZ" --tune-tunnels --yes --mtu-margin 0 --mss-clamp >"$T0.out" 2>&1 || bad "mss clamp apply failed: $(grep -E 'FAIL|ERROR' "$T0.out" | head -8)"
+		snapm=$(grep -o 'qzop --rollback [0-9-]*' "$T0.out" | tail -n1 | awk '{print $3}')
+		must "mss clamp: table inet qzop_mss clamps qzbh0 to the route MTU" bash -c "nft list table inet qzop_mss | grep -q 'oifname \"qzbh0\".*maxseg size set rt mtu'"
+		must "mss clamp: qzop-mss.service enabled (survives reboot)" systemctl is-enabled --quiet qzop-mss.service
+		must "mss clamp: tunnels verify checks the live table" bash -c "'$QZ' --tune-tunnels --verify 2>&1 | grep -q 'MSS clamp qzbh0'"
+		"$QZ" --rollback "$snapm" --yes >"$T0.out" 2>&1 || bad "mss rollback failed: $(tail -8 "$T0.out")"
+		must "mss rollback: table, unit and file gone" bash -c "! nft list table inet qzop_mss >/dev/null 2>&1 && [ ! -e /etc/qzop/qzop-mss.nft ] && [ ! -e /etc/systemd/system/qzop-mss.service ]"
+		must "mss rollback: tunnel untouched (mtu 1360)" wait_mtu qzbh0 1360
+	else
+		printf 'SKIP --mss-clamp smoke: nft not available\n'
+	fi
 	sed -i 's/^mtu = 1360/mtu = 1300/' "$BHD/live.toml"
 	rc=0
 	"$QZ" --tune-tunnels --verify >"$T0.out" 2>&1 || rc=$?
@@ -507,5 +520,132 @@ EOF
 	wait "$ping_loop" 2>/dev/null || true
 	bh_teardown
 fi
+
+# ---------------------------------------------------------------------------
+# Phase 5: unified --apply (baseline -> kernel -> dns -> backhaul -> disk ->
+# guardian), --status, --audit --compare, qzop-guardian closed loop
+# (kernel drift heal, dnsmasq crash + emergency fail-safe, circuit breaker,
+# SSH dead-man switch), then one rollback to the baseline undoes it all
+# ---------------------------------------------------------------------------
+GL=/var/log/qzop/guardian.jsonl
+GS=/var/lib/qzop/guardian
+SSK=/proc/sys/net/ipv4/tcp_slow_start_after_idle
+gd_last() { awk -F'\t' -v c="$1" '$1 == c { print $2 }' "$GS/last.tsv" 2>/dev/null; }
+gd_tick() { "$QZ" --guardian-tick "$@" >>"$T0.out" 2>&1; }
+gd_idle() { # the timer's own tick must not hold the lock while we test
+	local _
+	systemctl stop qzop-guardian.timer >/dev/null 2>&1 || true
+	for _ in $(seq 1 120); do
+		systemctl is-active --quiet qzop-guardian.service || return 0
+		sleep 1
+	done
+}
+can_drift() { [[ -w "$SSK" ]] && grep -q '^net.ipv4.tcp_slow_start_after_idle = 0' /etc/sysctl.d/99-qzop-net.conf 2>/dev/null; }
+sd=0
+[[ -d /run/systemd/system ]] && sd=1
+r0=$(rfp)
+rm -rf -- "$GS" "$GL"
+
+touch "$T0"
+"$QZ" --apply --dry-run >"$T0.out" 2>&1 || bad "apply --dry-run failed: $(tail -5 "$T0.out")"
+must "apply --dry-run: all five modules planned" [ "$(grep -cE '^(kernel|dns|backhaul|disk|guardian) +planned' "$T0.out")" == 5 ]
+must "apply --dry-run wrote nothing" bash -c "[ -z \"\$(find /etc -newer $T0 -name '*qzop*' 2>/dev/null)\" ]"
+
+"$QZ" --apply --yes >"$T0.out" 2>&1 || bad "apply failed: $(grep -E 'FAIL|ERROR|failed|rolledback' "$T0.out" | head -10)"
+base=$(sed -n 's/^baseline: //p' "$T0.out")
+must "apply: baseline snapshot with live metrics" [ -s "/var/backups/qzop/$base/state/metrics.tsv" ]
+must "apply: kernel applied and verified" grep -Eq '^kernel +applied' "$T0.out"
+must "apply: no module failed or rolled back" bash -c "! grep -Eq '^(kernel|dns|backhaul|disk|guardian) +(failed|rolledback)' '$T0.out'"
+if ((sd)); then
+	must "apply: dns applied" grep -Eq '^dns +applied' "$T0.out"
+	must "apply: guardian applied" grep -Eq '^guardian +applied' "$T0.out"
+	for t in qzop-guardian.timer qzop-logrotate.timer; do
+		must "$t enabled and active" bash -c "systemctl is-enabled --quiet $t && systemctl is-active --quiet $t"
+	done
+	"$QZ" --guardian --verify >"$T0.out" 2>&1 || bad "guardian verify failed: $(grep FAIL "$T0.out" | head -5)"
+	ok "guardian --verify: timers + a detection pass end to end"
+	gd_idle
+fi
+
+"$QZ" --status --once >"$T0.out" 2>&1 || bad "status failed: $(tail -5 "$T0.out")"
+must "status: one-screen dashboard" bash -c "grep -q 'qzop 1.0.0 status' '$T0.out' && grep -q '^ Health' '$T0.out' && grep -q '^ Kernel ' '$T0.out' && grep -q '^ Guardian' '$T0.out'"
+"$QZ" --audit --compare "$base" >"$T0.out" 2>&1 || bad "compare failed: $(tail -5 "$T0.out")"
+must "compare: verdict table vs the apply baseline" bash -c "grep -q SUMMARY '$T0.out' && grep -Eq 'health-score .*(IMPROVED|UNCHANGED|REGRESSED)' '$T0.out'"
+must "compare: qdisc/cc changes reported" grep -Eq 'default-qdisc|congestion-control' "$T0.out"
+if ((have_jq)); then
+	"$QZ" --audit --compare "$base" --json 2>/dev/null | jq -e '.metrics | length > 5' >/dev/null && ok "compare --json"
+fi
+"$QZ" --audit --baseline >"$T0.out" 2>&1 || bad "audit --baseline failed"
+must "audit --baseline records a metrics snapshot" grep -q 'baseline .* recorded' "$T0.out"
+
+: >"$T0.out"
+if can_drift; then
+	echo 1 >"$SSK"
+	gd_tick --only kernel
+	must "guardian: kernel drift healed live (slow_start_after_idle back to 0)" bash -c "[ \"\$(cat $SSK)\" == 0 ] && [ \"\$(awk -F'\t' '\$1 == \"kernel\" {print \$2}' $GS/last.tsv)\" == healed ]"
+	must "guardian: drift -> act -> verify ok in the audit trail" bash -c "grep -q '\"res\":\"kernel\",\"event\":\"detect\"' $GL && grep -q '\"res\":\"kernel\",\"event\":\"verify\",\"result\":\"ok\"' $GL"
+
+	# circuit breaker: every remediation fails its verify -> 3 tries -> frozen
+	for _ in 1 2 3 4; do
+		echo 1 >"$SSK"
+		QZOP_TEST_FAIL_VERIFY=1 QZOP_GUARD_BACKOFF=0 QZOP_GUARD_RATE=10 gd_tick --only kernel
+	done
+	must "breaker: frozen after 3 failed remediations" bash -c "grep -q '\"res\":\"kernel\",\"event\":\"breaker\",\"result\":\"frozen\"' $GL && [ \"\$(grep -c '\"res\":\"kernel\",\"event\":\"act\"' $GL)\" == 4 ]"
+	must "breaker: each failure was rolled back (drift left as found)" [ "$(cat "$SSK")" == 1 ]
+	must "breaker: --status shows the frozen resource" bash -c "'$QZ' --status --once 2>&1 | grep -Eq '^ +kernel +frozen until'"
+	"$QZ" --guardian-unfreeze kernel >/dev/null 2>&1 || bad "unfreeze failed"
+	gd_tick --only kernel
+	must "unfreeze: next tick heals" [ "$(cat "$SSK")" == 0 ]
+
+	# SSH dead-man: sshd "vanishes" right after the change (scripted ss)
+	cat >"$T0.ss" <<SS
+#!/usr/bin/env bash
+n=\$(cat "$T0.ssn" 2>/dev/null || echo 0)
+echo \$((n + 1)) >"$T0.ssn"
+((n == 0)) && echo 'LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))'
+exit 0
+SS
+	chmod +x "$T0.ss"
+	rm -f "$T0.ssn"
+	echo 1 >"$SSK"
+	QZOP_GD_SS=$T0.ss QZOP_GUARD_RATE=10 gd_tick --only kernel
+	must "dead-man: change rolled back, all actions frozen" bash -c "[ \"\$(cat $SSK)\" == 1 ] && [ \"\$(awk -F'\t' '\$1 == \"tick\" {print \$2}' $GS/last.tsv)\" == deadman ]"
+	QZOP_GUARD_RATE=10 gd_tick --only kernel
+	must "dead-man: frozen tick does not act" [ "$(cat "$SSK")" == 1 ]
+	"$QZ" --guardian-unfreeze all >/dev/null 2>&1
+	QZOP_GUARD_RATE=10 gd_tick --only kernel
+	must "dead-man: unfreeze all -> heals again" [ "$(cat "$SSK")" == 0 ]
+	rm -f "$T0.ss" "$T0.ssn"
+else
+	printf 'SKIP guardian kernel-drift checks: %s not writable or not managed here\n' "$SSK"
+fi
+
+if ((sd)) && systemctl is-active --quiet dnsmasq; then
+	systemctl stop dnsmasq
+	gd_tick --only dns
+	must "guardian: crashed dnsmasq restarted and answering" bash -c "systemctl is-active --quiet dnsmasq && getent ahostsv4 cloudflare.com >/dev/null"
+	# dnsmasq cannot start at all: emergency fail-safe, then recovery
+	systemctl stop dnsmasq
+	systemctl mask --runtime dnsmasq >/dev/null 2>&1
+	QZOP_GUARD_BACKOFF=0 QZOP_GUARD_RATE=10 gd_tick --only dns
+	ns=$(awk '$1 == "nameserver" { print $2; exit }' /etc/resolv.conf)
+	must "emergency: resolv.conf moved to a healthy upstream ($ns), names resolve" bash -c "[ '$ns' != 127.0.0.1 ] && getent ahostsv4 cloudflare.com >/dev/null"
+	must "emergency: recorded in the audit trail" grep -q '"res":"dns.svc","event":"emergency"' "$GL"
+	systemctl unmask --runtime dnsmasq >/dev/null 2>&1
+	QZOP_GUARD_BACKOFF=0 QZOP_GUARD_RATE=10 gd_tick --only dns
+	must "recovery: dnsmasq back, resolv.conf -> 127.0.0.1" bash -c "systemctl is-active --quiet dnsmasq && [ \"\$(awk '\$1 == \"nameserver\" { print \$2; exit }' /etc/resolv.conf)\" == 127.0.0.1 ] && getent ahostsv4 cloudflare.com >/dev/null"
+else
+	printf 'SKIP guardian DNS checks: needs systemd and an active dnsmasq\n'
+fi
+if command -v python3 >/dev/null && [[ -s "$GL" ]]; then
+	must "guardian.jsonl: every line is JSON" python3 -c 'import json,sys; [json.loads(l) for l in open(sys.argv[1])]' "$GL"
+fi
+
+"$QZ" --rollback "$base" --yes >"$T0.out" 2>&1 || bad "rollback to the apply baseline failed: $(tail -8 "$T0.out")"
+must "rollback to baseline: kernel/dns/disk files removed" bash -c "[ ! -e /etc/sysctl.d/99-qzop-net.conf ] && [ ! -e /etc/dnsmasq.d/99-qzop-dns.conf ] && [ ! -e /etc/logrotate.d/qzop ]"
+must "rollback to baseline: guardian units removed" bash -c "[ -z \"\$(ls /etc/systemd/system/qzop-guardian.* /etc/systemd/system/qzop-logrotate.* 2>/dev/null)\" ]"
+((sd)) && must "rollback to baseline: no qzop timer left" bash -c "! systemctl is-active --quiet qzop-guardian.timer"
+must "rollback to baseline: resolv.conf as found" [ "$(rfp)" == "$r0" ]
+must "names resolve after the full rollback" resolves
 
 printf '\nall %d checks passed\n' "$pass"

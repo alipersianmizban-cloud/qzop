@@ -19,6 +19,8 @@
 #   state/units.txt       extra units whose run state a module changes (e.g.
 #                         an idle tunnel Phase 4 disables); same treatment
 #   state/netdev.tsv      runtime NIC state: txqueuelen, root qdisc, RPS masks
+#   state/metrics.tsv     live metrics measured before the change (baseline
+#                         for `qzop --audit --compare <id>`; not restored)
 #
 # Atomicity: the snapshot is assembled in a hidden ".staging-*" directory on
 # the same filesystem and published with a single rename(2). A crash leaves
@@ -465,6 +467,10 @@ backup_create() {
 	_bk_capture_sysctl
 	_bk_capture_netstate
 	_bk_capture_services
+	# live metrics the change was decided on (qzop --audit --compare)
+	if [[ "$reason" != pre-rollback:* ]] && declare -F qz_metrics_into >/dev/null; then
+		qz_metrics_into "$_bk_staging/state"
+	fi
 	_bk_write_json "$id"
 
 	# Integrity list over all stored payloads.
@@ -495,20 +501,36 @@ backup_create() {
 	printf '%s\n' "$id"
 }
 
-# Keep the newest QZOP_BACKUP_KEEP complete snapshots.
+# Keep the newest QZOP_BACKUP_KEEP complete snapshots. Baselines (reason
+# "baseline:*") are counted apart: the newest QZOP_BASELINE_KEEP survive any
+# number of guardian/module snapshots, so --compare keeps its reference.
+: "${QZOP_BASELINE_KEEP:=3}"
+_bk_is_baseline() { [[ "$(bk_meta "$1" REASON 2>/dev/null || true)" == baseline:* ]]; }
 _bk_prune() {
-	local -a all=()
-	local id n
-	mapfile -t all < <(bk_list_ids)
-	n=${#all[@]}
-	is_uint "$QZOP_BACKUP_KEEP" || return 0
-	((n > QZOP_BACKUP_KEEP)) || return 0
-	local i
-	for ((i = 0; i < n - QZOP_BACKUP_KEEP; i++)); do
-		id=${all[i]}
+	local -a regular=() bases=()
+	local id
+	for id in $(bk_list_ids); do
+		if _bk_is_baseline "$id"; then bases+=("$id"); else regular+=("$id"); fi
+	done
+	if is_uint "$QZOP_BASELINE_KEEP" && ((${#bases[@]} > QZOP_BASELINE_KEEP)); then
+		_bk_prune_ids "$((${#bases[@]} - QZOP_BASELINE_KEEP))" "${bases[@]}"
+	fi
+	if is_uint "$QZOP_BACKUP_KEEP" && ((${#regular[@]} > QZOP_BACKUP_KEEP)); then
+		_bk_prune_ids "$((${#regular[@]} - QZOP_BACKUP_KEEP))" "${regular[@]}"
+	fi
+	return 0
+}
+
+# _bk_prune_ids COUNT ID... : delete the first COUNT ids (given oldest first)
+_bk_prune_ids() {
+	local cnt=$1 id i=0
+	shift
+	for id in "$@"; do
+		((i < cnt)) || break
+		i=$((i + 1))
 		[[ "$id" == "$QZOP_LAST_SNAPSHOT" || "$id" == "$QZOP_BK_PROTECT" ]] && continue
 		_bk_valid_id "$id" || continue
-		log_info "pruning old snapshot $id (keep=$QZOP_BACKUP_KEEP)"
+		log_info "pruning old snapshot $id (keep=$QZOP_BACKUP_KEEP, baselines=$QZOP_BASELINE_KEEP)"
 		rm -rf -- "${QZOP_BACKUP_ROOT:?}/$id"
 		printf '%s\t%s\tpruned\t-\n' "$(date -Is)" "$id" >>"$QZOP_BACKUP_ROOT/history.log"
 	done
@@ -788,10 +810,21 @@ _rb_plan_units() {
 	return 0
 }
 
+# _rb_restore_units [pre|post|all]
+#   pre : stop/disable qzop's OWN units (qzop-*.timer/.service) while their
+#         unit files still exist - run before files are removed, so
+#         `systemctl disable` can drop the timers.target.wants link
+#   post: everything else, after the files (dnsmasq never starts on package
+#         defaults, resolv.conf is restored before the cache stops)
 _rb_restore_units() {
-	local e u act errors=0
+	local which=${1:-all} e u act errors=0
 	for e in "${RB_UNIT[@]}"; do
 		IFS='|' read -r u act <<<"$e"
+		[[ -n "$u" ]] || continue
+		local own=0
+		[[ "$u" == qzop-* && "$act" =~ ^(stop|disable)$ ]] && own=1
+		[[ "$which" == pre ]] && ((!own)) && continue
+		[[ "$which" == post ]] && ((own)) && continue
 		if qz_svc "$act" "$u"; then
 			log_ok "$u: $act (back to its snapshot state)"
 		else
@@ -1076,6 +1109,13 @@ rollback_main() {
 		log_info "stopping x-ui for consistent x-ui.db restore"
 		run_to 60 systemctl stop x-ui || die "could not stop x-ui; aborting before any change"
 	fi
+	# qzop's own timers/services: stopped and disabled while their unit files
+	# still exist (the file actions below may remove them)
+	if ((${#RB_UNIT[@]})); then
+		local perr=0
+		_rb_restore_units pre || perr=$?
+		errors=$((errors + perr))
+	fi
 
 	for ((i = 0; i < ${#RB_ACT[@]}; i++)); do
 		local p=${RB_PATH[i]}
@@ -1182,7 +1222,7 @@ rollback_main() {
 	# so e.g. dnsmasq never restarts on its package defaults)
 	if ((${#RB_UNIT[@]})); then
 		local uerr=0
-		_rb_restore_units || uerr=$?
+		_rb_restore_units post || uerr=$?
 		errors=$((errors + uerr))
 	fi
 	if has_systemd; then
