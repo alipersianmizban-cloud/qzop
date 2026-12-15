@@ -1865,18 +1865,23 @@ section_xui() {
 	fs=$(m_get xray/freedom_strategy)
 	ll=$(m_get xray/loglevel)
 	acc=$(m_get xray/access_log)
-	st=OK
-	[[ "$dns" == no ]] && st=WARN
-	rpt_kv "xray dns block" "${dns:-?}${dns:+ $(m_get xray/dns_servers)}" "$st"
-	st=OK
-	# AsIs resolves through the OS resolver: fine once that is a local cache.
-	# Without a dns block every dial waits on the upstream resolver.
-	if [[ ("$fs" == AsIs || "$fs" == "") && "$dns" == no ]]; then
-		st=WARN
-		finding dns 3 WARN "xray freedom=AsIs and no dns block" \
-			"Each outbound dial waits on the system resolver: local dnsmasq cache + xray dns -> 127.0.0.1 (UseIPv4 on IPv4-only hosts) - Phase 3" "3"
+	# how xray resolves: freedom AsIs + no dns block = the OS resolver, which
+	# is the right setup once that is the local dnsmasq cache
+	local first cin=0 jj js jd srv
+	first=$(m_get dns/nameservers)
+	first=${first%% *}
+	[[ "$first" == 127.0.0.1 && ("$(m_get dns/port53_listener)" == *dnsmasq* || "$(m_get dns/dnsmasq)" == active) ]] && cin=1
+	srv=none
+	[[ "$dns" == yes ]] && srv=$(m_get xray/dns_servers)
+	jj=$(qz_xray_dns_judge "${srv:-none}" "${fs:-AsIs}" "$cin")
+	IFS=$'\t' read -r js jd <<<"$jj"
+	m_set xray/resolver "$js"
+	rpt_kv "xray dns block" "${dns:-?}${dns:+ $(m_get xray/dns_servers)}" "$([[ "$srv" == none ]] && echo OK || echo "$js")"
+	rpt_kv "freedom domainStrategy" "${fs:-?} ($jd)" "$js"
+	if [[ "$js" == WARN ]]; then
+		finding dns 3 WARN "xray resolves with its own DNS client (dns block ${srv:-none}, freedom ${fs:-AsIs})" \
+			"Remove the dns block / set freedom AsIs so xray dials through /etc/resolv.conf -> local dnsmasq cache - Phase 3" "3"
 	fi
-	rpt_kv "freedom domainStrategy" "${fs:-?}" "$st"
 	rpt_kv "routing domainStrategy" "$(m_get xray/routing_strategy)"
 	rpt_kv "Inbounds" "$(m_get xray/inbounds) ($(m_get xray/inbound_protocols))"
 	rpt_kv "Outbounds" "$(m_get xray/outbound_protocols)"

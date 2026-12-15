@@ -22,7 +22,7 @@ _QZOP_COMMON_LOADED=1
 # ---------------------------------------------------------------------------
 # Constants & tunables (all overridable through the environment)
 # ---------------------------------------------------------------------------
-QZOP_VERSION="1.0.2"
+QZOP_VERSION="1.0.3"
 QZOP_PHASE="5"
 : "${QZOP_CONFIG:=/etc/qzop/qzop.conf}"
 : "${QZOP_HOME:=/opt/qzop}"
@@ -320,6 +320,36 @@ qz_sysctl_reassert() { # WHO
 		if [[ -n "$drift" ]]; then log_ok "sysctl -p ${f#"${QZOP_KZ_ROOT:-}"}: qzop values back after $who started"; fi
 	else
 		log_warn "sysctl -p ${f#"${QZOP_KZ_ROOT:-}"}: some keys were refused (read-only/LXC); the rest re-applied"
+	fi
+	return 0
+}
+
+# qz_xray_dns_judge SERVERS FREEDOM CACHE_IN_PATH -> "STATE<TAB>detail"
+# How xray resolves, from its config.json: SERVERS = dns.servers (comma
+# list, "none"/"-" = no dns block), FREEDOM = the freedom domainStrategy
+# set, CACHE_IN_PATH = 1 when resolv.conf points at 127.0.0.1 and dnsmasq
+# runs. freedom AsIs without a dns block dials through the OS resolver -
+# with the local cache that is the healthy setup (live: 98.6% of xray's
+# lookups answered by dnsmasq). A dns block or freedom UseIP/UseIPv4 makes
+# xray use its own DNS client ("features/dns: empty response", rcode 3 and
+# failed client Real Delay probes on busy exits).
+qz_xray_dns_judge() {
+	local srv=${1:-none} fr=${2:--} cache=${3:-0}
+	[[ "$srv" == - || -z "$srv" ]] && srv=none
+	if [[ ",$srv," == *",127.0.0.1,"* ]]; then
+		printf 'OK\txray dns -> 127.0.0.1 (--force-xui-dns): its own DNS client, via the cache\n'
+	elif [[ "$srv" != none ]]; then
+		if ((cache)); then
+			printf 'WARN\txray dns block (%s) bypasses the local cache with its own DNS client: remove it, freedom AsIs uses the cache\n' "$srv"
+		else
+			printf 'INFO\txray resolves with its own dns block (%s)\n' "$srv"
+		fi
+	elif [[ ",$fr," == *",UseIP,"* || ",$fr," == *",UseIPv4,"* ]]; then
+		printf 'WARN\tfreedom %s: xray resolves with its own DNS client (empty response / rcode 3 seen live): AsIs uses the OS resolver\n' "$fr"
+	elif ((cache)); then
+		printf 'OK\tusing OS dnsmasq cache (AsIs)\n'
+	else
+		printf 'INFO\tusing the OS resolver (AsIs); no local cache (qzop --tune-dns)\n'
 	fi
 	return 0
 }

@@ -21,14 +21,17 @@ QZ_APPLY_STEPS=(kernel dns backhaul disk guardian)
 
 apply_usage() {
 	cat <<EOF
-Usage: qzop --apply [--yes] [--dry-run] [--detach] [--skip LIST] [--mss-clamp] [--no-baseline]
+Usage: qzop --apply [--yes] [--dry-run] [--detach] [--skip LIST] [--no-mss-clamp] [--no-baseline]
 
 Runs the whole pipeline: baseline snapshot, then ${QZ_APPLY_STEPS[*]}.
   --yes          no prompts (idle tunnels are still never disabled unattended)
   --dry-run      every module's plan only; nothing is written
   --skip LIST    e.g. --skip backhaul,guardian
-  --mss-clamp    also clamp TCP MSS on packet tunnels whose PMTU < 1500
-                 (nftables table inet qzop_mss; removed by --rollback)
+  TCP MSS is clamped automatically on tunnel interfaces with mtu < 1500
+  (mtu-40 IPv4 / mtu-60 IPv6) when this host forwards traffic
+  (nftables table inet qzop_mss; removed by --rollback)
+  --mss-clamp    clamp even without forwarding evidence (explicit)
+  --no-mss-clamp opt out: never add or change qzop's MSS clamp
   --no-baseline  do not record the metrics baseline snapshot
   --detach       run as a transient systemd unit (implies --yes) and follow
                  its output: an SSH drop cannot touch the run at all
@@ -43,12 +46,17 @@ EOF
 # _ap_args_for ID -> module arguments for this step (one per line)
 _ap_args_for() {
 	case "$1" in
-	backhaul) ((AP_MSS)) && printf '%s\n' --mss-clamp ;;
+	backhaul)
+		case "$AP_MSS" in
+		1) printf '%s\n' --mss-clamp ;;
+		0) printf '%s\n' --no-mss-clamp ;;
+		esac
+		;;
 	esac
 	return 0
 }
 
-AP_MSS=0
+AP_MSS=auto
 
 apply_main() {
 	local dry=0 skip="" baseline=1 id rc res snap rf base="" detach=0
@@ -68,6 +76,7 @@ apply_main() {
 			fwd+=("$1")
 			;;
 		--mss-clamp) AP_MSS=1 ;;
+		--no-mss-clamp) AP_MSS=0 ;;
 		--no-baseline) baseline=0 ;;
 		-h | --help)
 			apply_usage

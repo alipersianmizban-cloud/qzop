@@ -34,7 +34,10 @@
 #   * the `mtu` key is found in [tun] (Backhaul_Premium spoof configs) or in
 #     [server]/[client]; the one whose value matches the live device wins
 #   * drop-in changes never restart a tunnel (daemon-reload + prlimit)
-#   * TCPMSS clamping is checked and suggested; with --mss-clamp (opt-in) it is
+#   * TCP MSS clamping is automatic (v1.0.3) when a tunnel interface has
+#     mtu < 1500 (or a packet tunnel a PMTU < 1500) AND this host forwards
+#     (net.ipv4.ip_forward=1 or NAT/FORWARD rules); --no-mss-clamp opts out,
+#     --mss-clamp forces it without the forwarding check. It is
 #     applied in qzop's OWN nftables table `inet qzop_mss` (never in rtun's,
 #     x-ui's or the admin's tables/chains), loaded by qzop-mss.service from
 #     /etc/qzop/qzop-mss.nft. Rollback stops that unit (ExecStop deletes the
@@ -319,6 +322,43 @@ _bt_resolve() { # name or IP -> first IPv4
 		run_to 5 getent ahostsv4 "$1" 2>/dev/null | awk 'NR == 1 { print $1 }' || true
 	fi
 }
+# NAT / FORWARD rules (iptables nat + filter, nft ruleset), for the auto clamp
+_bt_fwd_rules() {
+	{
+		have iptables-save && run_to 10 iptables-save -t nat 2>/dev/null
+		have iptables-save && run_to 10 iptables-save -t filter 2>/dev/null
+		have nft && run_to 10 nft list ruleset 2>/dev/null
+	} || true
+}
+# _bt_forwarding_active -> rc 0 + the evidence when this host forwards traffic
+# (the only case where a forward-hook MSS clamp does anything)
+_bt_forwarding_active() {
+	local v rules
+	v=$(read_first_line "$QZOP_PROC_SYS/net/ipv4/ip_forward" 2>/dev/null) || v=""
+	if [[ "$v" == 1 ]]; then
+		echo "net.ipv4.ip_forward=1"
+		return 0
+	fi
+	v=$(read_first_line "$QZOP_PROC_SYS/net/ipv6/conf/all/forwarding" 2>/dev/null) || v=""
+	if [[ "$v" == 1 ]]; then
+		echo "net.ipv6.conf.all.forwarding=1"
+		return 0
+	fi
+	rules=$(_bt_fwd_rules)
+	if grep -Eq -- '-j (DNAT|SNAT|MASQUERADE)\b' <<<"$rules"; then
+		echo "iptables NAT rules"
+		return 0
+	fi
+	if grep -Eq -- '^-A FORWARD ' <<<"$rules"; then
+		echo "iptables FORWARD rules"
+		return 0
+	fi
+	if grep -Eq '(^|[[:space:]])(dnat|snat|masquerade)([[:space:]]|$)' <<<"$rules"; then
+		echo "nftables NAT rules"
+		return 0
+	fi
+	return 1
+}
 _bt_mss_rules() {
 	{
 		have iptables-save && run_to 10 iptables-save -t mangle 2>/dev/null
@@ -347,7 +387,7 @@ declare -gA BT_CLASS=() BT_OVH=() BT_PEER=() BT_PMTU=() BT_CUR=() BT_IFMTU=() BT
 declare -gA BT_WHY=() BT_IF=() BT_TXQ=() BT_VERD=() BT_BPS=() BT_SEC=() BT_CFGR=() BT_DROP=()
 declare -gA BT_IDLE_WHY=() BT_PMTU_CACHE=() BT_NOFILE_BEFORE=() BT_MSEC=()
 declare -ga BT_LIST=() BT_RESTART=() BT_IDLE=() BT_DROPINS=() BT_NOTES=() BT_ACTIONS_L=() BT_LIVE_PIDS=() BT_MSS_IFS=()
-BT_MSS=0 BT_MSS_WRITE=0 BT_NO_IDLE=0
+BT_MSS=auto BT_MSS_WRITE=0 BT_MSS_ON=0 BT_NO_IDLE=0
 # Default headroom below PMTU - encapsulation: end users behind PPPoE (8 B) or
 # mobile carriers (GTP/IPsec) see smaller paths than the relay measures.
 BT_MARGIN_DEFAULT=40
@@ -366,11 +406,16 @@ qzop --tune-tunnels [--dry-run | --verify] [--yes] [options]
   --mtu-margin N         keep N extra bytes below PMTU-overhead (0..200, default
                          $BT_MARGIN_DEFAULT: room for PPPoE/mobile end users; 0 = exact)
   --no-mtu               leave every mtu as it is (drop-ins / idle check only)
-  --mss-clamp            opt-in: clamp TCP MSS on tunnel interfaces with mtu < 1500
-                         (mtu-40 IPv4 / mtu-60 IPv6, also when the underlay
-                         PMTU is 1500) and on packet tunnels with PMTU < 1500,
-                         in qzop's own nftables table
+  (default)              TCP MSS clamp is automatic: tunnel interfaces with
+                         mtu < 1500 (mtu-40 IPv4 / mtu-60 IPv6, also when the
+                         underlay PMTU is 1500) and packet tunnels with PMTU
+                         < 1500 are clamped when this host forwards traffic
+                         (net.ipv4.ip_forward=1 or iptables/nft NAT/FORWARD
+                         rules), in qzop's own nftables table
                          "inet qzop_mss" (rtun / x-ui / admin rules untouched)
+  --mss-clamp            clamp even without the forwarding evidence
+  --no-mss-clamp         never add or change the clamp (an existing qzop
+                         table is left as it is; --rollback removes it)
   --no-idle-check        skip the IDLE-BURNING confirmation sample (guardian probes)
   --only UNIT            act on one tunnel unit only
   --window N             audit window in seconds (1..10, default $BT_WINDOW)
@@ -392,6 +437,7 @@ _bt_args() {
 			;;
 		--no-mtu) BT_NO_MTU=1 ;;
 		--mss-clamp) BT_MSS=1 ;;
+		--no-mss-clamp) BT_MSS=0 ;;
 		--no-idle-check) BT_NO_IDLE=1 ;;
 		--only)
 			shift
@@ -420,7 +466,7 @@ _bt_reset() {
 	BT_WHY=() BT_IF=() BT_TXQ=() BT_VERD=() BT_BPS=() BT_SEC=() BT_CFGR=() BT_DROP=()
 	BT_IDLE_WHY=() BT_PMTU_CACHE=() BT_NOFILE_BEFORE=() BT_MSEC=()
 	BT_LIST=() BT_RESTART=() BT_IDLE=() BT_DROPINS=() BT_NOTES=() BT_ACTIONS_L=() BT_LIVE_PIDS=() BT_MSS_IFS=()
-	BT_MSS_WRITE=0
+	BT_MSS_WRITE=0 BT_MSS_ON=0
 	BT_ASK=0
 	return 0
 }
@@ -724,7 +770,8 @@ backhaul_backup_roots() {
 }
 
 # ---------------------------------------------------------------------------
-# Opt-in TCP MSS clamp (--mss-clamp): qzop's own nftables table
+# TCP MSS clamp (automatic when forwarding; --mss-clamp / --no-mss-clamp):
+# qzop's own nftables table
 # ---------------------------------------------------------------------------
 # bt_mss_render IFACE... -> nft script (atomic replace of table inet qzop_mss)
 # bt_mss_spec IFACE MTU -> "IFACE=MTU" (explicit clamp: TUN mtu < 1500) or
@@ -743,7 +790,7 @@ bt_mss_spec() {
 # never raised (the "> N" match), even when the underlay PMTU is 1500.
 bt_mss_render() {
 	local sp i m d
-	printf '#!/usr/sbin/nft -f\n# Generated by qzop %s (Phase 5, --tune-tunnels --mss-clamp). Do not edit.\n' "$QZOP_VERSION"
+	printf '#!/usr/sbin/nft -f\n# Generated by qzop %s (Phase 5, --tune-tunnels MSS clamp). Do not edit.\n' "$QZOP_VERSION"
 	printf '# TCP MSS clamped on tunnel interfaces with mtu < 1500 (mtu-40 IPv4, mtu-60 IPv6)\n'
 	printf '# and to the route MTU on tunnels whose measured PMTU < 1500.\n'
 	printf '# Own table: rtun / x-ui / admin rules are never touched. Undo: qzop --rollback.\n'
@@ -799,16 +846,10 @@ EOF
 }
 
 _bt_plan_mss() {
-	((BT_MSS)) || return 0
-	if ! have nft; then
-		_bt_note "--mss-clamp: nft is not installed (apt-get install nftables): nothing clamped"
-		return 0
-	fi
-	if ! has_systemd; then
-		_bt_note "--mss-clamp: needs systemd to keep the table across reboots: skipped"
-		return 0
-	fi
-	local id i m
+	[[ "$BT_MSS" == 0 ]] && return 0
+	local lbl=--mss-clamp
+	[[ "$BT_MSS" == auto ]] && lbl="MSS clamp (auto)"
+	local id i m fwd
 	local -A wantif=()
 	for id in "${BT_LIST[@]}"; do
 		i=${BT_IF[$id]:-}
@@ -831,17 +872,35 @@ _bt_plan_mss() {
 		wantif[$i]=""
 		is_uint "$m" && ((m < 1500)) && wantif[$i]=$m
 	done < <(bt_mss_ifaces "$(bt_path "$BT_F_MSS")")
-	((${#wantif[@]})) || {
-		_bt_note "--mss-clamp: no tunnel interface with mtu < 1500 and no packet tunnel with a measured PMTU < 1500: nothing to clamp"
+	if ((${#wantif[@]} == 0)); then
+		# auto: nothing to say when there is nothing to clamp
+		[[ "$BT_MSS" == 1 ]] && _bt_note "--mss-clamp: no tunnel interface with mtu < 1500 and no packet tunnel with a measured PMTU < 1500: nothing to clamp"
 		return 0
-	}
+	fi
+	if [[ "$BT_MSS" == auto ]]; then
+		if ! fwd=$(_bt_forwarding_active); then
+			_bt_note "$lbl: $(printf '%s ' "${!wantif[@]}")has mtu/PMTU < 1500 but this host forwards nothing (net.ipv4.ip_forward=0, no NAT/FORWARD rules): not clamped (--mss-clamp forces it)"
+			return 0
+		fi
+	else
+		fwd="--mss-clamp"
+	fi
+	if ! have nft; then
+		_bt_note "$lbl: nft is not installed (apt-get install nftables): nothing clamped"
+		return 0
+	fi
+	if ! has_systemd; then
+		_bt_note "$lbl: needs systemd to keep the table across reboots: skipped"
+		return 0
+	fi
+	BT_MSS_ON=1
 	mapfile -t BT_MSS_IFS < <(for i in "${!wantif[@]}"; do bt_mss_spec "$i" "${wantif[$i]}"; done | sort)
 	local cur=""
 	[[ -r "$(bt_path "$BT_F_MSS")" ]] && cur=$(grep -v '^#' "$(bt_path "$BT_F_MSS")")
 	if [[ "$cur" != "$(bt_mss_render "${BT_MSS_IFS[@]}" | grep -v '^#')" ]] ||
 		! run_to 10 nft list table "$BT_MSS_TABLE" >/dev/null 2>&1 || ! qz_svc_enabled "$BT_MSS_UNIT"; then
 		BT_MSS_WRITE=1
-		_bt_action "TCP MSS clamp (nftables table $BT_MSS_TABLE via $BT_MSS_UNIT) on: $(bt_mss_describe "${BT_MSS_IFS[@]}")"
+		_bt_action "TCP MSS clamp (nftables table $BT_MSS_TABLE via $BT_MSS_UNIT; $fwd) on: $(bt_mss_describe "${BT_MSS_IFS[@]}")"
 	fi
 	return 0
 }
@@ -909,10 +968,10 @@ _bt_print_plan() {
 			[[ "${BT_CLASS[$id]}" == packet ]] || continue
 			is_uint "${BT_PMTU[$id]}" && ((BT_PMTU[$id] >= 1500)) && continue
 		fi
-		((BT_MSS)) && continue # --mss-clamp handles it (see Actions)
+		((BT_MSS_ON)) && continue # qzop's own clamp handles it (see Actions)
 		[[ -n "$rules" ]] || rules=$(_bt_mss_rules)
 		if ! bt_has_mss "${BT_IF[$id]}" <<<"$rules"; then
-			((sug++)) || printf '\n  %sTCP MSS clamping%s (suggestion only without --mss-clamp: qzop never edits your firewall rules)\n' "$C_BOLD" "$C_RESET"
+			((sug++)) || printf '\n  %sTCP MSS clamping%s (suggestion only: qzop never edits your firewall rules; --mss-clamp adds its own table)\n' "$C_BOLD" "$C_RESET"
 			printf '  %s? %s: PMTU %s, mtu %s. If forwarded TCP over it stalls, add (or use --mss-clamp):%s\n' "$C_DIM" "${BT_IF[$id]}" "${BT_PMTU[$id]:-?}" "${im:-?}" "$C_RESET"
 			printf '      iptables -t mangle -A FORWARD -o %s -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu\n' "${BT_IF[$id]}"
 		fi
@@ -1175,7 +1234,7 @@ backhaul_apply() {
 		fi
 	done
 
-	# 1b) opt-in MSS clamp (own nftables table; no tunnel restart)
+	# 1b) MSS clamp (own nftables table; no tunnel restart)
 	_bt_apply_mss || return 1
 
 	# 2) mtu: one tunnel at a time, each gated before the next is touched

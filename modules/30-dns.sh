@@ -40,6 +40,10 @@ qz_module_register dns 3 --tune-dns ready "Smart local DNS cache (dnsmasq) + tra
 : "${QZOP_DNS_CANDIDATES:=1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4 9.9.9.9 94.140.14.14}"
 : "${QZOP_DNS_BENCH_DOMAINS:=google.com cloudflare.com microsoft.com wikipedia.org github.com amazon.com}"
 : "${QZOP_DNS_POISON_DOMAINS:=twitter.com youtube.com facebook.com}"
+# Resolvers that filter (malware/ads/family lists: NXDOMAIN for domains VPN
+# users ask for). Kharej exits use them only when no unfiltered resolver is
+# healthy. Quad9 9.9.9.10 / AdGuard 94.140.14.140 are their unfiltered twins.
+: "${QZOP_DNS_FILTERING:=9.9.9.9 149.112.112.112 9.9.9.11 149.112.112.11 94.140.14.14 94.140.15.15 94.140.14.15 94.140.15.16 1.1.1.2 1.0.0.2 1.1.1.3 1.0.0.3 208.67.222.123 208.67.220.123 185.228.168.9 185.228.169.9 185.228.168.168 76.76.2.1 76.76.2.2}"
 
 DZ_F_CONF=/etc/dnsmasq.d/99-qzop-dns.conf
 DZ_F_RESOLVED=/etc/systemd/resolved.conf.d/99-qzop-dns.conf
@@ -284,8 +288,9 @@ def patch(tpl, fallback):
                 st = {}
                 ob["settings"] = st
             cur = st.get("domainStrategy") or "AsIs"
-            if cur == "UseIP" and orig == "AsIs":
-                cur = "AsIs"  # undo qzop v1.0.1's forced dual-stack lookups
+            origs = set(orig.split(",")) if orig else set()
+            if cur in ("UseIP", "UseIPv4") and "AsIs" in origs and cur not in origs:
+                cur = "AsIs"  # undo qzop v1.0.1/v1.0.2's freedom rewrite
             if cur == "AsIs" and freedom == "UseIPv4":
                 cur = "UseIPv4"
             if cur != (st.get("domainStrategy") or "AsIs"):
@@ -381,6 +386,148 @@ print("written=1")
 PY
 }
 
+_dz_py_xui_release() {
+	cat <<'PY'
+# x-ui.db: take back what qzop v1.0.1/v1.0.2 wrote into xrayTemplateConfig.
+# A "dns" block (or freedom UseIP/UseIPv4) makes xray resolve with its own
+# app/dns client instead of the OS resolver; on busy exits that produced
+# "failed to resolve ip > features/dns: empty response" / rcode 3 and broke
+# client "Real Delay" probes, while dnsmasq answers xray just as well
+# through /etc/resolv.conf with no dns block at all.
+# argv: DB MODE(check|apply) PRE_SERVERS PRE_STRATEGY PRE_FREEDOM
+#   PRE_*: the template as recorded before qzop first touched it (the conf's
+#   "# qzop-before: ... xui=SERVERS_STRATEGY_freedom:X"); "?" = unknown.
+# Only qzop's own marker is removed: the dns block is released while its
+# first server is still qzop's {"address":"127.0.0.1","port":53}; if the
+# admin removed or rewrote it, the block is left exactly as it is.
+# stdout: key=value lines. exit 0 ok, 2 unusable template, 3 db error.
+import ipaddress, json, sqlite3, sys
+
+db, mode, pre_srv, pre_strat, pre_fr = sys.argv[1:6]
+unknown = ("?", "")
+pre_servers = [] if pre_srv in unknown + ("none", "-") else pre_srv.split(",")
+pre_strategy = None if pre_strat in unknown + ("-",) else pre_strat
+pre_freedom = None if pre_fr in unknown + ("-",) else set(pre_fr.split(","))
+
+def canon(o):
+    return json.dumps(o, sort_keys=True, separators=(",", ":"))
+
+def is_local(s):
+    return isinstance(s, dict) and s.get("address") == "127.0.0.1" and int(s.get("port", 53)) == 53 \
+        and not s.get("domains") and not s.get("expectIPs") and not s.get("expectedIPs")
+
+def is_ip(s):
+    try:
+        ipaddress.ip_address(s)
+        return True
+    except ValueError:
+        return False
+
+def addr(s):
+    return s.get("address", "?") if isinstance(s, dict) else str(s)
+
+def is_freedom(ob):
+    return isinstance(ob, dict) and (ob.get("tag") == "direct" or ob.get("protocol") == "freedom")
+
+def summary(c):
+    d = c.get("dns") if isinstance(c.get("dns"), dict) else {}
+    srv = [addr(s) for s in d.get("servers") or []]
+    fr = sorted({(ob.get("settings") or {}).get("domainStrategy") or "AsIs"
+                 for ob in c.get("outbounds") or [] if is_freedom(ob)})
+    return ",".join(srv) or "none", d.get("queryStrategy") or "-", ",".join(fr) or "-"
+
+def release(tpl):
+    new = json.loads(json.dumps(tpl))
+    notes = []
+    d = new.get("dns")
+    srv = (d.get("servers") or []) if isinstance(d, dict) else []
+    if srv and is_local(srv[0]) and "127.0.0.1" not in pre_servers:
+        rest = srv[1:]
+        # qzop's plain fallback right behind the cache (not the admin's)
+        if rest and isinstance(rest[0], str) and is_ip(rest[0]) and rest[0] not in pre_servers:
+            rest = rest[1:]
+        # plain servers the template had before qzop replaced them
+        present = {addr(s) for s in rest}
+        rest = [x for x in pre_servers if x not in present] + rest
+        if rest:
+            d["servers"] = rest
+        else:
+            d.pop("servers", None)
+        if pre_strategy:
+            d["queryStrategy"] = pre_strategy
+        else:
+            d.pop("queryStrategy", None)
+        if d.get("disableCache") is False:
+            d.pop("disableCache")  # qzop wrote it; false is xray's default
+        if not d:
+            new.pop("dns")
+        notes.append("dns")
+    elif srv and is_local(srv[0]):
+        notes.append("dns-was-admins")
+    # freedom: undo UseIP/UseIPv4 that replaced a recorded AsIs
+    if pre_freedom and "AsIs" in pre_freedom:
+        for ob in new.get("outbounds") or []:
+            if not is_freedom(ob) or not isinstance(ob.get("settings"), dict):
+                continue
+            cur = ob["settings"].get("domainStrategy") or "AsIs"
+            if cur in ("UseIP", "UseIPv4") and cur not in pre_freedom:
+                ob["settings"]["domainStrategy"] = "AsIs"
+                if "freedom" not in notes:
+                    notes.append("freedom")
+    return new, notes
+
+try:
+    con = sqlite3.connect(db, timeout=15)
+    con.execute("PRAGMA busy_timeout = 15000")
+    rows = con.execute("SELECT value FROM settings WHERE key = 'xrayTemplateConfig'").fetchall()
+except sqlite3.Error as e:
+    print("error=db: %s" % e)
+    sys.exit(3)
+if not rows or not (rows[0][0] or "").strip():
+    print("source=none\nchanged=0")
+    sys.exit(0)
+try:
+    tpl = json.loads(rows[0][0])
+except ValueError as e:
+    print("error=template is not valid JSON (%s)" % e)
+    sys.exit(2)
+if not isinstance(tpl, dict):
+    print("error=template has an unexpected shape")
+    sys.exit(2)
+if mode == "summary":  # read-only: what the qzop-before line records
+    print("source=db")
+    print("before=%s %s freedom:%s" % summary(tpl))
+    sys.exit(0)
+new, notes = release(tpl)
+changed = canon(new) != canon(tpl)
+print("source=db")
+print("before=%s %s freedom:%s" % summary(tpl))
+print("after=%s %s freedom:%s" % summary(new))
+print("released=%s" % (",".join(notes) or "-"))
+print("changed=%d" % (1 if changed else 0))
+if mode != "apply" or not changed:
+    sys.exit(0)
+text = json.dumps(new, indent=2, ensure_ascii=False)
+try:
+    con.isolation_level = None
+    con.execute("BEGIN IMMEDIATE")
+    con.execute("UPDATE settings SET value = ? WHERE key = 'xrayTemplateConfig'", (text,))
+    con.execute("COMMIT")
+    back = con.execute("SELECT value FROM settings WHERE key = 'xrayTemplateConfig'").fetchall()
+    if not back or any(canon(json.loads(v[0])) != canon(new) for v in back):
+        print("error=read-back mismatch")
+        sys.exit(3)
+except sqlite3.Error as e:
+    try:
+        con.execute("ROLLBACK")
+    except sqlite3.Error:
+        pass
+    print("error=db write: %s" % e)
+    sys.exit(3)
+print("written=1")
+PY
+}
+
 _dz_py_cfgcheck() {
 	cat <<'PY'
 # config.json (generated by x-ui) -> "servers strategy freedom-strategies"
@@ -425,7 +572,11 @@ dz_cache_size() {
 	echo "$size"
 }
 
-# dz_select IRAN "EXISTING..." < bench TSV
+# dz_select IRAN "EXISTING..." [FILTERING...] < bench TSV
+# On a kharej exit (IRAN=0) a FILTERING resolver (QZOP_DNS_FILTERING) is a
+# last resort: used only when no unfiltered resolver is healthy, and the
+# current upstreams are not kept while one of them filters and an
+# unfiltered one is healthy.
 # TSV: spec kind sent ok timeout servfail refused other median avg jitter poison poison_ip tcp
 # Output lines:
 #   verdict <spec> <healthy|poisoned|blocked|errors|slow> <detail>
@@ -433,8 +584,8 @@ dz_cache_size() {
 #   mode <public|existing|keep|none>
 #   why <text>
 dz_select() {
-	local iran=$1 existing=${2:-}
-	awk -F'\t' -v iran="$iran" -v existing="$existing" '
+	local iran=$1 existing=${2:-} filtering=${3-$QZOP_DNS_FILTERING}
+	awk -F'\t' -v iran="$iran" -v existing="$existing" -v filtering="$filtering" '
 	function healthy(i) { return ok[i] == sent[i] && sent[i] > 0 }
 	# for KEEPING current upstreams: one lost UDP packet is not a reason to
 	# rewrite the config and restart the cache (idempotent re-runs)
@@ -445,6 +596,9 @@ dz_select() {
 		pz[n] = $12; pip[n] = $13; tcp[n] = $14; idx[$1] = n
 	}
 	END {
+		nf = split(filtering, fl, " ")
+		for (k = 1; k <= nf; k++) isfilt[fl[k]] = 1
+		for (i = 1; i <= n; i++) filt[i] = (iran != 1 && (spec[i] in isfilt))
 		# classify
 		for (i = 1; i <= n; i++) {
 			v = "healthy"; d = sprintf("%d/%d ok, median %.1f ms, jitter %.1f ms", ok[i], sent[i], med[i], jit[i])
@@ -456,13 +610,15 @@ dz_select() {
 				v = "poisoned"; d = sprintf("%s answer %s for a blocked domain", pz[i], pip[i])
 			}
 			verdict[i] = v
+			if (filt[i]) d = d ", filtering resolver: last resort"
 			printf "verdict\t%s\t%s\t%s\n", spec[i], v, d
 		}
 		# candidates: healthy and clean; on an Iran network the existing
 		# (datacenter) resolvers may be poisoned - the relay itself does not
 		# need uncensored answers, but a poisoned PUBLIC resolver is never used.
-		c = 0; cp = 0
-		for (i = 1; i <= n; i++) if (verdict[i] == "healthy") { cand[++c] = i; clean[i] = 1 }
+		c = 0; cp = 0; unf = 0
+		for (i = 1; i <= n; i++) if (verdict[i] == "healthy" && !filt[i]) unf++
+		for (i = 1; i <= n; i++) if (verdict[i] == "healthy" && !(unf > 0 && filt[i])) { cand[++c] = i; clean[i] = 1 }
 		for (i = 1; i <= n; i++) if (clean[i]) cp++
 		if (iran == 1 && cp < 2)
 			for (i = 1; i <= n; i++)
@@ -493,7 +649,7 @@ dz_select() {
 		worst = 0
 		for (k = 1; k <= ne; k++) {
 			i = idx[ex[k]]
-			if (!i || !nearly(i)) { keep = 0; break }
+			if (!i || !nearly(i) || (filt[i] && unf > 0)) { keep = 0; break }
 			if (med[i] > worst) worst = med[i]
 		}
 		if (keep && (worst <= best * 2 || worst - best <= 30)) {
@@ -512,8 +668,10 @@ dz_select() {
 		print "mode\t" (pub ? "public" : "existing")
 		if (cp == 0)
 			print "why\tpublic resolvers are blocked or poisoned here: caching the healthy datacenter resolvers only"
+		else if (unf == 0 && iran != 1 && nf > 0)
+			printf "why\tno unfiltered resolver is healthy: filtering resolvers as a last resort (best median %.1f ms)\n", best
 		else
-			printf "why\tfastest zero-error resolvers (best median %.1f ms)\n", best
+			printf "why\tfastest zero-error %sresolvers (best median %.1f ms)\n", (iran != 1 && nf > 0 ? "unfiltered " : ""), best
 	}'
 }
 
@@ -850,14 +1008,17 @@ qzop --tune-dns [--dry-run | --verify] [--yes] [options]
                         config.json; prints a Before/After table
   --yes                 do not ask for confirmation
   --queries N           queries per resolver in the benchmark (3..20, default $DZ_QUERIES)
-  --query-strategy S    xray dns.queryStrategy: UseIP | UseIPv4 | UseIPv6
-                        (default: UseIP with working IPv6 egress, else UseIPv4).
-                        freedom outbounds keep AsIs with IPv6 egress, else
-                        AsIs -> UseIPv4; qzop never forces them to UseIP
-  --force-xui-dns       patch x-ui.db on an Iran relay too
-  --no-xui              never touch x-ui.db
-  --no-xui-fallback     only 127.0.0.1 in xray's dns.servers (default adds the
-                        fastest clean upstream second, for dnsmasq restarts)
+  --force-xui-dns       also write a "dns" block (127.0.0.1 first) into
+                        x-ui.db's xrayTemplateConfig. Off by default: with it,
+                        xray resolves through its own DNS client (live: "empty
+                        response"/rcode 3, client Real Delay failures); without
+                        it xray dials through /etc/resolv.conf -> dnsmasq
+                        anyway. Sticky: re-runs and the guardian keep it.
+  --query-strategy S    with --force-xui-dns: dns.queryStrategy UseIP | UseIPv4 |
+                        UseIPv6 (default UseIP with IPv6 egress, else UseIPv4)
+  --no-xui              never touch x-ui.db (also ends a sticky --force-xui-dns,
+                        and skips releasing an older qzop's x-ui.db changes)
+  --no-xui-fallback     with --force-xui-dns: only 127.0.0.1 in dns.servers
   --takeover            manage a dnsmasq that also serves LAN/DHCP/other ports
   --keep-upstreams      repair only: keep qzop's current upstreams while every
                         one of them still benchmarks healthy (qzop-guardian
@@ -980,15 +1141,24 @@ _dz_plan_upstreams() {
 		local u ok=1
 		local -a cur=()
 		read -r -a cur <<<"$(_dz_our_upstreams)"
+		local unf=0 s
+		if ((!DZ_IRAN)); then
+			for s in "${!DZ_VERDICT[@]}"; do
+				[[ "${DZ_VERDICT[$s]}" == healthy && " $QZOP_DNS_FILTERING " != *" $s "* ]] && unf=1
+			done
+		fi
 		for u in "${cur[@]}"; do
 			[[ "${DZ_VERDICT[$u]:-}" == healthy ]] || ok=0
+			# a filtering upstream while an unfiltered one is healthy (v1.0.2
+			# picked 94.140.14.14 / 9.9.9.9): re-select
+			((unf)) && [[ " $QZOP_DNS_FILTERING " == *" $u "* ]] && ok=0
 		done
 		if ((${#cur[@]} && ok)); then
 			DZ_PICKS=("${cur[@]}")
 			DZ_MODE=keep
 			DZ_WHY="current upstreams kept (--keep-upstreams; all still healthy)"
 		elif ((${#cur[@]})); then
-			_dz_note "--keep-upstreams: a current upstream is not healthy now, normal selection used"
+			_dz_note "--keep-upstreams: a current upstream is not healthy now (or filters while an unfiltered one is healthy), normal selection used"
 		fi
 	fi
 	if [[ "$DZ_MODE" == none ]]; then
@@ -1073,8 +1243,10 @@ _dz_xfb_list() {
 
 _dz_xui_meta() {
 	case "$DZ_XUI" in
-	# managed QUERY_STRATEGY FALLBACK|- FREEDOM ORIG|- (v1.0.1: first 2-3 only)
-	patch | ok) echo "managed $DZ_STRATEGY ${DZ_XUI_FB:--} $DZ_FREEDOM ${DZ_FREEDOM_ORIG:--}" ;;
+	# forced QUERY_STRATEGY FALLBACK|- FREEDOM ORIG|- (--force-xui-dns).
+	# v1.0.1/v1.0.2 wrote "managed ..." by default: released on the next run.
+	patch | ok) echo "forced $DZ_STRATEGY ${DZ_XUI_FB:--} $DZ_FREEDOM ${DZ_FREEDOM_ORIG:--}" ;;
+	release | released) echo released ;;
 	*) echo "$DZ_XUI" ;;
 	esac
 }
@@ -1177,9 +1349,56 @@ make_resolv_conf() { :; }"
 	return 0
 }
 
+# The x-ui meta of the conf already on disk ("" when none)
+_dz_conf_xui_meta() {
+	local f
+	f=$(dz_path "$DZ_F_CONF")
+	[[ -f "$f" ]] || return 0
+	sed -n 's/^# qzop-xui: //p' "$f" 2>/dev/null | head -n1
+}
+
+# The conf's pre-qzop x-ui summary: "SERVERS STRATEGY FREEDOM" ("? ? ?")
+_dz_conf_xui_before() {
+	local f before x srv strat fr
+	f=$(dz_path "$DZ_F_CONF")
+	before=$(grep -m1 '^# qzop-before:' "$f" 2>/dev/null || true)
+	x=$(sed -n 's/.* xui=\([^ ]*\).*/\1/p' <<<"$before")
+	if [[ "$x" != *_freedom:* ]]; then
+		echo "? ? ?"
+		return 0
+	fi
+	fr=${x##*_freedom:}
+	x=${x%_freedom:*}
+	strat=${x##*_}
+	srv=${x%_*}
+	echo "${srv:-?} ${strat:-?} ${fr:-?}"
+}
+
+# x-ui.db is left alone by default: xray's freedom "AsIs" dials through the
+# OS resolver, i.e. /etc/resolv.conf -> 127.0.0.1 -> dnsmasq (live: 98.6% of
+# xray's lookups answered by the cache with no dns block at all). A "dns"
+# block or freedom UseIP/UseIPv4 switches xray to its own DNS client, which
+# failed live ("features/dns: empty response", rcode 3) and broke client
+# Real Delay probes. --force-xui-dns opts in (and stays on); an x-ui.db that
+# qzop v1.0.1/v1.0.2 patched by default is released once.
 _dz_plan_xui() {
-	local db=${XUI_DB:-/etc/x-ui/x-ui.db}
+	local db=${XUI_DB:-/etc/x-ui/x-ui.db} cmeta
 	local v6=0
+	cmeta=$(_dz_conf_xui_meta)
+	# --force-xui-dns sticks: re-runs and the guardian keep the opt-in
+	[[ "$cmeta" == forced* ]] && ((!DZ_NO_XUI)) && DZ_FORCE_XUI=1
+	if [[ ! -f "$db" ]]; then
+		DZ_XUI=absent DZ_XUI_WHY="x-ui not installed"
+		return 0
+	fi
+	if ((DZ_NO_XUI)); then
+		DZ_XUI=skipped DZ_XUI_WHY="--no-xui"
+		return 0
+	fi
+	if ((!DZ_FORCE_XUI)); then
+		_dz_plan_xui_release "$db" "$cmeta"
+		return 0
+	fi
 	_dz_ipv6_egress && v6=1
 	DZ_STRATEGY=$DZ_STRATEGY_OPT
 	if [[ -z "$DZ_STRATEGY" ]]; then
@@ -1191,19 +1410,10 @@ _dz_plan_xui() {
 	else
 		DZ_STRATEGY_WHY="from --query-strategy"
 	fi
-	# freedom outbounds: AsIs already resolves through the OS resolver, i.e.
-	# dnsmasq; UseIP there makes xray resolve A+AAAA itself before every dial
-	# (busy exits: stalled handshakes, client "Real Delay" timeouts)
-	if ((v6)); then DZ_FREEDOM=AsIs; else DZ_FREEDOM=UseIPv4; fi
+	# freedom outbounds are never rewritten (AsIs = the OS resolver); only a
+	# UseIP/UseIPv4 qzop itself wrote over a recorded AsIs is put back
+	DZ_FREEDOM=AsIs
 	DZ_FREEDOM_ORIG=$(_dz_freedom_orig)
-	if [[ ! -f "$db" ]]; then
-		DZ_XUI=absent DZ_XUI_WHY="x-ui not installed"
-		return 0
-	fi
-	if ((DZ_NO_XUI)); then
-		DZ_XUI=skipped DZ_XUI_WHY="--no-xui"
-		return 0
-	fi
 	local out rc=0
 	out=$(run_to 30 python3 -I -c "$(_dz_py_xui)" "$db" check "$DZ_STRATEGY" "${XRAY_CONFIG:-$XUI_HOME/bin/config.json}" "$(_dz_xfb_list)" "$DZ_FREEDOM" "$DZ_FREEDOM_ORIG" 2>&1) || rc=$?
 	DZ_XUI_FB=$(awk -F= '$1 == "fallback" { print $2 }' <<<"$out")
@@ -1223,19 +1433,52 @@ _dz_plan_xui() {
 		DZ_XUI=skipped DZ_XUI_WHY="x-ui.db unusable: $(awk -F= '$1 == "error" { print $2 }' <<<"$out")"
 		return 0
 	fi
-	local dr
-	dr=$(awk -F= '$1 == "domain_rules" { print $2 }' <<<"$out")
-	if ((DZ_IRAN)) && ((!DZ_FORCE_XUI)) && [[ "${dr:-0}" == 0 ]]; then
-		DZ_XUI=skipped-iran DZ_XUI_WHY="Iran relay without domain-based routing: xray only forwards to IPs here (--force-xui-dns overrides)"
-		return 0
-	fi
 	if [[ "$(awk -F= '$1 == "changed" { print $2 }' <<<"$out")" == 1 ]]; then
 		DZ_XUI="patch"
-		DZ_XUI_WHY="dns -> 127.0.0.1:53${DZ_XUI_FB:+ then $DZ_XUI_FB}, $DZ_STRATEGY ($DZ_STRATEGY_WHY), freedom $DZ_FREEDOM"
+		DZ_XUI_WHY="--force-xui-dns: dns -> 127.0.0.1:53${DZ_XUI_FB:+ then $DZ_XUI_FB}, $DZ_STRATEGY ($DZ_STRATEGY_WHY); xray then resolves with its own DNS client"
 		[[ "$DZ_XUI_SOURCE" != db ]] && DZ_XUI_WHY+="; no stored template: rebuilt from config.json"
-		_dz_action "x-ui.db xrayTemplateConfig: $DZ_XUI_BEFORE -> $DZ_XUI_AFTER (transactional; x-ui restarted only if running)"
+		_dz_action "x-ui.db xrayTemplateConfig: $DZ_XUI_BEFORE -> $DZ_XUI_AFTER (--force-xui-dns; transactional; x-ui restarted only if running)"
 	else
-		DZ_XUI=ok DZ_XUI_WHY="already 127.0.0.1${DZ_XUI_FB:+ + $DZ_XUI_FB} + $DZ_STRATEGY"
+		DZ_XUI=ok DZ_XUI_WHY="--force-xui-dns: already 127.0.0.1${DZ_XUI_FB:+ + $DZ_XUI_FB} + $DZ_STRATEGY"
+	fi
+	return 0
+}
+
+# Default mode. A conf whose meta says "managed" was written by qzop
+# v1.0.1/v1.0.2, which patched x-ui.db by default: take that back once
+# (only what qzop wrote; an admin's own edits stay). Every later run leaves
+# x-ui.db alone, so an admin who adds a dns block keeps it.
+_dz_plan_xui_release() {
+	local db=$1 cmeta=$2 pre out rc=0 srv strat fr rel
+	DZ_XUI=untouched
+	DZ_XUI_WHY="x-ui.db left alone: xray (freedom AsIs) resolves through /etc/resolv.conf -> 127.0.0.1 -> dnsmasq (--force-xui-dns writes a dns block instead)"
+	# the template as it is now, for the qzop-before line (read-only)
+	out=$(run_to 30 python3 -I -c "$(_dz_py_xui_release)" "$db" summary "?" "?" "?" 2>/dev/null || true)
+	DZ_XUI_BEFORE=$(awk -F= '$1 == "before" { print $2 }' <<<"$out")
+	[[ -n "$DZ_XUI_BEFORE" ]] || DZ_XUI_BEFORE="-"
+	case "$cmeta" in
+	released) DZ_XUI=released DZ_XUI_WHY="released earlier; x-ui.db left alone" ;;
+	managed*) ;;
+	*) return 0 ;;
+	esac
+	[[ "$cmeta" == released ]] && return 0
+	pre=$(_dz_conf_xui_before)
+	read -r srv strat fr <<<"$pre"
+	out=$(run_to 30 python3 -I -c "$(_dz_py_xui_release)" "$db" check "$srv" "$strat" "$fr" 2>&1) || rc=$?
+	if ((rc != 0)); then
+		DZ_XUI=skipped DZ_XUI_WHY="x-ui.db unusable, an older qzop's dns block not released: $(awk -F= '$1 == "error" { print $2 }' <<<"$out")"
+		return 0
+	fi
+	DZ_XUI_BEFORE=$(awk -F= '$1 == "before" { print $2 }' <<<"$out")
+	DZ_XUI_AFTER=$(awk -F= '$1 == "after" { print $2 }' <<<"$out")
+	rel=$(awk -F= '$1 == "released" { print $2 }' <<<"$out")
+	if [[ "$(awk -F= '$1 == "changed" { print $2 }' <<<"$out")" == 1 ]]; then
+		DZ_XUI=release
+		DZ_XUI_WHY="qzop v1.0.1/v1.0.2 wrote ${rel//,/ + } into x-ui.db: back to the pre-qzop template ($srv, $strat, freedom $fr); xray resolves through the OS resolver = dnsmasq"
+		_dz_action "x-ui.db xrayTemplateConfig: release qzop's ${rel//,/ + }: $DZ_XUI_BEFORE -> $DZ_XUI_AFTER (transactional; x-ui restarted only if running)"
+	else
+		DZ_XUI=released
+		DZ_XUI_WHY="nothing of qzop's left in x-ui.db (the admin already removed it): left alone"
 	fi
 	return 0
 }
@@ -1448,14 +1691,24 @@ _dz_switch_resolv() {
 }
 
 _dz_apply_xui() {
-	[[ "$DZ_XUI" == patch ]] || return 0
-	local db=${XUI_DB:-/etc/x-ui/x-ui.db} out rc=0 cfg=${XRAY_CONFIG:-$XUI_HOME/bin/config.json}
-	out=$(run_to 60 python3 -I -c "$(_dz_py_xui)" "$db" apply "$DZ_STRATEGY" "$cfg" "$(_dz_xfb_list)" "$DZ_FREEDOM" "$DZ_FREEDOM_ORIG" 2>&1) || rc=$?
-	if ((rc != 0)) || [[ "$out" != *written=1* ]]; then
-		log_error "x-ui.db patch failed: $(awk -F= '$1 == "error" { print $2 }' <<<"$out")"
-		return 1
+	[[ "$DZ_XUI" == patch || "$DZ_XUI" == release ]] || return 0
+	local db=${XUI_DB:-/etc/x-ui/x-ui.db} out rc=0 cfg=${XRAY_CONFIG:-$XUI_HOME/bin/config.json} srv strat fr
+	if [[ "$DZ_XUI" == release ]]; then
+		read -r srv strat fr <<<"$(_dz_conf_xui_before)"
+		out=$(run_to 60 python3 -I -c "$(_dz_py_xui_release)" "$db" apply "$srv" "$strat" "$fr" 2>&1) || rc=$?
+		if ((rc != 0)) || [[ "$out" != *written=1* ]]; then
+			log_error "x-ui.db release failed: $(awk -F= '$1 == "error" { print $2 }' <<<"$out")"
+			return 1
+		fi
+		log_ok "x-ui.db: qzop's dns block / freedom rewrite released ($(awk -F= '$1 == "after" { print $2 }' <<<"$out")); xray resolves through the OS resolver"
+	else
+		out=$(run_to 60 python3 -I -c "$(_dz_py_xui)" "$db" apply "$DZ_STRATEGY" "$cfg" "$(_dz_xfb_list)" "$DZ_FREEDOM" "$DZ_FREEDOM_ORIG" 2>&1) || rc=$?
+		if ((rc != 0)) || [[ "$out" != *written=1* ]]; then
+			log_error "x-ui.db patch failed: $(awk -F= '$1 == "error" { print $2 }' <<<"$out")"
+			return 1
+		fi
+		log_ok "x-ui.db: xrayTemplateConfig dns -> 127.0.0.1:53${DZ_XUI_FB:+ (fallback $DZ_XUI_FB)} + $DZ_STRATEGY (--force-xui-dns, one transaction)"
 	fi
-	log_ok "x-ui.db: xrayTemplateConfig dns -> 127.0.0.1:53${DZ_XUI_FB:+ (fallback $DZ_XUI_FB)} + $DZ_STRATEGY, freedom $DZ_FREEDOM (one transaction)"
 	if ! qz_svc_active x-ui; then
 		log_info "x-ui is not running: config.json is regenerated at its next start"
 		return 0
@@ -1469,7 +1722,7 @@ _dz_apply_xui() {
 	}
 	for i in $(seq 1 30); do
 		now=$(stat -c %Y "$cfg" 2>/dev/null || echo 0)
-		if ((now > t0)) || [[ "$(_dz_cfg_state "$cfg")" == "127.0.0.1${DZ_XUI_FB:+,$DZ_XUI_FB}"*" $DZ_STRATEGY "* ]]; then
+		if ((now > t0)); then
 			break
 		fi
 		sleep 1
@@ -1816,25 +2069,19 @@ dns_verify() {
 		fi
 	fi
 
-	# 3x-ui: the generated config.json must carry the template change
+	# 3x-ui: how xray resolves (default: untouched, OS resolver = the cache)
 	local db=${XUI_DB:-/etc/x-ui/x-ui.db} cfg=${XRAY_CONFIG:-${XUI_HOME:-/usr/local/x-ui}/bin/config.json} st strat xfb mkind fr fro
 	read -r mkind strat xfb fr fro <<<"$xui"
 	[[ "$xfb" == - ]] && xfb=""
 	[[ "$fro" == - ]] && fro=""
-	if [[ "$mkind" == managed && -z "$fr" ]]; then
-		# a v1.0.1 conf names no freedom target: judge the template by what
-		# this version would set, so the guardian undoes a forced UseIP there
-		if _dz_ipv6_egress; then fr=AsIs; else fr=UseIPv4; fi
-		fro=$(_dz_freedom_orig)
-	fi
 	case "$mkind" in
-	managed)
+	forced)
 		local out
-		out=$(run_to 30 python3 -I -c "$(_dz_py_xui)" "$db" check "$strat" "$cfg" "${xfb:-}" "${fr:-}" "${fro:-}" 2>/dev/null || true)
+		out=$(run_to 30 python3 -I -c "$(_dz_py_xui)" "$db" check "$strat" "$cfg" "${xfb:-}" "${fr:-AsIs}" "${fro:-}" 2>/dev/null || true)
 		if [[ "$out" != *changed=0* ]]; then
-			_dz_vrow "x-ui.db template" "${b_xui//_/ }" "$(awk -F= '$1 == "before" { print $2 }' <<<"$out")" FAIL "template drifted from 127.0.0.1${xfb:+ + $xfb}, $strat, freedom ${fr:-AsIs}"
+			_dz_vrow "x-ui.db template" "${b_xui//_/ }" "$(awk -F= '$1 == "before" { print $2 }' <<<"$out")" FAIL "template drifted from 127.0.0.1${xfb:+ + $xfb}, $strat (--force-xui-dns)"
 		else
-			_dz_vrow "x-ui.db template" "${b_xui//_/ }" "127.0.0.1${xfb:+,$xfb} $strat freedom:${fr:-AsIs}" OK
+			_dz_vrow "x-ui.db template" "${b_xui//_/ }" "127.0.0.1${xfb:+,$xfb} $strat" OK "--force-xui-dns"
 		fi
 		st=$(_dz_cfg_state "$cfg")
 		if ! qz_svc_active x-ui; then
@@ -1843,6 +2090,30 @@ dns_verify() {
 			_dz_vrow "xray config.json" "-" "$st" OK "x-ui active, regenerated"
 		else
 			_dz_vrow "xray config.json" "-" "$st" FAIL "x-ui did not regenerate config.json with 127.0.0.1${xfb:+,$xfb} + $strat"
+		fi
+		;;
+	managed)
+		# written by qzop v1.0.1/v1.0.2, which patched x-ui.db by default:
+		# a FAIL here makes the guardian run --tune-dns, which releases it
+		local out psrv pst pfr
+		read -r psrv pst pfr <<<"$(_dz_conf_xui_before)"
+		out=$(run_to 30 python3 -I -c "$(_dz_py_xui_release)" "$db" check "$psrv" "$pst" "$pfr" 2>/dev/null || true)
+		if [[ "$out" == *changed=1* ]]; then
+			_dz_vrow "x-ui.db template" "${b_xui//_/ }" "$(awk -F= '$1 == "before" { print $2 }' <<<"$out")" FAIL "an older qzop's $(awk -F= '$1 == "released" { print $2 }' <<<"$out") still in x-ui.db: --tune-dns releases it"
+		else
+			_dz_vrow "x-ui.db template" "${b_xui//_/ }" "nothing of qzop's" OK "re-run --tune-dns to record it"
+		fi
+		;;
+	untouched | released)
+		local cs cfr cin=0 jj js jd
+		read -r cs _ cfr <<<"$(_dz_cfg_state "$cfg")"
+		if [[ "$cs" == unreadable ]]; then
+			_dz_vrow "3x-ui DNS" "${b_xui//_/ }" "config.json unreadable" SKIP
+		else
+			[[ "$first" == 127.0.0.1 ]] && qz_svc_active dnsmasq && cin=1
+			jj=$(qz_xray_dns_judge "$cs" "$cfr" "$cin")
+			IFS=$'\t' read -r js jd <<<"$jj"
+			_dz_vrow "xray resolver" "${b_xui//_/ }" "dns ${cs}, freedom ${cfr}" "$js" "$jd"
 		fi
 		;;
 	*) _dz_vrow "3x-ui DNS" "${b_xui//_/ }" "${xui:-?}" SKIP ;;

@@ -80,7 +80,7 @@ ${C_BOLD}qzop ${QZOP_VERSION}${C_RESET} - evidence-first audit & tuning toolkit 
 
 ${C_BOLD}USAGE${C_RESET}
   qzop                          interactive menu (on a terminal)
-  qzop --apply [--yes] [--dry-run] [--skip LIST] [--mss-clamp]
+  qzop --apply [--yes] [--dry-run] [--skip LIST] [--no-mss-clamp]
                                 whole pipeline: baseline snapshot, then kernel -> dns ->
                                 backhaul -> disk -> guardian (each verified, self-rollback)
   qzop --audit [opts]           deep read-only profiler + health score

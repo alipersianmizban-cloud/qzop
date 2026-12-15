@@ -202,6 +202,12 @@ ap_fwd=$(
 )
 eq "--apply --detach: options and values forwarded, --detach dropped" "$ap_fwd" "--skip|kernel,dns|--no-baseline|--mss-clamp|--yes|"
 
+# --- v1.0.3: the MSS clamp mode reaches the backhaul step --------------------------
+eq "--apply: auto MSS clamp by default (no flag forwarded)" "$(AP_MSS=auto; _ap_args_for backhaul | tr '\n' ' ')" ""
+eq "--apply --mss-clamp: forwarded" "$(AP_MSS=1; _ap_args_for backhaul | tr '\n' ' ')" "--mss-clamp "
+eq "--apply --no-mss-clamp: forwarded" "$(AP_MSS=0; _ap_args_for backhaul | tr '\n' ' ')" "--no-mss-clamp "
+eq "--apply: other steps get no MSS flag" "$(AP_MSS=0; _ap_args_for dns | tr '\n' ' ')" ""
+
 # --- qzop --status on a terminal returns ---------------------------------------------
 if have script && [[ $EUID -eq 0 ]]; then
 	rc=0

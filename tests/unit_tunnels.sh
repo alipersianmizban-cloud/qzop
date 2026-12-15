@@ -469,6 +469,69 @@ bt_mss_render "gre9" >"$T/btroot$BT_F_MSS"
 mss_plan bh-ye backhaulye 1420 1500 stream
 eq "earlier clamp kept, now with its explicit mtu" "${BT_MSS_IFS[*]}" "backhaulye=1420 gre9=1476"
 rm -f "$T/btroot$BT_F_MSS"
+
+# --- v1.0.3: automatic clamp when the host forwards; --no-mss-clamp opts out -
+PS=$T/procsys
+mkdir -p "$PS/net/ipv4" "$PS/net/ipv6/conf/all"
+echo 0 >"$PS/net/ipv6/conf/all/forwarding"
+QZOP_PROC_SYS=$PS
+FWD_RULES=""
+_bt_fwd_rules() { printf '%s\n' "$FWD_RULES"; }
+mss_auto() { # MODE IP_FORWARD ID IFACE IFMTU PMTU CLASS
+	echo "$2" >"$PS/net/ipv4/ip_forward"
+	BT_LIST=("$3") BT_MSS=$1 BT_MSS_WRITE=0 BT_MSS_ON=0 BT_MSS_IFS=() BT_NOTES=() BT_ACTIONS_L=()
+	BT_IF[$3]=$4 BT_IFMTU[$3]=$5 BT_PMTU[$3]=$6 BT_CLASS[$3]=$7 BT_ACT[$3]=keep BT_NEW[$3]=""
+	_bt_plan_mss
+}
+BT_MSS=auto
+_bt_args
+eq "no flag: the mode stays auto" "$BT_MSS" "auto"
+_bt_args --no-mss-clamp
+eq "--no-mss-clamp parses to 0" "$BT_MSS" "0"
+_bt_args --mss-clamp
+eq "--mss-clamp parses to 1" "$BT_MSS" "1"
+mss_auto auto 1 bh-ye backhaulye 1420 1500 stream
+eq "auto + ip_forward=1 + TUN mtu 1420: clamped" "${BT_MSS_IFS[*]}" "backhaulye=1420"
+eq "auto + ip_forward=1: write planned" "$BT_MSS_WRITE" 1
+yes_ "auto: the action names the evidence" grep -q 'net.ipv4.ip_forward=1' <<<"${BT_ACTIONS_L[*]}"
+yes_ "auto: the action names MSS 1380/1360" grep -q 'MSS 1380/1360' <<<"${BT_ACTIONS_L[*]}"
+mss_auto auto 0 bh-ye backhaulye 1420 1500 stream
+eq "auto + ip_forward=0, no NAT: not clamped" "${#BT_MSS_IFS[@]}" 0
+eq "auto + ip_forward=0: no write" "$BT_MSS_WRITE" 0
+yes_ "auto + ip_forward=0: a note says why" grep -q 'forwards nothing' <<<"${BT_NOTES[*]}"
+echo 1 >"$PS/net/ipv6/conf/all/forwarding"
+mss_auto auto 0 bh-ye backhaulye 1420 1500 stream
+eq "auto + IPv6 forwarding only: clamped" "${BT_MSS_IFS[*]}" "backhaulye=1420"
+echo 0 >"$PS/net/ipv6/conf/all/forwarding"
+FWD_RULES="-A PREROUTING -p tcp -m tcp --dport 8080 -j DNAT --to-destination 10.10.10.2:8080"
+mss_auto auto 0 bh-ye backhaulye 1420 1500 stream
+eq "auto + iptables DNAT (ip_forward=0): clamped" "${BT_MSS_IFS[*]}" "backhaulye=1420"
+yes_ "auto + DNAT: evidence is the NAT rules" grep -q 'iptables NAT rules' <<<"${BT_ACTIONS_L[*]}"
+FWD_RULES="-A FORWARD -i backhaulye -j ACCEPT"
+mss_auto auto 0 bh-ye backhaulye 1420 1500 stream
+yes_ "auto + iptables FORWARD rule: clamped" grep -q 'iptables FORWARD rules' <<<"${BT_ACTIONS_L[*]}"
+FWD_RULES=$'table ip nat {\n\tchain postrouting {\n\t\toifname "ens3" masquerade\n\t}\n}'
+mss_auto auto 0 bh-ye backhaulye 1420 1500 stream
+yes_ "auto + nft masquerade: clamped" grep -q 'nftables NAT rules' <<<"${BT_ACTIONS_L[*]}"
+FWD_RULES=$':FORWARD ACCEPT [0:0]\n-A INPUT -p tcp --dport 22 -j ACCEPT'
+mss_auto auto 0 bh-ye backhaulye 1420 1500 stream
+eq "auto: a FORWARD policy line alone is no evidence" "${#BT_MSS_IFS[@]}" 0
+FWD_RULES=""
+mss_auto auto 1 bh-wide wide0 1500 1500 packet
+eq "auto + mtu 1500 + PMTU 1500: nothing" "${#BT_MSS_IFS[@]}" 0
+eq "auto + nothing to clamp: silent" "${#BT_NOTES[@]}" 0
+mss_auto 0 1 bh-ye backhaulye 1420 1500 stream
+eq "--no-mss-clamp: not clamped even when forwarding" "${#BT_MSS_IFS[@]}" 0
+eq "--no-mss-clamp: no write, no note" "$BT_MSS_WRITE/${#BT_NOTES[@]}" "0/0"
+mss_auto 1 0 bh-ye backhaulye 1420 1500 stream
+eq "--mss-clamp: clamps without forwarding evidence" "${BT_MSS_IFS[*]}" "backhaulye=1420"
+has_systemd() { return 1; }
+mss_auto auto 1 bh-ye backhaulye 1420 1500 stream
+eq "auto without systemd: not clamped" "$BT_MSS_WRITE" 0
+yes_ "auto without systemd: note only" grep -q 'MSS clamp (auto): needs systemd' <<<"${BT_NOTES[*]}"
+has_systemd() { return 0; }
+unset -f _bt_fwd_rules
+QZOP_PROC_SYS=/proc/sys
 unset -f nft has_systemd qz_svc_enabled
 QZOP_BT_SYSNET=/sys/class/net QZOP_BT_ROOT=""
 

@@ -192,6 +192,24 @@ dnsmasq_up() { # zombies (containers without a reaping init) do not count
 	echo down
 }
 tplsum() { python3 -c 'import sqlite3,sys,hashlib; v=sqlite3.connect(sys.argv[1]).execute("SELECT value FROM settings WHERE key=?", ("xrayTemplateConfig",)).fetchone()[0]; print(hashlib.sha256(v.encode()).hexdigest())' "$XDB"; }
+# the template as canonical JSON (key order / indentation ignored)
+tplcanon() { python3 -c 'import sqlite3,sys,json; print(json.dumps(json.loads(sqlite3.connect(sys.argv[1]).execute("SELECT value FROM settings WHERE key=?", ("xrayTemplateConfig",)).fetchone()[0]), sort_keys=True))' "$XDB"; }
+# write what qzop v1.0.2 put into x-ui.db by default (dns block + freedom UseIPv4)
+tpl_v102() { python3 -c 'import sqlite3,sys,json; c=sqlite3.connect(sys.argv[1]); t=json.loads(c.execute("SELECT value FROM settings WHERE key=?", ("xrayTemplateConfig",)).fetchone()[0]); t["dns"]["servers"]=[{"address":"127.0.0.1","port":53},"9.9.9.9"]; t["dns"]["queryStrategy"]="UseIPv4"; t["dns"]["disableCache"]=False; t["outbounds"][0]["settings"]["domainStrategy"]="UseIPv4"; c.execute("UPDATE settings SET value=? WHERE key=?", (json.dumps(t, indent=2), "xrayTemplateConfig")); c.commit()' "$XDB"; }
+# tplsame CANON_JSON: the template equals it, freedom "AsIs" == no domainStrategy
+tplsame() {
+	python3 - "$XDB" "$1" <<'PY'
+import json, sqlite3, sys
+def norm(t):
+    for ob in t.get("outbounds") or []:
+        st = ob.get("settings") if isinstance(ob, dict) else None
+        if isinstance(st, dict) and st.get("domainStrategy") == "AsIs":
+            del st["domainStrategy"]
+    return json.dumps(t, sort_keys=True)
+cur = json.loads(sqlite3.connect(sys.argv[1]).execute("SELECT value FROM settings WHERE key=?", ("xrayTemplateConfig",)).fetchone()[0])
+sys.exit(0 if norm(cur) == norm(json.loads(sys.argv[2])) else 1)
+PY
+}
 tplhas() { python3 -c 'import sqlite3,sys,json; t=json.loads(sqlite3.connect(sys.argv[1]).execute("SELECT value FROM settings WHERE key=?", ("xrayTemplateConfig",)).fetchone()[0]); d=t["dns"]; sys.exit(0 if d["servers"][0]["address"]=="127.0.0.1" and d["hosts"]["panel.example.com"]=="203.0.113.10" else 1)' "$XDB"; }
 resolves() { getent ahostsv4 cloudflare.com >/dev/null 2>&1; }
 dry_clean() {
@@ -236,6 +254,7 @@ PY
 	r0=$(rfp)
 	d0=$(dnsmasq_up)
 	t0=$(tplsum)
+	c0=$(tplcanon)
 	stub0=$(ss -H -lnu 'sport = :53' 2>/dev/null | grep -c '127.0.0.53' || true)
 
 	touch "$T0"
@@ -260,7 +279,8 @@ PY
 	must "effective cache size matches the plan" grep -Eq 'cache size .* (10000|25000) .*OK' "$T0.out"
 	must "resolv.conf: 127.0.0.1 first" [ "$(awk '$1 == "nameserver" { print $2; exit }' /etc/resolv.conf)" == 127.0.0.1 ]
 	must "dnsmasq bound to loopback only (no open resolver)" lo_only
-	must "x-ui.db: 127.0.0.1 first, hosts preserved" tplhas
+	must "x-ui.db untouched by default (xray resolves through resolv.conf -> dnsmasq)" [ "$(tplsum)" == "$t0" ]
+	must "verify: xray resolver judged from config.json, not x-ui.db" grep -Eq 'xray resolver|3x-ui DNS' "$T0.out"
 	must "names resolve through the cache" resolves
 	if ((stub0 > 0)); then
 		must "systemd-resolved stub handed over" bash -c '! ss -H -lnu "sport = :53" | grep -q 127.0.0.53'
@@ -269,6 +289,24 @@ PY
 	ok "standalone --tune-dns --verify"
 	"$QZ" --tune-dns --yes --queries 3 >"$T0.out" 2>&1 || bad "dns re-run failed"
 	must "dns re-run is idempotent" grep -q 'nothing to change' "$T0.out"
+
+	# v1.0.3 migration: a host qzop v1.0.2 tuned (dns block + freedom
+	# UseIPv4 in x-ui.db, conf meta "managed") is released, exactly once
+	tpl_v102
+	sed -i 's/^# qzop-xui: .*/# qzop-xui: managed UseIPv4 9.9.9.9 UseIPv4 AsIs/' "$DF"
+	rc=0
+	"$QZ" --tune-dns --verify >"$T0.out" 2>&1 || rc=$?
+	must "v1.0.2 x-ui.db changes are drift (the guardian heals them)" bash -c "[ $rc -eq 1 ] && grep -q 'still in x-ui.db' '$T0.out'"
+	"$QZ" --tune-dns --yes --queries 3 >"$T0.out" 2>&1 || bad "dns release run failed: $(grep -E 'FAIL|ERROR' "$T0.out" | head -8)"
+	must "release: x-ui.db back to the pre-qzop template" tplsame "$c0"
+	must "release: conf records it" grep -qx '# qzop-xui: released' "$DF"
+	"$QZ" --tune-dns --yes --queries 3 >"$T0.out" 2>&1 || bad "dns re-run after release failed"
+	must "release: re-run is idempotent" grep -q 'nothing to change' "$T0.out"
+	# --force-xui-dns opts in (and stays on for re-runs)
+	"$QZ" --tune-dns --yes --queries 3 --force-xui-dns >"$T0.out" 2>&1 || bad "dns --force-xui-dns failed: $(grep -E 'FAIL|ERROR' "$T0.out" | head -8)"
+	must "--force-xui-dns: x-ui.db 127.0.0.1 first, hosts preserved" tplhas
+	"$QZ" --tune-dns --yes --queries 3 >"$T0.out" 2>&1 || bad "dns re-run (forced) failed"
+	must "--force-xui-dns is sticky: re-run without it changes nothing" grep -q 'nothing to change' "$T0.out"
 
 	cp /etc/resolv.conf "$T0.rc"
 	printf 'nameserver 192.0.2.1\n' >"$T0.bad"
@@ -380,6 +418,7 @@ bh_teardown() {
 	systemctl daemon-reload || true
 	ip link del qzv0 2>/dev/null || true
 	ip netns del qzpeer 2>/dev/null || true
+	if [[ -n "${fwd0:-}" ]]; then echo "$fwd0" >/proc/sys/net/ipv4/ip_forward || true; fi
 	return 0
 }
 tun_mtu() { cat "/sys/class/net/$1/mtu" 2>/dev/null || echo none; }
@@ -464,6 +503,12 @@ EOF
 	ping_loop=$!
 	sleep 2
 	t0=$(tsum)
+	# the automatic MSS clamp (v1.0.3) depends on forwarding evidence: pin
+	# ip_forward=1 so every runner (docker NAT rules or not) sees the same
+	fwd0=$(cat /proc/sys/net/ipv4/ip_forward)
+	echo 1 >/proc/sys/net/ipv4/ip_forward
+	have_nft=0
+	command -v nft >/dev/null && nft list tables >/dev/null 2>&1 && have_nft=1
 
 	touch "$T0"
 	"$QZ" --tune-tunnels --dry-run >"$T0.out" 2>&1 || bad "tunnels dry-run failed"
@@ -481,6 +526,9 @@ EOF
 	must "tunnels auto-rollback: backhaulye back on mtu 1320" wait_mtu backhaulye 1320
 	must "tunnels auto-rollback: drop-ins removed" bash -c "[ -z \"\$(find $BHU -path '*backhaul-qz*.service.d/99-qzop.conf')\" ]"
 	must "tunnels auto-rollback: unit active" systemctl is-active --quiet backhaul-qzlive.service
+	if ((have_nft)); then
+		must "tunnels auto-rollback: the automatic MSS clamp is gone too" bash -c "! nft list table inet qzop_mss >/dev/null 2>&1 && [ ! -e /etc/qzop/qzop-mss.nft ]"
+	fi
 
 	# Backhaul_Premium auto_tuning vs qzop's kernel file (v1.0.2): a tuned
 	# host's rmem/wmem_max must be back right after qzop restarts the tunnel
@@ -490,7 +538,7 @@ EOF
 		printf '# qzop smoke stand-in for --tune-kernel\nnet.core.rmem_max = 33554432\nnet.core.wmem_max = 33554432\n' >/etc/sysctl.d/99-qzop-net.conf
 		qzk_made=1
 	fi
-	"$QZ" --tune-tunnels --yes --clean-idle-tunnels >"$T0.out" 2>&1 || bad "tunnels apply failed: $(grep -E 'FAIL|ERROR' "$T0.out" | head -8)"
+	"$QZ" --tune-tunnels --yes --clean-idle-tunnels --no-mss-clamp >"$T0.out" 2>&1 || bad "tunnels apply failed: $(grep -E 'FAIL|ERROR' "$T0.out" | head -8)"
 	snapt=$(grep -o 'qzop --rollback [0-9-]*' "$T0.out" | tail -n1 | awk '{print $3}')
 	if ((qzk_made)); then
 		must "auto_tuning: the fake Backhaul_Premium applied BALANCED on restart" bash -c "journalctl -u backhaul-qzlive.service --no-pager -o cat | grep -q 'Applying kernel tuning profile: BALANCED'"
@@ -505,9 +553,10 @@ EOF
 	must "backhaulye UP with mtu 1420" wait_mtu backhaulye 1420
 	must "LimitNOFILE drop-in loaded" [ "$(systemctl show -p LimitNOFILE --value backhaul-qzlive.service)" == 1048576 ]
 	must "IDLE-BURNING tunnel disabled with consent flag" bash -c "! systemctl is-active --quiet backhaul-qzidle.service && ! systemctl is-enabled --quiet backhaul-qzidle.service"
+	must "--no-mss-clamp: no MSS table although the host forwards" bash -c "! nft list table inet qzop_mss >/dev/null 2>&1 && [ ! -e /etc/qzop/qzop-mss.nft ]"
 	"$QZ" --tune-tunnels --verify >"$T0.out" 2>&1 || bad "standalone tunnels verify failed: $(grep FAIL "$T0.out" | head -5)"
 	ok "standalone --tune-tunnels --verify"
-	"$QZ" --tune-tunnels --yes >"$T0.out" 2>&1 || bad "tunnels re-run failed"
+	"$QZ" --tune-tunnels --yes --no-mss-clamp >"$T0.out" 2>&1 || bad "tunnels re-run failed"
 	must "tunnels re-run is idempotent" grep -q 'nothing to change' "$T0.out"
 
 	# the peer's path shrinks to 1400: with --mtu-margin 0 the mtu must come
@@ -516,14 +565,16 @@ EOF
 	# slack), so clamping only the peer would measure 1404
 	ip netns exec qzpeer ip link set qzv1 mtu 1400
 	ip link set qzv0 mtu 1400
-	"$QZ" --tune-tunnels --yes --mtu-margin 0 >"$T0.out" 2>&1 || bad "tunnels lower failed: $(grep -E 'FAIL|ERROR' "$T0.out" | head -8)"
+	"$QZ" --tune-tunnels --yes --mtu-margin 0 --no-mss-clamp >"$T0.out" 2>&1 || bad "tunnels lower failed: $(grep -E 'FAIL|ERROR' "$T0.out" | head -8)"
 	must "PMTU 1400 measured -> mtu lowered to 1360" bash -c "grep -qx 'mtu = 1360  # hand-sized' $BHD/live.toml && [ \"\$(cat /sys/class/net/backhaulye/mtu)\" == 1360 ]"
-	must "PMTU < 1500: TCP MSS clamp suggested, never applied" bash -c "grep -q 'clamp-mss-to-pmtu' '$T0.out' && ! iptables-save -t mangle 2>/dev/null | grep -q TCPMSS"
-	# opt-in MSS clamp: own nftables table, verified, removed by rollback
-	if command -v nft >/dev/null && nft list tables >/dev/null 2>&1; then
-		"$QZ" --tune-tunnels --yes --mtu-margin 0 --mss-clamp >"$T0.out" 2>&1 || bad "mss clamp apply failed: $(grep -E 'FAIL|ERROR' "$T0.out" | head -8)"
+	must "--no-mss-clamp, PMTU < 1500: TCP MSS clamp suggested, never applied" bash -c "grep -q 'clamp-mss-to-pmtu' '$T0.out' && ! iptables-save -t mangle 2>/dev/null | grep -q TCPMSS && ! nft list table inet qzop_mss >/dev/null 2>&1"
+	# automatic MSS clamp (v1.0.3): TUN mtu < 1500 on a forwarding host, no
+	# flag needed; own nftables table, verified, removed by rollback
+	if ((have_nft)); then
+		"$QZ" --tune-tunnels --yes --mtu-margin 0 >"$T0.out" 2>&1 || bad "auto mss clamp apply failed: $(grep -E 'FAIL|ERROR' "$T0.out" | head -8)"
 		snapm=$(grep -o 'qzop --rollback [0-9-]*' "$T0.out" | tail -n1 | awk '{print $3}')
-		must "mss clamp: table inet qzop_mss clamps backhaulye to mtu 1360 - 40" bash -c "nft list table inet qzop_mss | grep -q 'oifname \"backhaulye\" meta nfproto ipv4 .*maxseg size set 1320'"
+		must "auto mss clamp: planned from the forwarding evidence (no flag)" grep -q 'TCP MSS clamp (nftables table inet qzop_mss via qzop-mss.service; net.ipv4.ip_forward=1)' "$T0.out"
+		must "auto mss clamp: table inet qzop_mss clamps backhaulye to mtu 1360 - 40" bash -c "nft list table inet qzop_mss | grep -q 'oifname \"backhaulye\" meta nfproto ipv4 .*maxseg size set 1320'"
 		must "mss clamp: qzop-mss.service enabled (survives reboot)" systemctl is-enabled --quiet qzop-mss.service
 		must "mss clamp: tunnels verify checks the live table" bash -c "'$QZ' --tune-tunnels --verify 2>&1 | grep -q 'MSS clamp backhaulye'"
 		"$QZ" --rollback "$snapm" --yes >"$T0.out" 2>&1 || bad "mss rollback failed: $(tail -8 "$T0.out")"
@@ -544,7 +595,7 @@ EOF
 		ip netns exec qzpeer ip link set qzv1 mtu 1400
 		ip link set qzv0 mtu 1400
 	else
-		printf 'SKIP --mss-clamp smoke: nft not available\n'
+		printf 'SKIP MSS clamp smoke: nft not available\n'
 	fi
 	sed -i 's/^mtu = 1360/mtu = 1300/' "$BHD/live.toml"
 	rc=0

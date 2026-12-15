@@ -170,6 +170,9 @@ kill "$FAKE_PID" 2>/dev/null || true
 FAKE_PID=""
 
 # --- selection rules on synthetic rows -----------------------------------
+# (the generic rules, without the filtering-resolver preference: see below)
+QZOP_DNS_FILTERING_SAVE=$QZOP_DNS_FILTERING
+QZOP_DNS_FILTERING=""
 row() { printf '%s\t%s\t5\t%s\t%s\t0\t0\t0\t%s\t%s\t%s\t%s\t-\t-\n' "$@"; } # spec kind ok to med avg jit pz
 syn=$(
 	row 1.1.1.1 public 5 0 12.0 12.0 1.0 -
@@ -204,6 +207,55 @@ syn2=$(
 )
 so=$(dz_select 0 "" <<<"$syn2")
 eq "too slow (>3x best and >best+50ms) not picked" "$(awk -F'\t' '$1 == "pick" { printf "%s ", $2 }' <<<"$so")" "1.1.1.1 "
+QZOP_DNS_FILTERING=$QZOP_DNS_FILTERING_SAVE
+
+# --- v1.0.3: unfiltered resolvers first on kharej exits ----------------------
+# CLY862105 / instance-istanbul-01: v1.0.2 picked 94.140.14.14 (AdGuard) and
+# 9.9.9.9 (Quad9, 41 ms vs 7 ms on 1.1.1.1); they NXDOMAIN domains users ask for
+picks() { awk -F'\t' '$1 == "pick" { printf "%s ", $2 }' <<<"$1"; }
+cly=$(
+	row 94.140.14.14 public 5 0 3.0 3.0 0.5 -
+	row 9.9.9.9 public 5 0 41.0 41.0 2.0 -
+	row 1.1.1.1 public 5 0 7.0 7.0 1.0 -
+	row 8.8.8.8 public 5 0 9.0 9.0 1.0 -
+	row 185.12.64.1 current 5 0 4.0 4.0 1.0 -
+)
+so=$(dz_select 0 "" <<<"$cly")
+eq "kharej: unfiltered first even when AdGuard is fastest" "$(picks "$so")" "185.12.64.1 1.1.1.1 8.8.8.8 "
+yes_ "kharej: filtering resolvers marked as last resort" grep -q $'verdict\t94.140.14.14\thealthy\t.*filtering resolver: last resort' <<<"$so"
+yes_ "kharej: why says unfiltered" grep -q 'fastest zero-error unfiltered resolvers' <<<"$so"
+so=$(dz_select 0 "94.140.14.14 9.9.9.9 1.1.1.1" <<<"$cly")
+eq "kharej: v1.0.2's filtering set is not kept (hysteresis)" "$(awk -F'\t' '$1 == "mode" { print $2 }' <<<"$so")" public
+eq "kharej: v1.0.2's filtering set replaced by unfiltered" "$(picks "$so")" "185.12.64.1 1.1.1.1 8.8.8.8 "
+so=$(dz_select 0 "1.1.1.1 8.8.8.8" <<<"$cly")
+eq "kharej: an unfiltered current set is kept" "$(awk -F'\t' '$1 == "mode" { print $2 }' <<<"$so")" keep
+onlyf=$(
+	row 94.140.14.14 public 5 0 3.0 3.0 0.5 -
+	row 9.9.9.9 public 5 0 41.0 41.0 2.0 -
+	row 1.1.1.1 public 0 5 0 0 0 -
+	row 8.8.8.8 public 3 2 9.0 9.0 1.0 -
+)
+so=$(dz_select 0 "" <<<"$onlyf")
+eq "kharej: filtering resolvers only as a last resort" "$(picks "$so")" "94.140.14.14 9.9.9.9 "
+yes_ "kharej: last resort explained" grep -q 'no unfiltered resolver is healthy' <<<"$so"
+so=$(dz_select 1 "" <<<"$cly")
+eq "iran relay: no filtering preference (fastest clean)" "$(picks "$so")" "94.140.14.14 185.12.64.1 1.1.1.1 "
+# --keep-upstreams (guardian repair) does not keep a filtering upstream either
+DZ_BENCH=$cly DZ_IRAN=0 DZ_KEEP_UP=1 DZ_PICKS=() DZ_NOTES=()
+declare -A DZ_VERDICT=() DZ_VDETAIL=()
+_dz_our_upstreams() { echo "94.140.14.14 1.1.1.1"; }
+m_set role/detected kharej-exit
+_dz_plan_upstreams
+eq "--keep-upstreams: filtering current set re-selected" "${DZ_PICKS[*]}" "185.12.64.1 1.1.1.1 8.8.8.8"
+_dz_our_upstreams() { echo "1.1.1.1 8.8.8.8"; }
+DZ_PICKS=()
+_dz_plan_upstreams
+eq "--keep-upstreams: unfiltered current set kept" "${DZ_PICKS[*]}" "1.1.1.1 8.8.8.8"
+unset -f _dz_our_upstreams
+# shellcheck source=modules/30-dns.sh
+source "$REPO/modules/30-dns.sh" # the real _dz_our_upstreams back
+DZ_KEEP_UP=0 DZ_PICKS=() DZ_BENCH="" DZ_VERDICT=() DZ_VDETAIL=() DZ_NOTES=()
+eq "default candidates still include the last resorts" "$(grep -c 9.9.9.9 <<<"$QZOP_DNS_CANDIDATES")" 1
 
 # --- cache size -----------------------------------------------------------
 eq "cache 1 GiB" "$(dz_cache_size 1000000 2.90)" 10000
@@ -373,7 +425,7 @@ eq "fallback list: poisoned picks never become xray's fallback" "$(_dz_xfb_list)
 DZ_NO_XFB=1
 eq "fallback list: --no-xui-fallback" "$(_dz_xfb_list)" ""
 DZ_NO_XFB=0 DZ_PICKS=() DZ_VERDICT=()
-eq "x-ui meta carries the fallback" "$(DZ_XUI=ok DZ_STRATEGY=UseIP DZ_XUI_FB=1.1.1.1 _dz_xui_meta)" "managed UseIP 1.1.1.1 AsIs -"
+eq "x-ui meta carries the fallback" "$(DZ_XUI=ok DZ_STRATEGY=UseIP DZ_XUI_FB=1.1.1.1 _dz_xui_meta)" "forced UseIP 1.1.1.1 AsIs -"
 
 # missing template -> rebuilt from config.json minus the DB's own inbounds
 python3 -I -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute("DELETE FROM settings WHERE key=?", ("xrayTemplateConfig",)); c.commit()' "$DB"
@@ -388,23 +440,27 @@ out=$(xui "$DB" apply UseIPv4 "$CFG") || rc=$?
 eq "corrupt template: rc 2" "$rc" 2
 eq "corrupt template: left as is" "$(python3 -I -c 'import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute("SELECT value FROM settings WHERE key=?", ("xrayTemplateConfig",)).fetchone()[0])' "$DB")" "{not json"
 
-# --- x-ui decision on an Iran relay ------------------------------------------
+# --- x-ui decision: untouched by default, --force-xui-dns opts in -----------
 python3 -I -c 'import sqlite3,sys,json; c=sqlite3.connect(sys.argv[1]); c.execute("UPDATE settings SET value=? WHERE key=?", (json.dumps({"outbounds":[{"tag":"direct","protocol":"freedom"}],"routing":{"rules":[]}}), "xrayTemplateConfig")); c.commit()' "$DB"
-XUI_DB=$DB XRAY_CONFIG=$CFG DZ_STRATEGY_OPT=UseIPv4 DZ_NO_XUI=0
-DZ_IRAN=1 DZ_FORCE_XUI=0
-_dz_plan_xui
-eq "iran relay, no domain routing: x-ui.db untouched" "$DZ_XUI" skipped-iran
-DZ_FORCE_XUI=1
-_dz_plan_xui
-eq "iran relay + --force-xui-dns: patched" "$DZ_XUI" patch
-DZ_FORCE_XUI=0
-python3 -I -c 'import sqlite3,sys,json; c=sqlite3.connect(sys.argv[1]); c.execute("UPDATE settings SET value=? WHERE key=?", (json.dumps({"outbounds":[],"routing":{"rules":[{"type":"field","domain":["geosite:ir"],"outboundTag":"direct"}]}}), "xrayTemplateConfig")); c.commit()' "$DB"
-_dz_plan_xui
-eq "iran relay with domain-based routing: patched" "$DZ_XUI" patch
-DZ_IRAN=0 DZ_NO_XUI=1
+XUI_DB=$DB XRAY_CONFIG=$CFG DZ_STRATEGY_OPT=UseIPv4 DZ_NO_XUI=0 QZOP_DZ_ROOT=$T/noconf
+sum0=$(sha256sum "$DB" | awk '{print $1}')
+for DZ_IRAN in 0 1; do
+	DZ_FORCE_XUI=0 DZ_ACTIONS_L=()
+	_dz_plan_xui
+	eq "default (iran=$DZ_IRAN): x-ui.db untouched" "$DZ_XUI" untouched
+	eq "default (iran=$DZ_IRAN): no x-ui action planned" "${#DZ_ACTIONS_L[@]}" 0
+	eq "default (iran=$DZ_IRAN): meta" "$(_dz_xui_meta)" untouched
+	DZ_FORCE_XUI=1
+	_dz_plan_xui
+	eq "--force-xui-dns (iran=$DZ_IRAN): patched" "$DZ_XUI" patch
+done
+eq "plans never write x-ui.db" "$(sha256sum "$DB" | awk '{print $1}')" "$sum0"
+eq "default: the template summary is recorded for qzop-before" "$(DZ_FORCE_XUI=0 _dz_plan_xui; echo "$DZ_XUI_BEFORE")" "none - freedom:AsIs"
+DZ_IRAN=0 DZ_FORCE_XUI=0 DZ_NO_XUI=1
 _dz_plan_xui
 eq "--no-xui" "$DZ_XUI" skipped
-eq "x-ui meta for verify" "$(DZ_XUI=patch DZ_STRATEGY=UseIPv4 DZ_FREEDOM=UseIPv4 DZ_FREEDOM_ORIG="" _dz_xui_meta)" "managed UseIPv4 - UseIPv4 -"
+eq "x-ui meta for verify" "$(DZ_XUI=patch DZ_STRATEGY=UseIPv4 DZ_FREEDOM=AsIs DZ_FREEDOM_ORIG="" _dz_xui_meta)" "forced UseIPv4 - AsIs -"
+DZ_NO_XUI=0 QZOP_DZ_ROOT=""
 
 # --- v1.0.2: freedom outbounds are never forced to UseIP --------------------
 # (NET01: v1.0.1's AsIs -> UseIP made xray resolve A+AAAA before every dial
@@ -464,7 +520,7 @@ eq "freedom AsIs: other freedom settings kept" "$(fget 't["outbounds"][0]["setti
 out=$(xui "$FDB" check UseIP "$CFG")
 eq "old 4-arg call (v1.0.1 meta in verify): freedom defaults to AsIs" "$(awk -F= '$1 == "changed" { print $2 }' <<<"$out")" 0
 
-# the plan: IPv6 egress decides freedom, the conf's qzop-before records ORIG
+# the conf's qzop-before records the pre-qzop freedom (ORIG)
 DZR=$T/dzroot
 mkdir -p "$DZR/etc/dnsmasq.d"
 QZOP_DZ_ROOT=$DZR
@@ -475,39 +531,154 @@ printf '# qzop-before: dns_ms=12 cache=none upstreams=1.1.1.1 xui=none_-_freedom
 eq "freedom orig: several freedom outbounds" "$(_dz_freedom_orig)" AsIs,UseIPv6
 printf '# qzop-before: dns_ms=12 cache=none upstreams=1.1.1.1 xui=?\n' >"$DZR$DZ_F_CONF"
 eq "freedom orig: unknown" "$(_dz_freedom_orig)" ""
-printf '# qzop-before: dns_ms=12 cache=none upstreams=1.1.1.1 xui=none_-_freedom:AsIs\n' >"$DZR$DZ_F_CONF"
+eq "conf before: unknown" "$(_dz_conf_xui_before)" "? ? ?"
+printf '# qzop-before: dns_ms=12 cache=none upstreams=1.1.1.1 xui=localhost,8.8.8.8_UseIP_freedom:AsIs,UseIPv6\n' >"$DZR$DZ_F_CONF"
+eq "conf before: servers strategy freedom" "$(_dz_conf_xui_before)" "localhost,8.8.8.8 UseIP AsIs,UseIPv6"
+
+# --force-xui-dns: freedom is never rewritten; qzop's own old UseIP reverted
+printf '# qzop-before: dns_ms=12 cache=none upstreams=1.1.1.1 xui=none_-_freedom:AsIs\n# qzop-xui: forced UseIP - AsIs AsIs\n' >"$DZR$DZ_F_CONF"
 mkfdb UseIP
 XUI_DB=$FDB XRAY_CONFIG=$CFG DZ_STRATEGY_OPT="" DZ_NO_XUI=0 DZ_IRAN=0 DZ_FORCE_XUI=0 DZ_NO_XFB=1
 _dz_ipv6_egress() { return 0; }
 _dz_plan_xui
-eq "plan, IPv6 egress: queryStrategy UseIP" "$DZ_STRATEGY" UseIP
-eq "plan, IPv6 egress: freedom AsIs" "$DZ_FREEDOM" AsIs
-eq "plan: orig read from the conf" "$DZ_FREEDOM_ORIG" AsIs
-eq "plan: v1.0.1's UseIP is a change" "$DZ_XUI" patch
-eq "plan: the action names the revert" "$(awk -F= '$1 == "after" { print $2 }' <<<"$(xui "$FDB" check UseIP "$CFG" "" AsIs AsIs)")" "127.0.0.1 UseIP freedom:AsIs"
+eq "forced is sticky: a re-run without the flag keeps it" "$DZ_FORCE_XUI/$DZ_XUI" "1/patch"
+eq "forced, IPv6 egress: queryStrategy UseIP" "$DZ_STRATEGY" UseIP
+eq "forced: freedom target AsIs" "$DZ_FREEDOM" AsIs
+eq "forced: orig read from the conf" "$DZ_FREEDOM_ORIG" AsIs
+eq "forced: qzop's old UseIP reverted" "$(awk -F= '$1 == "after" { print $2 }' <<<"$(xui "$FDB" check UseIP "$CFG" "" AsIs AsIs)")" "127.0.0.1 UseIP freedom:AsIs"
 _dz_ipv6_egress() { return 1; }
+DZ_FORCE_XUI=0
+mkfdb AsIs
 _dz_plan_xui
-eq "plan, IPv4-only: queryStrategy UseIPv4" "$DZ_STRATEGY" UseIPv4
-eq "plan, IPv4-only: freedom UseIPv4" "$DZ_FREEDOM" UseIPv4
-eq "x-ui meta v1.0.2: strategy fallback freedom orig" "$(DZ_XUI=patch DZ_STRATEGY=UseIP DZ_XUI_FB=1.1.1.1 DZ_FREEDOM=AsIs DZ_FREEDOM_ORIG=AsIs _dz_xui_meta)" "managed UseIP 1.1.1.1 AsIs AsIs"
-eq "x-ui meta v1.0.2: empty fields are '-'" "$(DZ_XUI=ok DZ_STRATEGY=UseIPv4 DZ_XUI_FB="" DZ_FREEDOM=UseIPv4 DZ_FREEDOM_ORIG="" _dz_xui_meta)" "managed UseIPv4 - UseIPv4 -"
-# idempotence: a first run (no conf) records the same ORIG a re-run reads
+eq "forced, IPv4-only: queryStrategy UseIPv4" "$DZ_STRATEGY" UseIPv4
+eq "forced, IPv4-only: freedom AsIs is no longer rewritten to UseIPv4" "$DZ_FREEDOM" AsIs
+eq "forced, IPv4-only: template freedom stays AsIs" "$(awk -F= '$1 == "after" { print $2 }' <<<"$(xui "$FDB" check UseIPv4 "$CFG" "" AsIs AsIs)")" "127.0.0.1 UseIPv4 freedom:AsIs"
+DZ_FORCE_XUI=0 DZ_NO_XUI=1
+_dz_plan_xui
+eq "--no-xui ends the sticky force" "$DZ_FORCE_XUI/$DZ_XUI" "0/skipped"
+DZ_NO_XUI=0
+eq "x-ui meta: strategy fallback freedom orig" "$(DZ_XUI=patch DZ_STRATEGY=UseIP DZ_XUI_FB=1.1.1.1 DZ_FREEDOM=AsIs DZ_FREEDOM_ORIG=AsIs _dz_xui_meta)" "forced UseIP 1.1.1.1 AsIs AsIs"
+eq "x-ui meta: empty fields are '-'" "$(DZ_XUI=ok DZ_STRATEGY=UseIPv4 DZ_XUI_FB="" DZ_FREEDOM=AsIs DZ_FREEDOM_ORIG="" _dz_xui_meta)" "forced UseIPv4 - AsIs -"
+# forced idempotence: a first run (no conf) records the same ORIG a re-run reads
 rm -f "$DZR$DZ_F_CONF"
 mkfdb AsIs
 _dz_ipv6_egress() { return 0; }
+DZ_FORCE_XUI=1
 _dz_plan_xui
-eq "first run: ORIG from the template as it is now" "$DZ_FREEDOM_ORIG" AsIs
+eq "forced first run: ORIG from the template as it is now" "$DZ_FREEDOM_ORIG" AsIs
 meta1=$(_dz_xui_meta)
-printf '# qzop-before: dns_ms=1 cache=none upstreams=1.1.1.1 xui=%s\n' "${DZ_XUI_BEFORE// /_}" >"$DZR$DZ_F_CONF"
+printf '# qzop-before: dns_ms=1 cache=none upstreams=1.1.1.1 xui=%s\n# qzop-xui: %s\n' "${DZ_XUI_BEFORE// /_}" "$meta1" >"$DZR$DZ_F_CONF"
+DZ_FORCE_XUI=0
 _dz_plan_xui
-eq "re-run: same meta as the first run (nothing to change)" "$(_dz_xui_meta)" "$meta1"
+eq "forced re-run: same meta as the first run (nothing to change)" "$(_dz_xui_meta)" "$meta1"
 mkfdb UseIP
 rm -f "$DZR$DZ_F_CONF"
+DZ_FORCE_XUI=1
 _dz_plan_xui
-eq "first run over an admin's UseIP: ORIG UseIP, nothing reverted" "$DZ_FREEDOM_ORIG/$DZ_XUI" "UseIP/patch"
-eq "first run over an admin's UseIP: freedom stays UseIP" "$(awk -F= '$1 == "after" { print $2 }' <<<"$(xui "$FDB" check UseIP "$CFG" "" AsIs UseIP)")" "127.0.0.1 UseIP freedom:UseIP"
+eq "forced first run over an admin's UseIP: ORIG UseIP" "$DZ_FREEDOM_ORIG" "UseIP"
+eq "forced first run over an admin's UseIP: freedom stays UseIP" "$(awk -F= '$1 == "after" { print $2 }' <<<"$(xui "$FDB" check UseIP "$CFG" "" AsIs UseIP)")" "127.0.0.1 UseIP freedom:UseIP"
 unset -f _dz_ipv6_egress
-QZOP_DZ_ROOT="" DZ_NO_XFB=0
+DZ_FORCE_XUI=0
+
+# --- v1.0.3: releasing what qzop v1.0.1/v1.0.2 wrote into x-ui.db -------------
+# CLY862105 / instance-istanbul-01: with qzop's dns block (127.0.0.1, 9.9.9.9)
+# or freedom UseIP/UseIPv4, xray used its own DNS client ("features/dns: empty
+# response", rcode 3) and V2Box Real Delay failed; without the block (freedom
+# AsIs) ping recovered 100% while dnsmasq still answered 98.6% of xray's lookups.
+RDB=$T/release.db
+mkrdb() { # TEMPLATE_JSON
+	python3 -I - "$RDB" "$1" <<'PY'
+import sqlite3, sys
+db, tpl = sys.argv[1:3]
+c = sqlite3.connect(db)
+c.execute("DROP TABLE IF EXISTS settings")
+c.execute("CREATE TABLE settings (id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT, value TEXT)")
+c.execute("INSERT INTO settings (key, value) VALUES ('xrayTemplateConfig', ?)", (tpl,))
+c.commit()
+PY
+}
+rget() { DB=$RDB tplget "$1"; }
+rel() { python3 -I -c "$(_dz_py_xui_release)" "$RDB" "$@"; }
+q_ob='"outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {"domainStrategy": "UseIPv4", "noises": []}}, {"tag": "blocked", "protocol": "blackhole", "settings": {}}]'
+# what v1.0.2 wrote on CLY862105 (IPv4-only): no dns block before, freedom AsIs
+mkrdb '{"log": {"loglevel": "warning"}, "dns": {"servers": [{"address": "127.0.0.1", "port": 53}, "9.9.9.9"], "queryStrategy": "UseIPv4", "disableCache": false}, '"$q_ob"', "routing": {"rules": []}}'
+out=$(rel check none - AsIs)
+eq "release check: change needed" "$(awk -F= '$1 == "changed" { print $2 }' <<<"$out")" 1
+eq "release check: names what qzop wrote" "$(awk -F= '$1 == "released" { print $2 }' <<<"$out")" "dns,freedom"
+sum0=$(sha256sum "$RDB" | awk '{print $1}')
+eq "release check writes nothing" "$(sha256sum "$RDB" | awk '{print $1}')" "$sum0"
+out=$(rel apply none - AsIs)
+yes_ "release apply writes" grep -q 'written=1' <<<"$out"
+eq "release: no dns block left (none before qzop)" "$(rget '"dns" in t')" false
+eq "release: freedom UseIPv4 -> AsIs" "$(rget 't["outbounds"][0]["settings"]["domainStrategy"]')" '"AsIs"'
+eq "release: other freedom settings kept" "$(rget 't["outbounds"][0]["settings"]["noises"]')" '[]'
+eq "release: other keys kept" "$(rget 't["log"]')" '{"loglevel": "warning"}'
+out=$(rel check none - AsIs)
+eq "release: idempotent" "$(awk -F= '$1 == "changed" { print $2 }' <<<"$out")" 0
+# an admin who already removed the dns block keeps it removed (and nothing
+# is re-injected); qzop's freedom rewrite is still undone
+mkrdb '{'"$q_ob"', "routing": {"rules": []}}'
+rel apply none - AsIs >/dev/null
+eq "admin removed the block: still no dns block" "$(rget '"dns" in t')" false
+eq "admin removed the block: freedom back to AsIs" "$(rget 't["outbounds"][0]["settings"]["domainStrategy"]')" '"AsIs"'
+# the admin replaced qzop's block with their own: left exactly as it is
+mkrdb '{"dns": {"servers": ["8.8.8.8"], "queryStrategy": "UseIP"}, "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]}'
+out=$(rel check none - AsIs)
+eq "admin's own dns block: untouched" "$(awk -F= '$1 == "changed" { print $2 }' <<<"$out")" 0
+# pre-qzop servers/strategy put back; split-DNS + fakedns that qzop kept stay
+mkrdb '{"dns": {"hosts": {"panel.example.com": "203.0.113.10"}, "servers": [{"address": "127.0.0.1", "port": 53}, "1.1.1.1", {"address": "8.8.8.8", "domains": ["geosite:google"]}, "fakedns"], "queryStrategy": "UseIP", "disableCache": false, "tag": "dns-in"}, "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {"domainStrategy": "AsIs"}}]}'
+rel apply localhost,8.8.8.8,fakedns UseIP AsIs >/dev/null
+eq "release: pre-qzop servers back, split rule + fakedns kept" "$(rget '[s if isinstance(s, str) else s["address"] for s in t["dns"]["servers"]]')" '["localhost", "8.8.8.8", "fakedns"]'
+eq "release: split-DNS rule kept as a rule" "$(rget 't["dns"]["servers"][1]["domains"]')" '["geosite:google"]'
+eq "release: pre-qzop queryStrategy back" "$(rget 't["dns"]["queryStrategy"]')" '"UseIP"'
+eq "release: hosts + tag kept" "$(rget '[t["dns"]["hosts"]["panel.example.com"], t["dns"]["tag"]]')" '["203.0.113.10", "dns-in"]'
+eq "release: disableCache qzop wrote removed" "$(rget '"disableCache" in t["dns"]')" false
+# an admin's own UseIPv4 recorded before qzop is not "undone"
+mkrdb '{"outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {"domainStrategy": "UseIPv4"}}]}'
+eq "pre-qzop UseIPv4 is the admin's: kept" "$(awk -F= '$1 == "changed" { print $2 }' <<<"$(rel check none - UseIPv4)")" 0
+eq "unknown pre-qzop freedom: not touched" "$(awk -F= '$1 == "changed" { print $2 }' <<<"$(rel check "?" "?" "?")")" 0
+mkrdb '{"dns": {"servers": [{"address": "127.0.0.1", "port": 53}]}, "outbounds": []}'
+eq "pre-qzop 127.0.0.1 was the admin's: kept" "$(awk -F= '$1 == "changed" { print $2 }' <<<"$(rel check 127.0.0.1 - AsIs)")" 0
+mkrdb '{not json'
+rc=0
+rel apply none - AsIs >/dev/null || rc=$?
+eq "release: corrupt template refused" "$rc" 2
+
+# the plan: a v1.0.1/v1.0.2 conf (meta "managed") is released once, then never again
+mkrdb '{"dns": {"servers": [{"address": "127.0.0.1", "port": 53}, "9.9.9.9"], "queryStrategy": "UseIPv4", "disableCache": false}, '"$q_ob"'}'
+printf '# qzop-before: dns_ms=1 cache=none upstreams=8.8.8.8 xui=none_-_freedom:AsIs\n# qzop-xui: managed UseIPv4 9.9.9.9 UseIPv4 AsIs\n' >"$DZR$DZ_F_CONF"
+XUI_DB=$RDB DZ_FORCE_XUI=0 DZ_NO_XUI=0 DZ_ACTIONS_L=()
+_dz_plan_xui
+eq "v1.0.2 conf: release planned" "$DZ_XUI" release
+yes_ "v1.0.2 conf: the action says what is released" grep -q 'release qzop.s dns + freedom' <<<"${DZ_ACTIONS_L[*]}"
+eq "v1.0.2 conf: meta after release" "$(_dz_xui_meta)" released
+DZ_XUI_BEFORE=""
+_dz_apply_xui >/dev/null 2>&1
+eq "apply: dns block gone" "$(rget '"dns" in t')" false
+eq "apply: freedom AsIs" "$(rget 't["outbounds"][0]["settings"]["domainStrategy"]')" '"AsIs"'
+printf '# qzop-before: dns_ms=1 cache=none upstreams=8.8.8.8 xui=none_-_freedom:AsIs\n# qzop-xui: released\n' >"$DZR$DZ_F_CONF"
+# the admin re-adds a dns block of their own later: qzop leaves it
+mkrdb '{"dns": {"servers": [{"address": "127.0.0.1", "port": 53}]}, "outbounds": []}'
+DZ_ACTIONS_L=()
+_dz_plan_xui
+eq "released conf: x-ui.db left alone afterwards" "$DZ_XUI/${#DZ_ACTIONS_L[@]}" "released/0"
+printf '# qzop-before: dns_ms=1 cache=none upstreams=8.8.8.8 xui=none_-_freedom:AsIs\n# qzop-xui: managed UseIPv4 - UseIPv4 AsIs\n' >"$DZR$DZ_F_CONF"
+mkrdb '{"outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]}'
+_dz_plan_xui
+eq "v1.0.2 conf, admin already cleaned up: nothing to do" "$DZ_XUI" released
+QZOP_DZ_ROOT="" DZ_NO_XFB=0 XUI_DB=$DB
+
+# --- v1.0.3: how xray resolves (status / audit / verify) ----------------------
+judge_x() { qz_xray_dns_judge "$@" | cut -f1; }
+eq "xray: no dns block + AsIs + local cache = OK" "$(judge_x none AsIs 1)" OK
+yes_ "xray: OK names the OS dnsmasq cache" grep -q 'using OS dnsmasq cache (AsIs)' <<<"$(qz_xray_dns_judge none AsIs 1)"
+eq "xray: '-' servers = no block" "$(judge_x - AsIs 1)" OK
+eq "xray: no dns block, no local cache = INFO" "$(judge_x none AsIs 0)" INFO
+eq "xray: freedom UseIPv4 = WARN (own DNS client)" "$(judge_x none UseIPv4 1)" WARN
+eq "xray: freedom UseIP among several = WARN" "$(judge_x none AsIs,UseIP 1)" WARN
+eq "xray: an explicit UseIPv6 outbound (WARP) is the admin's: OK" "$(judge_x none AsIs,UseIPv6 1)" OK
+eq "xray: an admin dns block bypassing the cache = WARN" "$(judge_x 8.8.8.8 AsIs 1)" WARN
+eq "xray: --force-xui-dns block = OK" "$(judge_x 127.0.0.1,1.1.1.1 AsIs 1)" OK
 
 # --- v1.0.2: dnsmasq sized for busy exits ------------------------------------
 DZ_PICKS=(1.1.1.1 8.8.8.8) DZ_CACHE=25000 DZ_WHY=test DZ_IRAN=0 DZ_ROLE=kharej DZ_XUI=absent

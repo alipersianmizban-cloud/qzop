@@ -216,13 +216,13 @@ _st_xui() {
 		return 0
 	fi
 	read -r srv strat fr <<<"$(_dz_cfg_state "$cfg")"
-	# freedom AsIs is fine (it resolves through the OS resolver = the cache);
-	# only xray's own dns block bypassing 127.0.0.1 is worth a warning
-	if [[ ",$srv," != *",127.0.0.1,"* ]]; then
-		st=WARN
-		[[ -f "${QZOP_DZ_ROOT:-}${DZ_F_CONF:-/etc/dnsmasq.d/99-qzop-dns.conf}" ]] || st=INFO
-	fi
-	_st_row 3x-ui "$st" "xray dns ${srv:-?} (${strat:--}), freedom ${fr:--}, x-ui $(m_get xui/service_active)"
+	# freedom AsIs without a dns block dials through the OS resolver: with
+	# resolv.conf -> 127.0.0.1 -> dnsmasq that is the healthy setup (OK)
+	local ns cin=0 jd
+	ns=$(awk '$1 == "nameserver" { print $2; exit }' /etc/resolv.conf 2>/dev/null || true)
+	[[ "$ns" == 127.0.0.1 ]] && qz_svc_active dnsmasq && cin=1
+	IFS=$'\t' read -r st jd <<<"$(qz_xray_dns_judge "${srv:-none}" "${fr:--}" "$cin")"
+	_st_row 3x-ui "$st" "xray dns ${srv:-?} (${strat:--}), freedom ${fr:--}: $jd, x-ui $(m_get xui/service_active)"
 }
 
 _st_tunnels() {

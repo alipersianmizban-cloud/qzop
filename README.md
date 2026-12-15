@@ -8,12 +8,12 @@ qzop never applies static templates. Every finding and (from Phase 2 on) every
 change is derived from live measurements taken on the server itself. Every
 state-changing action is snapshotted first and can be rolled back.
 
-> **Status: v1.0.2 (production fixes from live Iran/Kharej nodes).** Deep read-only profiler with a
+> **Status: v1.0.3 (production fixes from live Iran/Kharej nodes).** Deep read-only profiler with a
 > health score; snapshots and rollback; an adaptive kernel / socket / conntrack /
-> NIC+TUN tuner (`--tune-kernel`); a measured local DNS cache with a
-> transactional 3x-ui sync (`--tune-dns`); a Backhaul tunnel optimizer
-> (`--tune-tunnels`: measured PMTU → `mtu`, health-gated restarts, opt-in MSS
-> clamp); a disk guardian (`--tune-disk`); and **qzop-guardian**, a closed-loop
+> NIC+TUN tuner (`--tune-kernel`); a measured local DNS cache that xray uses
+> through the OS resolver (`--tune-dns`); a Backhaul tunnel optimizer
+> (`--tune-tunnels`: measured PMTU → `mtu`, health-gated restarts, automatic MSS
+> clamp on forwarding hosts); a disk guardian (`--tune-disk`); and **qzop-guardian**, a closed-loop
 > self-healing timer that detects drift, snapshots, fixes, verifies the fix live
 > and rolls back what does not hold. `--apply` runs the whole pipeline,
 > `--status` is a one-screen dashboard and `--audit --compare` proves the result.
@@ -38,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/in
 Options go after `bash -s --`, for example to install a specific branch or tag:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash -s -- --ref v1.0.2
+curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash -s -- --ref v1.0.3
 ```
 
 The installer puts qzop in `/opt/qzop`, links `/usr/local/bin/qzop`, installs
@@ -56,7 +56,7 @@ Each release (`vX.Y.Z` tag) also publishes `qzop-vX.Y.Z.tar.gz`, `install.sh` an
 `SHA256SUMS` on the GitHub release page, for offline installs:
 
 ```bash
-sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v1.0.2.tar.gz
+sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v1.0.3.tar.gz
 ```
 
 ### Updating
@@ -64,7 +64,7 @@ sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v1.0.2.tar.gz
 ```bash
 sudo qzop --update                 # same ref as installed (or QZOP_UPDATE_REF), atomic swap
 sudo qzop --update --check         # is there a newer commit? (rc 10 = yes)
-sudo qzop --update --ref v1.0.2    # a specific branch / tag / commit
+sudo qzop --update --ref v1.0.3    # a specific branch / tag / commit
 sudo qzop --update --from qzop.tar.gz   # offline / air-gapped servers
 sudo qzop --update --revert        # swap back to the previous install
 ```
@@ -126,11 +126,12 @@ session (`journalctl -fu qzop-apply-<time>` to re-attach).
 | `sudo qzop --tune-kernel` | Plan → confirm → snapshot → apply → closed-loop verify (auto-rollback on failure) |
 | `sudo qzop --tune-kernel --verify` | Re-check that every persisted qzop setting is live and survives boot (rc 1 = drift) |
 | `sudo qzop --tune-dns --dry-run` | Phase 3: resolver benchmark + poisoning probe + the exact plan; changes nothing |
-| `sudo qzop --tune-dns` | dnsmasq cache + resolv.conf + x-ui.db, closed-loop verify, auto-rollback (x-ui.db included) |
+| `sudo qzop --tune-dns` | dnsmasq cache + resolv.conf (+ the resolved stub), closed-loop verify, auto-rollback. x-ui.db is left alone (xray's `AsIs` freedom resolves through the OS, i.e. the cache); a dns block / `UseIP` that qzop v1.0.1/v1.0.2 wrote is released once |
+| `sudo qzop --tune-dns --force-xui-dns` | Opt-in, sticky: also write `127.0.0.1:53` into x-ui.db `xrayTemplateConfig.dns` (`--no-xui` ends it) |
 | `sudo qzop --tune-dns --verify` | Cache MISS→HIT, SIGUSR1 stats, resolv.conf, x-ui `config.json`; Before/After table (rc 1 = drift) |
 | `sudo qzop --tune-tunnels --dry-run` | Phase 4: DF-ping PMTU per tunnel peer, mtu plan, IDLE-BURNING check; changes nothing |
 | `sudo qzop --tune-tunnels` | mtu + LimitNOFILE drop-ins, one-at-a-time health-gated restarts, verify, auto-rollback |
-| `sudo qzop --tune-tunnels --mss-clamp` | Also clamp TCP MSS on every tunnel interface with mtu < 1500 to mtu − 40 (IPv4) / mtu − 60 (IPv6), even behind a 1500 underlay, and to the route MTU on packet tunnels with PMTU < 1500 (own nftables table `inet qzop_mss`) |
+| `sudo qzop --tune-tunnels --no-mss-clamp` | Opt out of the automatic TCP MSS clamp (by default every tunnel interface with mtu < 1500 is clamped to mtu − 40 (IPv4) / mtu − 60 (IPv6) when the host forwards traffic; own nftables table `inet qzop_mss`). `--mss-clamp` still works and clamps even without forwarding evidence |
 | `sudo qzop --tune-tunnels --clean-idle-tunnels` | Also `disable --now` tunnels confirmed IDLE-BURNING (never without this flag or a per-tunnel "y") |
 | `sudo qzop --tune-disk --dry-run` / `--tune-disk` / `--verify` | Phase 4: journald cap, `/etc/logrotate.d/qzop`, apt cache, swapfile on small VMs |
 | `sudo qzop --update` | Atomic self-update (see above) |
@@ -231,12 +232,14 @@ Files it may create (all contain `qzop`, so rollback removes exactly these):
 
 | Evidence | Decision |
 |---|---|
-| 1.1.1.1, 1.0.0.1, 8.8.8.8, 8.8.4.4, 9.9.9.9, 94.140.14.14 and the current resolvers (behind a resolved stub too), N queries each (`--queries`, default 5): median, avg, jitter, timeouts, SERVFAIL, REFUSED | the 2–3 fastest **zero-error** upstreams; later runs keep the current set while it stays healthy and close to the best (no churn, no needless restart) |
+| 1.1.1.1, 1.0.0.1, 8.8.8.8, 8.8.4.4, 9.9.9.9, 94.140.14.14 and the current resolvers (behind a resolved stub too), N queries each (`--queries`, default 5): median, avg, jitter, timeouts, SERVFAIL, REFUSED | the 2–3 fastest **zero-error** upstreams; later runs keep the current set while it stays healthy and close to the best (no churn, no needless restart). On a Kharej exit, **filtering** resolvers (Quad9 `9.9.9.9`/`149.112.112.112`, AdGuard `94.140.14.14`/`94.140.15.15`, Cloudflare for Families `1.1.1.2`/`1.1.1.3`, OpenDNS FamilyShield, CleanBrowsing, Control D; list in `QZOP_DNS_FILTERING`) are used only as a **last resort**, when no unfiltered resolver (1.1.1.1, 1.0.0.1, 8.8.8.8, 8.8.4.4, healthy datacenter resolvers) is healthy: they answer NXDOMAIN for ad/tracker/"malicious" names that the exit's users expect to resolve. A filtering upstream a v1.0.2 run picked is replaced on the next `--tune-dns` / guardian heal |
 | poisoning probe (twitter/youtube/facebook answered with `10.10.34.x` or another bogon), UDP/53 timeouts (+ a TCP/53 probe) | a poisoned or blocked resolver is never used. On an Iran network (`--role iran`, detected relay, or `10.10.34.x` seen) only healthy datacenter resolvers are cached, or DNS is left alone with the reason. 1.1.1.1 is never forced |
 | RAM, dnsmasq version | `cache-size` 10000 (≤ 2 GiB or dnsmasq < 2.80) / 25000, `min-cache-ttl=60`, `neg-ttl=30`, `dns-forward-max=4096` (a busy exit sends 200+ uncached lookups/s; past the limit dnsmasq drops queries, so the verify warns on "Maximum number of concurrent DNS queries reached"), `no-resolv` |
 | port 53 owners, dnsmasq configs | binds `127.0.0.1` only (`bind-interfaces`; never an open resolver). Another resolver on 127.0.0.1/0.0.0.0:53, or a dnsmasq that also serves LAN/DHCP, means no change (`--takeover` overrides the latter). Overriding `cache-size`/`server=` lines in `/etc/dnsmasq.conf` are commented out, and `conf-dir` is added only when the distro does not already load `/etc/dnsmasq.d` |
 | resolv.conf type (file, resolved/resolvconf/NM symlink, container bind mount), systemd-resolved, NetworkManager, dhclient | `nameserver 127.0.0.1` + the fastest upstream as fallback (search/options kept, `rotate` dropped). The resolved stub is turned off (`DNSStubListener=no`, `DNS=127.0.0.1`), NM gets `rc-manager=unmanaged`, dhclient a no-op `make_resolv_conf` |
-| x-ui.db `xrayTemplateConfig`, IPv6 egress, role, domain-based routing rules | `dns.servers` = `127.0.0.1:53` first, then the fastest **clean** measured upstream as a plain fallback so xray still resolves while dnsmasq restarts (kept while it stays picked: no x-ui restart when the benchmark order moves; `--no-xui-fallback` disables it). Split-DNS rules with `domains`/`expectIPs` and FakeDNS kept after it; `hosts` and every other key untouched), `queryStrategy`, `disableCache:false`. `queryStrategy` is `UseIP` with working IPv6 egress, else `UseIPv4` (`--query-strategy` overrides). `direct`/freedom outbounds are **never** forced to `UseIP`: with IPv6 egress an `AsIs` stays `AsIs` (it already resolves through the OS resolver, i.e. the cache; `UseIP` there makes xray fetch A+AAAA before every dial and, on a busy exit, stalls client "Real Delay" probes), on IPv4-only hosts `AsIs` becomes `UseIPv4`; an explicit admin value is kept, and a `UseIP` written by qzop v1.0.1 over an `AsIs` is reverted (the guardian does this on its next full DNS verify). An Iran relay's x-ui.db is not touched unless it routes by domain or `--force-xui-dns` is given |
+| x-ui.db `xrayTemplateConfig` (default) | **untouched.** With no `dns` block and an `AsIs` freedom outbound, xray dials through the OS resolver, i.e. `/etc/resolv.conf` → dnsmasq on 127.0.0.1 (live: 98.6 % of xray's lookups served by the cache). A `dns` block or a freedom `UseIP`/`UseIPv4` makes xray use its own `app/dns` client instead (`features/dns: empty response`, rcode 3, broken V2Box "Real Delay"). `--status` / `--audit` / `--verify` report **OK "using OS dnsmasq cache (AsIs)"** for that layout, and WARN when the template has a dns block without 127.0.0.1 or a freedom `UseIP`/`UseIPv4` while the cache is in the path |
+| x-ui.db written by qzop v1.0.1/v1.0.2 (migration) | released **once**, transactionally: qzop's `127.0.0.1:53` entry and its fallback IP are removed, the pre-qzop servers / `queryStrategy` are put back, `disableCache:false` is dropped, an empty `dns` block is removed and a freedom `UseIP`/`UseIPv4` that qzop wrote over `AsIs` goes back to `AsIs`; x-ui is restarted only if the template changed. A block the admin already removed or wrote themselves is never re-added or reverted. The verify reports an un-released block as FAIL, so the guardian releases it on its own; afterwards x-ui.db is never touched again |
+| x-ui.db with `--force-xui-dns` (opt-in, sticky; `--no-xui` ends it), IPv6 egress, domain-based routing rules | `dns.servers` = `127.0.0.1:53` first, then the fastest **clean** measured upstream as a plain fallback so xray still resolves while dnsmasq restarts (kept while it stays picked: no x-ui restart when the benchmark order moves; `--no-xui-fallback` disables it). Split-DNS rules with `domains`/`expectIPs` and FakeDNS kept after it; `hosts` and every other key untouched), `queryStrategy`, `disableCache:false`. `queryStrategy` is `UseIP` with working IPv6 egress, else `UseIPv4` (`--query-strategy` overrides). `direct`/freedom outbounds are **never** forced to `UseIP`/`UseIPv4`: an `AsIs` stays `AsIs`, an explicit admin value is kept, and a `UseIP`/`UseIPv4` that an older qzop wrote over an `AsIs` is reverted |
 
 When the selected upstream set changes, dnsmasq is **restarted** (not reloaded):
 the cache is flushed, so no answer from a resolver qzop stopped trusting is
@@ -283,7 +286,7 @@ Files it may create: `/etc/dnsmasq.d/99-qzop-dns.conf`,
 | 2 s audit verdict + a 5 s confirmation sample (no traffic, CPU ≥ `QZOP_IDLE_BURN_CPU` % or RSS ≥ 200 MiB) | **IDLE-BURNING**: listed; disabled (`disable --now`) only with `--clean-idle-tunnels` or a per-tunnel "y" on a terminal. `--yes` never implies it |
 | tunnel ↔ interface ↔ peer mapping | each unit's own TUN: the interface its PID holds open, else its config's `[tun] name` (`backhaulye`, `backhauldah`, …), else the unit name only when no other config claims that interface. The PMTU peer is `[ipx] dst_ip` (the outer path), never the inner `[tun] remote_addr`; `[ipx] interface` (e.g. `ens161`) is the underlay and is never treated as the tunnel. Several tunnels on one host never share a verdict, a restart or an MTU edit |
 | `mtu` location in the TOML | `Backhaul_Premium` spoof configs keep it under `[tun]`, older ones under `[client]`/`[server]`: the section whose value matches the live interface MTU is edited (`[tun]` first), and only that line |
-| TUN interface mtu < 1500, or PMTU < 1500 on a packet tunnel, `iptables-save`/`nft` | a `TCPMSS --clamp-mss-to-pmtu` rule is **suggested**. With `--mss-clamp` qzop instead loads its **own** nftables table `inet qzop_mss` (forward hook, SYN only, both directions, lower-only): a TUN device with mtu N gets `maxseg size set N-40` (IPv4) / `N-60` (IPv6) even when the underlay PMTU is 1500 (an Iran relay DNATs client ports into a 1420 `backhaulye` behind a 1500 NIC: without it, full-size client segments do not fit the tunnel); a packet tunnel whose PMTU < 1500 but whose mtu is still 1500 gets `maxseg size set rt mtu`. Loaded from `/etc/qzop/qzop-mss.nft` via `qzop-mss.service` (survives reboots). Other tables (rtun, x-ui, the admin's) are never touched; `--rollback` deletes the table, unit and file |
+| TUN interface mtu < 1500, or PMTU < 1500 on a packet tunnel; forwarding evidence: `net.ipv4.ip_forward=1` (or IPv6 forwarding), iptables `DNAT`/`SNAT`/`MASQUERADE` or `FORWARD` rules, nft `dnat`/`snat`/`masquerade` | **automatic** (v1.0.3, during `--tune-tunnels` and `--apply`; `--no-mss-clamp` opts out, `--mss-clamp` skips the forwarding check): qzop loads its **own** nftables table `inet qzop_mss` (forward hook, SYN only, both directions, lower-only): a TUN device with mtu N gets `maxseg size set N-40` (IPv4) / `N-60` (IPv6) even when the underlay PMTU is 1500 (an Iran relay DNATs client ports into a 1420 `backhaulye` behind a 1500 NIC: without it, full-size client segments do not fit the tunnel); a packet tunnel whose PMTU < 1500 but whose mtu is still 1500 gets `maxseg size set rt mtu`. Loaded from `/etc/qzop/qzop-mss.nft` via `qzop-mss.service` (survives reboots). Other tables (rtun, x-ui, the admin's) are never touched; `--rollback` deletes the table, unit and file. A host that forwards nothing only gets a note (the forward hook would never see the traffic); with `--no-mss-clamp`, or without nft/systemd, a `TCPMSS --clamp-mss-to-pmtu` rule is **suggested** instead |
 
 The TOML edit changes exactly one line (checked before the atomic same-directory
 rename); comments, tokens, spacing, CRLF and a missing final newline are kept.
@@ -480,11 +483,11 @@ sudo tests/smoke.sh        # test VM / CI only: really applies and rolls back Ph
 ### Releasing
 
 ```bash
-git tag -a v1.0.2 -m "qzop v1.0.2" && git push origin v1.0.2
+git tag -a v1.0.3 -m "qzop v1.0.3" && git push origin v1.0.3
 ```
 
 The `release` workflow re-runs ShellCheck and the unit tests, checks that the
-tag equals `QZOP_VERSION`, and publishes `qzop-v1.0.2.tar.gz`, `install.sh` and
+tag equals `QZOP_VERSION`, and publishes `qzop-v1.0.3.tar.gz`, `install.sh` and
 `SHA256SUMS` on the GitHub release.
 ```
 
