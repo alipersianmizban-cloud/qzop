@@ -712,5 +712,36 @@ eq "live: since-start share" "$(live 1000 500 1180 520 | cut -f3)" "local +180, 
 eq "live: dnsmasq restarted in between" "$(live 1000 500 10 5 | cut -f1)" OK
 eq "live: no stats" "$(live "" 500 10 5 | cut -f1)" WARN
 
+# --- v1.0.3: a :53 owner ss cannot show (containers) is not "another resolver" ---
+eq "p53 owner: a known pid gives its comm" "$(_dz_p53_owner "$$")" "$(read_first_line "/proc/$$/comm")"
+if ! pgrep -x dnsmasq >/dev/null 2>&1; then
+	eq "p53 owner: unknown pid, no dnsmasq -> ?" "$(_dz_p53_owner "?")" "?"
+fi
+r=$(
+	pgrep() { [[ "$*" == "-x dnsmasq" ]] && echo "$$"; }
+	read_first_line() {
+		case "$1" in
+		/proc/*/comm) echo dnsmasq ;;
+		*) return 1 ;;
+		esac
+	}
+	_dz_p53_owner "?"
+)
+eq "p53 owner: unknown pid + a live dnsmasq -> dnsmasq" "$r" "dnsmasq"
+p53_plan() { # OWNER -> DZ_SKIP_ALL of _dz_plan_dnsmasq with an unattributed 127.0.0.1:53
+	(
+		_dz_have_service() { return 0; }
+		_dz_dnsmasq_version() { echo 2.90; }
+		_dz_port53() { printf '127.0.0.1\t?\t?\n'; }
+		dz_admin_managed() { :; }
+		eval "_dz_p53_owner() { echo '$1'; }"
+		DZ_SKIP_ALL="" DZ_ADMIN=()
+		_dz_plan_dnsmasq >/dev/null 2>&1 || true
+		printf '%s' "$DZ_SKIP_ALL"
+	)
+}
+eq "plan: qzop's own dnsmasq behind an unattributed :53 is not foreign" "$(p53_plan dnsmasq)" ""
+yes_ "plan: a truly unknown 127.0.0.1:53 owner is still left alone" grep -q 'another local resolver' <<<"$(p53_plan '?')"
+
 printf '\ndns unit tests: %d passed, %d failed\n' "$pass" "$fail"
 ((fail == 0))

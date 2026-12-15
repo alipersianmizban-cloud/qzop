@@ -931,6 +931,28 @@ _dz_port53() {
 		print a "\t" p "\t" id }' | sort -u || true
 }
 
+# _dz_p53_owner PID -> the process name behind a :53 socket whose owner ss
+# could not show (containers/LXC without ptrace rights print no users:):
+# /proc/PID/comm when the pid is known, else "dnsmasq" when a live dnsmasq
+# runs (its pid file, or any non-zombie dnsmasq: with bind-interfaces it
+# holds 127.0.0.1:53 itself), else "?"
+_dz_p53_owner() {
+	local pid=${1:-} c p st
+	if is_uint "$pid" && c=$(read_first_line "/proc/$pid/comm" 2>/dev/null) && [[ -n "$c" ]]; then
+		printf '%s\n' "$c"
+		return 0
+	fi
+	for p in $(read_first_line /run/dnsmasq/dnsmasq.pid 2>/dev/null || true) $(pgrep -x dnsmasq 2>/dev/null || true); do
+		is_uint "$p" || continue
+		st=$(sed 's/^.*) //' "/proc/$p/stat" 2>/dev/null | cut -d' ' -f1) || st=""
+		[[ -n "$st" && "$st" != [ZX] ]] || continue
+		[[ "$(read_first_line "/proc/$p/comm" 2>/dev/null || true)" == dnsmasq ]] || continue
+		echo dnsmasq
+		return 0
+	done
+	echo "?"
+}
+
 _dz_dnsmasq_version() {
 	have dnsmasq || return 0
 	dnsmasq --version 2>/dev/null | awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == "version") { print $(i + 1); exit } }' || true
@@ -1189,6 +1211,7 @@ _dz_plan_dnsmasq() {
 	local addr proc _pid
 	while IFS=$'\t' read -r addr proc _pid; do
 		[[ -n "$addr" ]] || continue
+		[[ "$proc" == "?" ]] && proc=$(_dz_p53_owner "$_pid")
 		case "$proc" in
 		# other dnsmasq instances (libvirt/LXD bridges) bind their own
 		# addresses; the service's config is checked by dz_admin_managed
