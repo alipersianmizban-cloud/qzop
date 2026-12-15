@@ -216,7 +216,9 @@ _st_xui() {
 		return 0
 	fi
 	read -r srv strat fr <<<"$(_dz_cfg_state "$cfg")"
-	if [[ ",$srv," != *",127.0.0.1,"* || "$fr" != *UseIP* ]]; then
+	# freedom AsIs is fine (it resolves through the OS resolver = the cache);
+	# only xray's own dns block bypassing 127.0.0.1 is worth a warning
+	if [[ ",$srv," != *",127.0.0.1,"* ]]; then
 		st=WARN
 		[[ -f "${QZOP_DZ_ROOT:-}${DZ_F_CONF:-/etc/dnsmasq.d/99-qzop-dns.conf}" ]] || st=INFO
 	fi

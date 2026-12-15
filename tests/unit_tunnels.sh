@@ -7,6 +7,7 @@
 # per-tunnel planning gates with live probes stubbed. Touches only a temp dir.
 #
 # shellcheck disable=SC2034  # globals below are read by the sourced module
+# shellcheck disable=SC2317  # stub functions are called by the sourced module
 set -euo pipefail
 
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -424,6 +425,146 @@ c=$(_bt_cpu_pct "$spin" 1)
 kill "$spin" 2>/dev/null; wait "$spin" 2>/dev/null || true
 yes_ "cpu sample: busy loop reads >= 50%" awk -v c="$c" 'BEGIN { exit !(c + 0 >= 50) }'
 eq "cpu sample: vanished pid reads 0" "$(_bt_cpu_pct 999999999 0)" "0"
+
+# --- v1.0.2: --mss-clamp on TUN mtu < 1500 behind a 1500 underlay (net01) ------
+# backhaulye mtu 1420, ens160 1500, PMTU 1500, client port 8080 DNAT'd into it:
+# v1.0.1 printed "no packet tunnel with a measured PMTU < 1500: nothing to clamp"
+SN=$T/sysnet
+mkdir -p "$SN/backhaulye" "$SN/gre9" "$SN/wide0"
+echo 1420 >"$SN/backhaulye/mtu"
+echo 1476 >"$SN/gre9/mtu"
+echo 1500 >"$SN/wide0/mtu"
+QZOP_BT_SYSNET=$SN QZOP_BT_ROOT=$T/btroot
+mkdir -p "$T/btroot/etc/qzop"
+_bt_if_mtu() { read_first_line "$QZOP_BT_SYSNET/$1/mtu" 2>/dev/null || echo ""; } # the real one (stubbed above)
+nft() { return 1; }                # syntax/list: no table yet
+has_systemd() { return 0; }
+qz_svc_enabled() { return 1; }
+mss_plan() { # ID IFACE IFMTU PMTU CLASS [ACT NEW]
+	BT_LIST=("$1") BT_MSS=1 BT_MSS_WRITE=0 BT_MSS_IFS=() BT_NOTES=() BT_ACTIONS_L=()
+	BT_IF[$1]=$2 BT_IFMTU[$1]=$3 BT_PMTU[$1]=$4 BT_CLASS[$1]=$5 BT_ACT[$1]=${6:-keep} BT_NEW[$1]=${7:-}
+	_bt_plan_mss
+}
+declare -A BT_IF=() BT_IFMTU=() BT_PMTU=() BT_CLASS=() BT_ACT=() BT_NEW=()
+mss_plan bh-ye backhaulye 1420 1500 stream
+eq "TUN mtu 1420, PMTU 1500: clamped (stream transport too)" "${BT_MSS_IFS[*]}" "backhaulye=1420"
+eq "TUN mtu 1420: a write is planned" "$BT_MSS_WRITE" 1
+yes_ "TUN mtu 1420: the action names the MSS" grep -q 'backhaulye (mtu 1420: MSS 1380/1360)' <<<"${BT_ACTIONS_L[*]}"
+eq "no 'nothing to clamp' note" "${#BT_NOTES[@]}" 0
+mss_plan bh-ye backhaulye 1420 1500 packet
+eq "TUN mtu 1420, packet transport, PMTU 1500: clamped" "${BT_MSS_IFS[*]}" "backhaulye=1420"
+mss_plan bh-ye backhaulye 1420 1500 packet lower 1380
+eq "mtu lowered in the same run: MSS from the new mtu" "${BT_MSS_IFS[*]}" "backhaulye=1380"
+mss_plan bh-gre gre9 1476 1500 packet
+eq "gre mtu 1476: clamped" "${BT_MSS_IFS[*]}" "gre9=1476"
+mss_plan bh-wide wide0 1500 1500 packet
+eq "mtu 1500 + PMTU 1500: nothing to clamp" "${#BT_MSS_IFS[@]}" 0
+yes_ "mtu 1500 + PMTU 1500: says why" grep -q 'nothing to clamp' <<<"${BT_NOTES[*]}"
+mss_plan bh-wide wide0 1500 1400 packet
+eq "PMTU 1400, mtu 1500 (not lowered): route-MTU clamp" "${BT_MSS_IFS[*]}" "wide0"
+mss_plan bh-gone gone0 1420 1500 packet
+eq "interface gone: not clamped" "${#BT_MSS_IFS[@]}" 0
+# an earlier file keeps its interfaces while they exist; mtu re-read
+bt_mss_render "gre9" >"$T/btroot$BT_F_MSS"
+mss_plan bh-ye backhaulye 1420 1500 stream
+eq "earlier clamp kept, now with its explicit mtu" "${BT_MSS_IFS[*]}" "backhaulye=1420 gre9=1476"
+rm -f "$T/btroot$BT_F_MSS"
+unset -f nft has_systemd qz_svc_enabled
+QZOP_BT_SYSNET=/sys/class/net QZOP_BT_ROOT=""
+
+r=$(bt_mss_render backhaulye=1420 wide0)
+yes_ "render: IPv4 MSS 1380, only lowered" grep -q 'oifname "backhaulye" meta nfproto ipv4 tcp flags & (syn | rst) == syn tcp option maxseg size > 1380 tcp option maxseg size set 1380' <<<"$r"
+yes_ "render: IPv6 MSS 1360" grep -q 'oifname "backhaulye" meta nfproto ipv6 .*maxseg size > 1360 tcp option maxseg size set 1360' <<<"$r"
+yes_ "render: return direction (SYN-ACK / DNAT'd clients) clamped too" grep -q 'iifname "backhaulye" meta nfproto ipv4 .*set 1380' <<<"$r"
+yes_ "render: route-MTU spec kept" grep -q 'oifname "wide0" tcp flags & (syn | rst) == syn tcp option maxseg size set rt mtu' <<<"$r"
+printf '%s\n' "$r" >"$T/mss.nft"
+eq "render: interfaces read back" "$(bt_mss_ifaces "$T/mss.nft" | tr '\n' ' ')" "backhaulye wide0 "
+yes_ "render: detected as an existing clamp" bt_has_mss backhaulye <<<"$r"
+eq "spec: mtu 1420" "$(bt_mss_spec backhaulye 1420)" "backhaulye=1420"
+eq "spec: mtu 1500 -> route MTU" "$(bt_mss_spec x 1500)" "x"
+eq "spec: absurd mtu -> route MTU" "$(bt_mss_spec x 68)" "x"
+if command -v nft >/dev/null && nft -c -f "$T/mss.nft" >/dev/null 2>&1; then
+	ok
+elif command -v nft >/dev/null && ! nft list tables >/dev/null 2>&1; then
+	ok # no netlink here (container): syntax checked on the smoke runners
+elif command -v nft >/dev/null; then
+	fail=$((fail + 1))
+	printf 'FAIL nft -c rejects the rendered table:\n%s\n' "$(nft -c -f "$T/mss.nft" 2>&1)" >&2
+else
+	ok
+fi
+
+# --- v1.0.2: Backhaul_Premium auto_tuning vs 99-qzop-net.conf --------------------
+# "Applying kernel tuning profile: BALANCED" sets rmem/wmem_max 268435456 and
+# cubic at every start: qzop's measured values must be back right after it.
+KR=$T/kroot PS=$T/procsys
+mkdir -p "$KR/etc/sysctl.d" "$PS/net/core" "$PS/net/ipv4"
+printf '# qzop\nnet.core.rmem_max = 67108864\nnet.core.wmem_max = 67108864\nnet.ipv4.tcp_congestion_control = bbr\nnet.ipv4.tcp_rmem = 4096 131072 67108864\n-net.ipv4.no_such_key = 1\n' >"$KR/etc/sysctl.d/99-qzop-net.conf"
+setproc() { echo "$2" >"$PS/$1"; }
+setproc net/core/rmem_max 268435456
+setproc net/core/wmem_max 268435456
+setproc net/ipv4/tcp_congestion_control cubic
+printf '4096\t131072\t67108864\n' >"$PS/net/ipv4/tcp_rmem"
+cat >"$T/sysctl" <<EOF
+#!/usr/bin/env bash
+# fake sysctl -q -e -p FILE: writes the file's values into the fake /proc/sys
+printf '%s\n' "\$*" >>"$T/sysctl.calls"
+f=\${!#}
+while IFS='=' read -r k v; do
+	k=\${k//[[:space:]]/}; k=\${k#-}
+	[[ -n "\$k" && "\$k" != \#* ]] || continue
+	p="$PS/\${k//.//}"
+	[[ -e "\$p" ]] || continue
+	read -r -a w <<<"\$v"
+	(IFS=\$'\t'; printf '%s\n' "\${w[*]}") >"\$p"
+done <"\$f"
+EOF
+chmod +x "$T/sysctl"
+QZOP_KZ_ROOT=$KR QZOP_PROC_SYS=$PS QZOP_SYSCTL_BIN=$T/sysctl
+eq "drift: the three keys Backhaul_Premium overwrote" "$(qz_sysctl_drift "$KR/etc/sysctl.d/99-qzop-net.conf")" \
+	"net.core.rmem_max(268435456->67108864) net.core.wmem_max(268435456->67108864) net.ipv4.tcp_congestion_control(cubic->bbr)"
+out=$(qz_sysctl_reassert backhaul-premium.service 2>&1)
+yes_ "reassert: sysctl -p on 99-qzop-net.conf" grep -q -- "-p $KR/etc/sysctl.d/99-qzop-net.conf" "$T/sysctl.calls"
+eq "reassert: rmem_max back" "$(cat "$PS/net/core/rmem_max")" 67108864
+eq "reassert: congestion control back" "$(cat "$PS/net/ipv4/tcp_congestion_control")" bbr
+yes_ "reassert: the overwritten keys are logged" grep -q 'backhaul-premium.service changed kernel settings qzop measured: net.core.rmem_max(268435456->67108864)' <<<"$out"
+eq "drift: none after" "$(qz_sysctl_drift "$KR/etc/sysctl.d/99-qzop-net.conf")" ""
+out=$(qz_sysctl_reassert backhaul.service 2>&1)
+eq "reassert with nothing overwritten: silent" "$out" ""
+rm -f "$KR/etc/sysctl.d/99-qzop-net.conf" "$T/sysctl.calls"
+qz_sysctl_reassert backhaul.service
+no_ "no qzop kernel file (not tuned / rolled back): sysctl not run" test -e "$T/sysctl.calls"
+
+# shellcheck disable=SC2016 # a literal "$u": the call as written in the modules
+RPAT='qz_sysctl_reassert "$u"'
+# the restart paths call it: module restart (after the unit is up and again
+# after the settle window), the revert, the guardian and a rollback restart
+eq "40-backhaul restart path re-applies twice" "$(sed -n '/^_bt_restart_one() {/,/^}/p' "$REPO/modules/40-backhaul.sh" | grep -cF "$RPAT")" 2
+eq "40-backhaul revert path re-applies" "$(sed -n '/^_bt_revert_one() {/,/^}/p' "$REPO/modules/40-backhaul.sh" | grep -cF "$RPAT")" 1
+eq "guardian tunnel restart re-applies" "$(sed -n '/^_gd_tunnel_restart() {/,/^}/p' "$REPO/modules/50-guardian.sh" | grep -cF "$RPAT")" 2
+yes_ "rollback restart of backhaul units re-applies" grep -q 'backhaul\*.*qz_sysctl_reassert' "$REPO/lib/backup.sh"
+QZOP_KZ_ROOT="" QZOP_PROC_SYS=/proc/sys QZOP_SYSCTL_BIN=sysctl
+
+# end to end through _bt_restart_one with a fake unit (systemd-free stubs)
+KR=$T/kroot2
+mkdir -p "$KR/etc/sysctl.d"
+printf 'net.core.rmem_max = 67108864\n' >"$KR/etc/sysctl.d/99-qzop-net.conf"
+setproc net/core/rmem_max 67108864
+QZOP_KZ_ROOT=$KR QZOP_PROC_SYS=$PS QZOP_SYSCTL_BIN=$T/sysctl
+qz_svc() { [[ "$1" == restart ]] && echo 268435456 >"$PS/net/core/rmem_max"; return 0; } # BALANCED profile
+qz_svc_active() { return 0; }
+_bt_unit_pid() { echo 4242; }
+_bt_wait_up() { echo bhtun0; }
+_bt_if_txq() { echo 1000; }
+_bt_journal_fatal() { echo 0; }
+_bt_if_up() { return 0; }
+_bt_if_mtu() { echo 1380; }
+BT_SETTLE=0
+declare -A BH=([bhp/unit]=backhaul-premium.service)
+BT_IF[bhp]=bhtun0 BT_VERD[bhp]=IDLE BT_CUR[bhp]=1420 BT_NEW[bhp]=1380
+yes_ "restart_one succeeds" _bt_restart_one bhp >/dev/null 2>&1
+eq "restart_one: Backhaul_Premium's 256 MiB rmem_max replaced by qzop's" "$(cat "$PS/net/core/rmem_max")" 67108864
+QZOP_KZ_ROOT="" QZOP_PROC_SYS=/proc/sys QZOP_SYSCTL_BIN=sysctl
 
 printf '\ntunnel unit tests: %d passed, %d failed\n' "$pass" "$fail"
 ((fail == 0))

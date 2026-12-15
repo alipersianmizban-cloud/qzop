@@ -9,6 +9,8 @@
 # the TUN like the real binary (interface MTU = config mtu), and answers ICMP
 # echo for the far end of tun_local, so the interface's RX/TX counters move
 # exactly like a live tunnel's. The TUN disappears when the process exits.
+# auto_tuning = true (any section) behaves like Backhaul_Premium's BALANCED
+# profile: at every start it writes its own kernel sysctls over the host's.
 import fcntl
 import os
 import re
@@ -41,6 +43,8 @@ def load(path):
             tun.setdefault(key, m.group(2).strip())
         elif m and sec in ("ipx", "transport") and m.group(1) == "burn":
             conf.setdefault("burn", m.group(2).strip())
+        if m and m.group(1) == "auto_tuning":
+            conf["auto_tuning"] = m.group(2).strip()
     # Backhaul_Premium spoof configs size the device in [tun]
     conf.update(tun)
     return conf
@@ -60,6 +64,14 @@ def main():
     cfg = load(args[args.index("-c") + 1])
     name = cfg.get("tun_name", "qzbh0")
     burn = cfg.get("burn", "false") == "true"
+    if cfg.get("auto_tuning", "false") == "true":
+        print("Applying kernel tuning profile: BALANCED", flush=True)
+        for key, val in (("net/core/rmem_max", "268435456"), ("net/core/wmem_max", "268435456")):
+            try:
+                with open("/proc/sys/" + key, "w") as f:
+                    f.write(val)
+            except OSError:
+                pass
     fd = os.open("/dev/net/tun", os.O_RDWR)
     fcntl.ioctl(fd, TUNSETIFF, struct.pack("16sH", name.encode(), IFF_TUN | IFF_NO_PI))
     subprocess.run(["ip", "link", "set", "dev", name, "mtu", cfg.get("mtu", "1500"), "up"], check=True)

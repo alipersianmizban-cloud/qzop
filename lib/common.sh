@@ -22,7 +22,7 @@ _QZOP_COMMON_LOADED=1
 # ---------------------------------------------------------------------------
 # Constants & tunables (all overridable through the environment)
 # ---------------------------------------------------------------------------
-QZOP_VERSION="1.0.1"
+QZOP_VERSION="1.0.2"
 QZOP_PHASE="5"
 : "${QZOP_CONFIG:=/etc/qzop/qzop.conf}"
 : "${QZOP_HOME:=/opt/qzop}"
@@ -273,6 +273,55 @@ sysctl_get() {
 	val=$(read_first_line "$path" 2>/dev/null) || return 1
 	val=${val//$'\t'/ }
 	printf '%s\n' "$val"
+}
+
+# ---------------------------------------------------------------------------
+# qz_sysctl_reassert WHO: put qzop's kernel settings back after WHO started.
+# Backhaul_Premium with auto_tuning = true applies its own profile at every
+# start ("Applying kernel tuning profile: BALANCED": rmem/wmem_max 256 MiB,
+# congestion control cubic) over the measured values of 99-qzop-net.conf.
+# The file is re-applied as a whole (sysctl -p, same values = no-op for the
+# kernel); the keys that had been overwritten are logged as the evidence.
+# rc 0 always: locked keys (LXC) are noted, never fatal.
+# ---------------------------------------------------------------------------
+: "${QZOP_SYSCTL_BIN:=sysctl}"
+: "${QZOP_PROC_SYS:=/proc/sys}"
+qz_sysctl_file() { printf '%s/etc/sysctl.d/99-qzop-net.conf\n' "${QZOP_KZ_ROOT:-}"; }
+
+# qz_sysctl_drift FILE -> "key(live->want) ..." for keys whose live value differs
+qz_sysctl_drift() {
+	local f=$1 line key want cur out=""
+	local -a _qz_w=()
+	while IFS= read -r line || [[ -n "$line" ]]; do
+		line=${line%%#*}
+		[[ "$line" == *=* ]] || continue
+		key=${line%%=*} want=${line#*=}
+		key=${key//[[:space:]]/} key=${key#-}
+		read -r -a _qz_w <<<"$want"
+		want="${_qz_w[*]}"
+		[[ -n "$key" && -n "$want" ]] || continue
+		cur=$(read_first_line "$QZOP_PROC_SYS/${key//.//}" 2>/dev/null) || continue
+		read -r -a _qz_w <<<"$cur"
+		cur="${_qz_w[*]}"
+		[[ "$cur" == "$want" ]] || out+="${out:+ }$key(${cur// /,}->${want// /,})"
+	done <"$f"
+	printf '%s\n' "$out"
+}
+
+qz_sysctl_reassert() { # WHO
+	local who=$1 f drift
+	f=$(qz_sysctl_file)
+	[[ -f "$f" ]] || return 0
+	drift=$(qz_sysctl_drift "$f")
+	if [[ -n "$drift" ]]; then
+		log_warn "$who changed kernel settings qzop measured: $drift"
+	fi
+	if run_to 15 "$QZOP_SYSCTL_BIN" -q -e -p "$f" >/dev/null 2>&1; then
+		if [[ -n "$drift" ]]; then log_ok "sysctl -p ${f#"${QZOP_KZ_ROOT:-}"}: qzop values back after $who started"; fi
+	else
+		log_warn "sysctl -p ${f#"${QZOP_KZ_ROOT:-}"}: some keys were refused (read-only/LXC); the rest re-applied"
+	fi
+	return 0
 }
 
 is_uint() { [[ "${1:-}" =~ ^[0-9]+$ ]]; }

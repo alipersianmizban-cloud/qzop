@@ -1256,6 +1256,8 @@ rollback_main() {
 			if _rb_svc_active "$s"; then
 				if run_to 60 systemctl try-restart "$s"; then
 					log_ok "restarted $s"
+					# Backhaul_Premium auto_tuning rewrites sysctls at start
+					[[ "$s" == backhaul* ]] && qz_sysctl_reassert "$s"
 				else
 					log_error "restart of $s failed"
 					errors=$((errors + 1))

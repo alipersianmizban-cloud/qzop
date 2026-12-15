@@ -221,15 +221,24 @@ PY
 _dz_py_xui() {
 	cat <<'PY'
 # x-ui.db: patch the "dns" block and freedom outbounds of xrayTemplateConfig.
-# argv: DB MODE(check|apply) STRATEGY CONFIG_JSON [FALLBACKS]
+# argv: DB MODE(check|apply) STRATEGY CONFIG_JSON [FALLBACKS] [FREEDOM] [ORIG]
 #   FALLBACKS: comma list of measured clean upstreams ("" = none). The one
 #   already in the template is kept while it is still in the list (no x-ui
 #   restart just because the benchmark order moved), else the first is used.
+#   FREEDOM: what freedom outbounds should use. "AsIs" (IPv6 egress works):
+#   leave them alone - with resolv.conf on 127.0.0.1, xray's dial goes
+#   through the OS resolver to dnsmasq anyway, and UseIP would make xray's
+#   own DNS client fetch A+AAAA first (twice the load, stalled handshakes).
+#   "UseIPv4" (no IPv6 egress): AsIs -> UseIPv4, no AAAA to unreachable v6.
+#   An explicit admin value is never changed, except a UseIP qzop v1.0.1
+#   wrote over an AsIs: ORIG = the strategy recorded before qzop ("AsIs").
 # stdout: key=value lines. exit 0 ok, 2 unusable template, 3 db error.
 import copy, json, sqlite3, sys
 
 db, mode, strategy, cfgjson = sys.argv[1:5]
 allowed = [x for x in (sys.argv[5] if len(sys.argv) > 5 else "").split(",") if x]
+freedom = sys.argv[6] if len(sys.argv) > 6 and sys.argv[6] else "AsIs"
+orig = sys.argv[7] if len(sys.argv) > 7 else ""
 LOCAL = {"address": "127.0.0.1", "port": 53}
 
 def current_fallback(tpl):
@@ -274,8 +283,13 @@ def patch(tpl, fallback):
             if not isinstance(st, dict):
                 st = {}
                 ob["settings"] = st
-            if st.get("domainStrategy") in (None, "", "AsIs"):
-                st["domainStrategy"] = strategy
+            cur = st.get("domainStrategy") or "AsIs"
+            if cur == "UseIP" and orig == "AsIs":
+                cur = "AsIs"  # undo qzop v1.0.1's forced dual-stack lookups
+            if cur == "AsIs" and freedom == "UseIPv4":
+                cur = "UseIPv4"
+            if cur != (st.get("domainStrategy") or "AsIs"):
+                st["domainStrategy"] = cur
     return new
 
 def summary(c):
@@ -544,6 +558,58 @@ dz_stats_stamped() { awk '{ sub(/^.*dnsmasq\[[0-9]*\]: /, "") } /^time [0-9]+$/ 
 # Value of KEY from dz_parse_stats output
 dz_stat() { awk -F= -v k="$1" '$1 == k { print $2; exit }' <<<"$2"; }
 
+# dz_hit_judge RC1 RC2 MS1 MS2 L1 L2 F1 F2 -> "STATE<TAB>detail"
+# Was the repeat of a never-asked name answered from the cache? Counters are
+# taken around the repeat (L = answered locally, F = forwarded). On an idle
+# host F must not move; on a busy exit xray's own lookups move F inside the
+# same window (200+/s), so there the repeat must be counted locally AND be
+# as fast as a cache answer. The latency bar is the same in both cases.
+dz_hit_judge() {
+	local rc1=$1 rc2=$2 ms1=$3 ms2=$4 l1=$5 l2=$6 f1=$7 f2=$8
+	if [[ "$rc2" != "$rc1" ]] || ! is_num "$ms2"; then
+		printf 'FAIL\tthe repeat got "%s %s", the miss "%s"\n' "$rc2" "$ms2" "$rc1"
+		return 0
+	fi
+	if is_uint "$l1" && is_uint "$l2" && is_uint "$f1" && is_uint "$f2"; then
+		if ((l2 <= l1)); then
+			printf 'FAIL\tthe repeat was not answered from the cache (answered locally +0)\n'
+		elif fcmp "$ms2" ">" 3; then
+			printf 'FAIL\tthe repeat took %s ms: forwarded, not from the cache\n' "$ms2"
+		elif ((f2 == f1)); then
+			printf 'OK\tanswered locally +%d, forwarded +0\n' "$((l2 - l1))"
+		else
+			printf 'OK\tbusy: answered locally +%d, forwarded +%d by live traffic in the window (miss %s ms)\n' \
+				"$((l2 - l1))" "$((f2 - f1))" "${ms1:-?}"
+		fi
+	elif fcmp "$ms2" "<=" 2; then
+		printf 'OK\tno stats available: judged by latency\n'
+	else
+		printf 'FAIL\tthe repeat was not answered from the cache\n'
+	fi
+	return 0
+}
+
+# dz_live_judge L_BEFORE F_BEFORE L_AFTER F_AFTER -> "STATE<TAB>value<TAB>detail"
+dz_live_judge() {
+	local lb=$1 fb=$2 la=$3 fa=$4 dl df q
+	if ! is_uint "$lb" || ! is_uint "$fb" || ! is_uint "$la" || ! is_uint "$fa"; then
+		printf 'WARN\tno statistics\tSIGUSR1 dump unreadable\n'
+		return 0
+	fi
+	dl=$((la - lb)) df=$((fa - fb))
+	if ((dl < 0 || df < 0)); then # dnsmasq restarted in between: counted from 0
+		dl=$la df=$fa
+	fi
+	q=$((dl + df))
+	if ((q == 0)); then
+		printf "WARN\tno new queries / 5 s\tanswers still in xray's own cache\n"
+		return 0
+	fi
+	printf 'OK\t+%d q / 5 s, %d%% cached\tlocal +%d, forwarded +%d; since start %s%% cached\n' \
+		"$q" "$((dl * 100 / q))" "$dl" "$df" "$(((la + fa) > 0 ? la * 100 / (la + fa) : 0))"
+	return 0
+}
+
 # Active lines of a dnsmasq config file: "lineno<TAB>key<TAB>value"
 _dz_active() {
 	awk '{ l = $0; sub(/#.*/, "", l); gsub(/^[ \t]+|[ \t]+$/, "", l); if (l == "") next
@@ -767,7 +833,10 @@ declare -gA DZ_FILE=() DZ_VERDICT=() DZ_VDETAIL=()
 declare -ga DZ_FILE_ORDER=() DZ_PICKS=() DZ_CONFLICTS=() DZ_FOREIGN=() DZ_ADMIN=() DZ_NOTES=() DZ_ACTIONS_L=() DZ_BENCH_ORDER=()
 DZ_QUERIES=5 DZ_FORCE_XUI=0 DZ_NO_XUI=0 DZ_STRATEGY_OPT="" DZ_TAKEOVER=0 DZ_NO_XFB=0 DZ_XUI_FB="" DZ_UP_CHANGED=0 DZ_KEEP_UP=0
 DZ_PLANNED=0 DZ_MODE="" DZ_WHY="" DZ_IRAN=0 DZ_ROLE="" DZ_CACHE=10000 DZ_VER="" DZ_INSTALL=0 DZ_PKG=""
-DZ_INCLUDE=0 DZ_RESOLVED=0 DZ_NM=0 DZ_STRATEGY="UseIPv4" DZ_STRATEGY_WHY=""
+DZ_FWD_MAX=4096 # concurrent forwarded queries (dnsmasq default 150)
+DZ_MIN_TTL=60
+DZ_NEG_TTL=30
+DZ_INCLUDE=0 DZ_RESOLVED=0 DZ_NM=0 DZ_STRATEGY="UseIPv4" DZ_STRATEGY_WHY="" DZ_FREEDOM="AsIs" DZ_FREEDOM_ORIG=""
 DZ_XUI="absent" DZ_XUI_WHY="" DZ_XUI_BEFORE="-" DZ_XUI_AFTER="-" DZ_XUI_SOURCE="" DZ_SKIP_ALL="" DZ_BEFORE_LINE=""
 DZ_SYS_MED="-" DZ_FALLBACK="" DZ_RESOLV_ORIG="" DZ_RESOLV_ORIG_KIND="" DZ_RESOLV_SWITCHED=0 DZ_BENCH=""
 
@@ -781,8 +850,10 @@ qzop --tune-dns [--dry-run | --verify] [--yes] [options]
                         config.json; prints a Before/After table
   --yes                 do not ask for confirmation
   --queries N           queries per resolver in the benchmark (3..20, default $DZ_QUERIES)
-  --query-strategy S    xray queryStrategy/domainStrategy: UseIP | UseIPv4 | UseIPv6
-                        (default: UseIP with working IPv6 egress, else UseIPv4)
+  --query-strategy S    xray dns.queryStrategy: UseIP | UseIPv4 | UseIPv6
+                        (default: UseIP with working IPv6 egress, else UseIPv4).
+                        freedom outbounds keep AsIs with IPv6 egress, else
+                        AsIs -> UseIPv4; qzop never forces them to UseIP
   --force-xui-dns       patch x-ui.db on an Iran relay too
   --no-xui              never touch x-ui.db
   --no-xui-fallback     only 127.0.0.1 in xray's dns.servers (default adds the
@@ -1002,9 +1073,25 @@ _dz_xfb_list() {
 
 _dz_xui_meta() {
 	case "$DZ_XUI" in
-	patch | ok) echo "managed $DZ_STRATEGY${DZ_XUI_FB:+ $DZ_XUI_FB}" ;;
+	# managed QUERY_STRATEGY FALLBACK|- FREEDOM ORIG|- (v1.0.1: first 2-3 only)
+	patch | ok) echo "managed $DZ_STRATEGY ${DZ_XUI_FB:--} $DZ_FREEDOM ${DZ_FREEDOM_ORIG:--}" ;;
 	*) echo "$DZ_XUI" ;;
 	esac
+}
+
+# The freedom domainStrategy recorded before qzop first touched x-ui.db (the
+# conf's "# qzop-before: ... xui=SERVERS_STRATEGY_freedom:X" survives
+# re-runs). "AsIs" lets a re-run undo the UseIP qzop v1.0.1 wrote there.
+_dz_freedom_orig() {
+	local f before fr
+	f=$(dz_path "$DZ_F_CONF")
+	[[ -f "$f" ]] || return 0
+	before=$(grep -m1 '^# qzop-before:' "$f" 2>/dev/null || true)
+	[[ "$before" == *" xui="*"freedom:"* ]] || return 0
+	fr=${before##*freedom:}
+	fr=${fr%% *}
+	[[ "$fr" =~ ^[A-Za-z0-9,]+$ ]] && printf '%s' "$fr"
+	return 0
 }
 
 _dz_render_conf() {
@@ -1025,7 +1112,11 @@ _dz_render_conf() {
 	printf 'listen-address=127.0.0.1\nbind-interfaces\nport=53\n'
 	printf '\n# measured upstreams only (no /etc/resolv.conf feedback loop)\nno-resolv\n'
 	for s in "${DZ_PICKS[@]}"; do printf 'server=%s\n' "$s"; done
-	printf '\ncache-size=%s\nmin-cache-ttl=60\nneg-ttl=60\ndns-forward-max=1024\n' "$DZ_CACHE"
+	# busy exits send 200+ uncached lookups/s through here: past
+	# dns-forward-max concurrent forwards dnsmasq DROPS queries (client
+	# URL-tests time out). min-cache-ttl smooths 0-30 s CDN TTLs; a short
+	# neg-ttl keeps NXDOMAIN/NODATA answers from sticking.
+	printf '\ncache-size=%s\nmin-cache-ttl=%s\nneg-ttl=%s\ndns-forward-max=%s\n' "$DZ_CACHE" "$DZ_MIN_TTL" "$DZ_NEG_TTL" "$DZ_FWD_MAX"
 	printf 'domain-needed\nbogus-priv\n'
 	# SIGUSR1 statistics: the journal under systemd, otherwise a small file
 	has_systemd || printf 'log-facility=%s\n' "$DZ_F_LOG"
@@ -1048,7 +1139,9 @@ _dz_plan_files() {
 		_dz_set_file "$DZ_F_UNIT" "# Generated by qzop (Phase 3): a crashed cache must come back on its own.
 [Service]
 Restart=on-failure
-RestartSec=2"
+RestartSec=2
+# dns-forward-max=$DZ_FWD_MAX: room for the sockets of that many in-flight queries
+LimitNOFILE=65536"
 		_dz_file_differs "$DZ_F_UNIT" "${DZ_FILE[$DZ_F_UNIT]}" sig && _dz_action "write $DZ_F_UNIT (Restart=on-failure)"
 	fi
 	if _dz_resolved_active; then
@@ -1088,16 +1181,23 @@ make_resolv_conf() { :; }"
 
 _dz_plan_xui() {
 	local db=${XUI_DB:-/etc/x-ui/x-ui.db}
+	local v6=0
+	_dz_ipv6_egress && v6=1
 	DZ_STRATEGY=$DZ_STRATEGY_OPT
 	if [[ -z "$DZ_STRATEGY" ]]; then
-		if _dz_ipv6_egress; then
+		if ((v6)); then
 			DZ_STRATEGY=UseIP DZ_STRATEGY_WHY="global IPv6 route present"
 		else
-			DZ_STRATEGY=UseIPv4 DZ_STRATEGY_WHY="no IPv6 egress: UseIP would hand freedom AAAA targets it cannot reach"
+			DZ_STRATEGY=UseIPv4 DZ_STRATEGY_WHY="no IPv6 egress: no AAAA lookups for targets it cannot reach"
 		fi
 	else
 		DZ_STRATEGY_WHY="from --query-strategy"
 	fi
+	# freedom outbounds: AsIs already resolves through the OS resolver, i.e.
+	# dnsmasq; UseIP there makes xray resolve A+AAAA itself before every dial
+	# (busy exits: stalled handshakes, client "Real Delay" timeouts)
+	if ((v6)); then DZ_FREEDOM=AsIs; else DZ_FREEDOM=UseIPv4; fi
+	DZ_FREEDOM_ORIG=$(_dz_freedom_orig)
 	if [[ ! -f "$db" ]]; then
 		DZ_XUI=absent DZ_XUI_WHY="x-ui not installed"
 		return 0
@@ -1107,7 +1207,7 @@ _dz_plan_xui() {
 		return 0
 	fi
 	local out rc=0
-	out=$(run_to 30 python3 -I -c "$(_dz_py_xui)" "$db" check "$DZ_STRATEGY" "${XRAY_CONFIG:-$XUI_HOME/bin/config.json}" "$(_dz_xfb_list)" 2>&1) || rc=$?
+	out=$(run_to 30 python3 -I -c "$(_dz_py_xui)" "$db" check "$DZ_STRATEGY" "${XRAY_CONFIG:-$XUI_HOME/bin/config.json}" "$(_dz_xfb_list)" "$DZ_FREEDOM" "$DZ_FREEDOM_ORIG" 2>&1) || rc=$?
 	DZ_XUI_FB=$(awk -F= '$1 == "fallback" { print $2 }' <<<"$out")
 	[[ "$DZ_XUI_FB" == - ]] && DZ_XUI_FB=""
 	DZ_XUI_BEFORE=$(awk -F= '$1 == "before" { print $2 }' <<<"$out")
@@ -1125,7 +1225,7 @@ _dz_plan_xui() {
 	fi
 	if [[ "$(awk -F= '$1 == "changed" { print $2 }' <<<"$out")" == 1 ]]; then
 		DZ_XUI="patch"
-		DZ_XUI_WHY="dns -> 127.0.0.1:53${DZ_XUI_FB:+ then $DZ_XUI_FB}, $DZ_STRATEGY ($DZ_STRATEGY_WHY)"
+		DZ_XUI_WHY="dns -> 127.0.0.1:53${DZ_XUI_FB:+ then $DZ_XUI_FB}, $DZ_STRATEGY ($DZ_STRATEGY_WHY), freedom $DZ_FREEDOM"
 		[[ "$DZ_XUI_SOURCE" != db ]] && DZ_XUI_WHY+="; no stored template: rebuilt from config.json"
 		_dz_action "x-ui.db xrayTemplateConfig: $DZ_XUI_BEFORE -> $DZ_XUI_AFTER (transactional; x-ui restarted only if running)"
 	else
@@ -1344,12 +1444,12 @@ _dz_switch_resolv() {
 _dz_apply_xui() {
 	[[ "$DZ_XUI" == patch ]] || return 0
 	local db=${XUI_DB:-/etc/x-ui/x-ui.db} out rc=0 cfg=${XRAY_CONFIG:-$XUI_HOME/bin/config.json}
-	out=$(run_to 60 python3 -I -c "$(_dz_py_xui)" "$db" apply "$DZ_STRATEGY" "$cfg" "$(_dz_xfb_list)" 2>&1) || rc=$?
+	out=$(run_to 60 python3 -I -c "$(_dz_py_xui)" "$db" apply "$DZ_STRATEGY" "$cfg" "$(_dz_xfb_list)" "$DZ_FREEDOM" "$DZ_FREEDOM_ORIG" 2>&1) || rc=$?
 	if ((rc != 0)) || [[ "$out" != *written=1* ]]; then
 		log_error "x-ui.db patch failed: $(awk -F= '$1 == "error" { print $2 }' <<<"$out")"
 		return 1
 	fi
-	log_ok "x-ui.db: xrayTemplateConfig dns -> 127.0.0.1:53${DZ_XUI_FB:+ (fallback $DZ_XUI_FB)} + $DZ_STRATEGY (one transaction)"
+	log_ok "x-ui.db: xrayTemplateConfig dns -> 127.0.0.1:53${DZ_XUI_FB:+ (fallback $DZ_XUI_FB)} + $DZ_STRATEGY, freedom $DZ_FREEDOM (one transaction)"
 	if ! qz_svc_active x-ui; then
 		log_info "x-ui is not running: config.json is regenerated at its next start"
 		return 0
@@ -1495,6 +1595,21 @@ _dz_dnsmasq_pid() {
 	echo "${p:-}"
 }
 
+# How often the running dnsmasq hit dns-forward-max in the last 10 min
+# (this process only: the instance before a restart had the old limit).
+# Empty = unknown (no journal).
+_dz_saturation() {
+	local pid
+	has_systemd || return 0
+	pid=$(_dz_dnsmasq_pid)
+	[[ -n "$pid" ]] || return 0
+	run_to 10 journalctl -q -o cat "_PID=$pid" --since "-10min" --no-pager 2>/dev/null |
+		grep -c 'Maximum number of concurrent DNS queries reached' || true
+}
+
+# _dz_conf_val KEY FILE -> the last active value of KEY in a dnsmasq file
+_dz_conf_val() { _dz_active "$2" | awk -F'\t' -v k="$1" '$2 == k { v = $3 } END { print v }'; }
+
 # SIGUSR1 -> parsed statistics (journal under systemd, log file otherwise)
 _dz_stats() {
 	local pid since off=0 raw
@@ -1622,13 +1737,21 @@ dns_verify() {
 	else
 		_dz_vrow "1st query (cache miss)" "-" "$r1" FAIL "upstream path broken (timeout/SERVFAIL)"
 	fi
-	if [[ "$rc2" == "$rc1" ]] && is_uint "$l1" && is_uint "$l2" && is_uint "$f2" && ((l2 > l1 && f2 == f1)) && fcmp "$ms2" "<=" 3; then
-		_dz_vrow "2nd query (cache hit)" "-" "${ms2} ms, from cache" OK "answered locally +$((l2 - l1)), forwarded +0"
-	elif [[ "$rc2" == "$rc1" && -z "$s2" ]] && is_num "$ms2" && fcmp "$ms2" "<=" 2; then
-		_dz_vrow "2nd query (cache hit)" "-" "${ms2} ms" OK "no stats available: judged by latency"
-	else
-		_dz_vrow "2nd query (cache hit)" "-" "${ms2:-$r2} ms" FAIL "the repeat was not answered from the cache"
+	# a busy exit adds its own queries between the dumps: one scheduling
+	# hiccup must not read as a miss, so a slow repeat is asked twice more
+	# (still cached) and the fastest answer counts
+	local rr rrc rms k
+	if [[ "$rc2" == "$rc1" ]] && is_num "$ms2" && fcmp "$ms2" ">" 3; then
+		for k in 1 2; do
+			rr=$(dz_query 127.0.0.1 "$nonce" 3)
+			read -r rrc rms _ <<<"$rr"
+			[[ "$rrc" == "$rc1" ]] && is_num "$rms" && fcmp "$rms" "<" "$ms2" && ms2=$rms
+		done
 	fi
+	local hv hstate hdet
+	hv=$(dz_hit_judge "$rc1" "$rc2" "$ms1" "$ms2" "$l1" "$l2" "$f1" "$f2")
+	IFS=$'\t' read -r hstate hdet <<<"$hv"
+	_dz_vrow "2nd query (cache hit)" "-" "${ms2:-$r2} ms$([[ "$hstate" == OK ]] && echo ", from cache")" "$hstate" "$hdet"
 
 	# effective cache size and upstream health from SIGUSR1
 	local cs
@@ -1688,16 +1811,24 @@ dns_verify() {
 	fi
 
 	# 3x-ui: the generated config.json must carry the template change
-	local db=${XUI_DB:-/etc/x-ui/x-ui.db} cfg=${XRAY_CONFIG:-${XUI_HOME:-/usr/local/x-ui}/bin/config.json} st strat xfb mkind
-	read -r mkind strat xfb <<<"$xui"
+	local db=${XUI_DB:-/etc/x-ui/x-ui.db} cfg=${XRAY_CONFIG:-${XUI_HOME:-/usr/local/x-ui}/bin/config.json} st strat xfb mkind fr fro
+	read -r mkind strat xfb fr fro <<<"$xui"
+	[[ "$xfb" == - ]] && xfb=""
+	[[ "$fro" == - ]] && fro=""
+	if [[ "$mkind" == managed && -z "$fr" ]]; then
+		# a v1.0.1 conf names no freedom target: judge the template by what
+		# this version would set, so the guardian undoes a forced UseIP there
+		if _dz_ipv6_egress; then fr=AsIs; else fr=UseIPv4; fi
+		fro=$(_dz_freedom_orig)
+	fi
 	case "$mkind" in
 	managed)
 		local out
-		out=$(run_to 30 python3 -I -c "$(_dz_py_xui)" "$db" check "$strat" "$cfg" "${xfb:-}" 2>/dev/null || true)
+		out=$(run_to 30 python3 -I -c "$(_dz_py_xui)" "$db" check "$strat" "$cfg" "${xfb:-}" "${fr:-}" "${fro:-}" 2>/dev/null || true)
 		if [[ "$out" != *changed=0* ]]; then
-			_dz_vrow "x-ui.db template" "${b_xui//_/ }" "$(awk -F= '$1 == "before" { print $2 }' <<<"$out")" FAIL "template no longer points at 127.0.0.1${xfb:+ + $xfb}"
+			_dz_vrow "x-ui.db template" "${b_xui//_/ }" "$(awk -F= '$1 == "before" { print $2 }' <<<"$out")" FAIL "template drifted from 127.0.0.1${xfb:+ + $xfb}, $strat, freedom ${fr:-AsIs}"
 		else
-			_dz_vrow "x-ui.db template" "${b_xui//_/ }" "127.0.0.1${xfb:+,$xfb} $strat" OK
+			_dz_vrow "x-ui.db template" "${b_xui//_/ }" "127.0.0.1${xfb:+,$xfb} $strat freedom:${fr:-AsIs}" OK
 		fi
 		st=$(_dz_cfg_state "$cfg")
 		if ! qz_svc_active x-ui; then
@@ -1711,22 +1842,30 @@ dns_verify() {
 	*) _dz_vrow "3x-ui DNS" "${b_xui//_/ }" "${xui:-?}" SKIP ;;
 	esac
 
-	# live traffic must move the counters (xray keeps its own cache: WARN only)
+	# live traffic must move the counters (xray keeps its own cache: WARN
+	# only): the SIGUSR1 deltas prove xray's lookups reach 127.0.0.1 and how
+	# many of them the cache answers
 	local xe=0
 	if have ss; then
 		xe=$(run_to 10 ss -H -tnp state established 2>/dev/null | grep -c '"xray' || true)
 	fi
 	if is_uint "$xe" && ((xe > 0)) && [[ -n "$s2" ]]; then
-		local s3 q1 q2
+		local s3 lv
 		sleep 4
 		s3=$(_dz_stats || true)
-		q1=$(($(dz_stat forwarded "$s2") + $(dz_stat local "$s2")))
-		q2=$(($(dz_stat forwarded "$s3") + $(dz_stat local "$s3")))
-		if ((q2 > q1)); then
-			_dz_vrow "live DNS traffic" "-" "+$((q2 - q1)) queries / 5 s" OK "$xe xray connections"
-		else
-			_dz_vrow "live DNS traffic" "-" "no new queries / 5 s" WARN "$xe xray connections, answers still in xray's cache"
-		fi
+		lv=$(dz_live_judge "$(dz_stat local "$s2")" "$(dz_stat forwarded "$s2")" \
+			"$(dz_stat local "$s3")" "$(dz_stat forwarded "$s3")")
+		IFS=$'\t' read -r hstate hv hdet <<<"$lv"
+		_dz_vrow "live DNS traffic" "-" "$hv" "$hstate" "$xe xray connections${hdet:+, $hdet}"
+	fi
+	# past dns-forward-max concurrent forwards dnsmasq drops queries: the
+	# clients' "Real Delay" probes are the first to time out
+	local sat
+	sat=$(_dz_saturation)
+	if is_uint "$sat" && ((sat > 0)); then
+		_dz_vrow "forward saturation" "-" "$sat x in 10 min" WARN "\"Maximum number of concurrent DNS queries reached\": upstreams too slow for dns-forward-max=$DZ_FWD_MAX"
+	elif is_uint "$sat"; then
+		_dz_vrow "forward saturation" "-" "none in 10 min" OK "dns-forward-max=$(_dz_conf_val dns-forward-max "$conf")"
 	fi
 
 	printf '\n'

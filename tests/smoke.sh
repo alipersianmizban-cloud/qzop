@@ -425,6 +425,7 @@ token = "smoke-s3cr#t"   # must survive the edit
 
 [tun]
 encapsulation = "ipx"
+auto_tuning = true         # BALANCED profile: rewrites rmem/wmem_max at every start
 name = "backhaulye"        # dynamic tunnel interface name
 local_addr = "10.77.0.1/30"
 remote_addr = "10.77.0.2/30"
@@ -481,8 +482,23 @@ EOF
 	must "tunnels auto-rollback: drop-ins removed" bash -c "[ -z \"\$(find $BHU -path '*backhaul-qz*.service.d/99-qzop.conf')\" ]"
 	must "tunnels auto-rollback: unit active" systemctl is-active --quiet backhaul-qzlive.service
 
+	# Backhaul_Premium auto_tuning vs qzop's kernel file (v1.0.2): a tuned
+	# host's rmem/wmem_max must be back right after qzop restarts the tunnel
+	qzk_made=0
+	if [[ ! -e /etc/sysctl.d/99-qzop-net.conf && -w /proc/sys/net/core/rmem_max ]]; then
+		rmem0=$(cat /proc/sys/net/core/rmem_max) wmem0=$(cat /proc/sys/net/core/wmem_max)
+		printf '# qzop smoke stand-in for --tune-kernel\nnet.core.rmem_max = 33554432\nnet.core.wmem_max = 33554432\n' >/etc/sysctl.d/99-qzop-net.conf
+		qzk_made=1
+	fi
 	"$QZ" --tune-tunnels --yes --clean-idle-tunnels >"$T0.out" 2>&1 || bad "tunnels apply failed: $(grep -E 'FAIL|ERROR' "$T0.out" | head -8)"
 	snapt=$(grep -o 'qzop --rollback [0-9-]*' "$T0.out" | tail -n1 | awk '{print $3}')
+	if ((qzk_made)); then
+		must "auto_tuning: the fake Backhaul_Premium applied BALANCED on restart" bash -c "journalctl -u backhaul-qzlive.service --no-pager -o cat | grep -q 'Applying kernel tuning profile: BALANCED'"
+		must "auto_tuning: overwritten keys logged, 99-qzop-net.conf re-applied" bash -c "grep -q 'backhaul-qzlive.service changed kernel settings qzop measured: net.core.rmem_max(268435456->33554432)' '$T0.out'"
+		must "auto_tuning: rmem/wmem_max back on qzop's values after the restart" bash -c "[ \"\$(cat /proc/sys/net/core/rmem_max)\" == 33554432 ] && [ \"\$(cat /proc/sys/net/core/wmem_max)\" == 33554432 ]"
+		rm -f /etc/sysctl.d/99-qzop-net.conf
+		sysctl -q -w "net.core.rmem_max=$rmem0" "net.core.wmem_max=$wmem0" >/dev/null 2>&1 || true
+	fi
 	must "tunnels apply + closed-loop verify" grep -q 'tunnel verify: units, interfaces, mtu and limits in effect' "$T0.out"
 	must "restart gate: journal clean, traffic seen" grep -q 'journal clean, traffic flowing' "$T0.out"
 	must "TOML: [tun] mtu = 1420, comment kept" grep -qx 'mtu = 1420  # hand-sized' "$BHD/live.toml"
@@ -509,12 +525,26 @@ EOF
 	if command -v nft >/dev/null && nft list tables >/dev/null 2>&1; then
 		"$QZ" --tune-tunnels --yes --mtu-margin 0 --mss-clamp >"$T0.out" 2>&1 || bad "mss clamp apply failed: $(grep -E 'FAIL|ERROR' "$T0.out" | head -8)"
 		snapm=$(grep -o 'qzop --rollback [0-9-]*' "$T0.out" | tail -n1 | awk '{print $3}')
-		must "mss clamp: table inet qzop_mss clamps backhaulye to the route MTU" bash -c "nft list table inet qzop_mss | grep -q 'oifname \"backhaulye\".*maxseg size set rt mtu'"
+		must "mss clamp: table inet qzop_mss clamps backhaulye to mtu 1360 - 40" bash -c "nft list table inet qzop_mss | grep -q 'oifname \"backhaulye\" meta nfproto ipv4 .*maxseg size set 1320'"
 		must "mss clamp: qzop-mss.service enabled (survives reboot)" systemctl is-enabled --quiet qzop-mss.service
 		must "mss clamp: tunnels verify checks the live table" bash -c "'$QZ' --tune-tunnels --verify 2>&1 | grep -q 'MSS clamp backhaulye'"
 		"$QZ" --rollback "$snapm" --yes >"$T0.out" 2>&1 || bad "mss rollback failed: $(tail -8 "$T0.out")"
 		must "mss rollback: table, unit and file gone" bash -c "! nft list table inet qzop_mss >/dev/null 2>&1 && [ ! -e /etc/qzop/qzop-mss.nft ] && [ ! -e /etc/systemd/system/qzop-mss.service ]"
 		must "mss rollback: tunnel untouched (mtu 1360)" wait_mtu backhaulye 1360
+		# net01 (v1.0.2): TUN mtu below 1500 behind a 1500 underlay (PMTU
+		# 1500, client ports DNAT'd into the tunnel) must be clamped too:
+		# MSS = tun mtu - 40, not "nothing to clamp"
+		ip netns exec qzpeer ip link set qzv1 mtu 1500
+		ip link set qzv0 mtu 1500
+		"$QZ" --tune-tunnels --yes --no-mtu --mss-clamp >"$T0.out" 2>&1 || bad "mss clamp (PMTU 1500) failed: $(grep -E 'FAIL|ERROR' "$T0.out" | head -8)"
+		snapm=$(grep -o 'qzop --rollback [0-9-]*' "$T0.out" | tail -n1 | awk '{print $3}')
+		must "mss clamp, PMTU 1500 + TUN mtu 1360: not skipped" bash -c "! grep -q 'nothing to clamp' '$T0.out'"
+		must "mss clamp, PMTU 1500 + TUN mtu 1360: IPv4 MSS 1320, IPv6 1300" bash -c "nft list table inet qzop_mss | grep -q 'oifname \"backhaulye\" meta nfproto ipv4 .*maxseg size set 1320' && nft list table inet qzop_mss | grep -q 'iifname \"backhaulye\" meta nfproto ipv6 .*maxseg size set 1300'"
+		must "mss clamp, PMTU 1500: verify reports the explicit MSS" bash -c "'$QZ' --tune-tunnels --verify 2>&1 | grep -q 'MSS clamp backhaulye.*MSS 1320'"
+		"$QZ" --rollback "$snapm" --yes >"$T0.out" 2>&1 || bad "mss rollback (PMTU 1500) failed: $(tail -8 "$T0.out")"
+		must "mss rollback (PMTU 1500): table gone, mtu 1360 kept" bash -c "! nft list table inet qzop_mss >/dev/null 2>&1 && [ \"\$(cat /sys/class/net/backhaulye/mtu)\" == 1360 ]"
+		ip netns exec qzpeer ip link set qzv1 mtu 1400
+		ip link set qzv0 mtu 1400
 	else
 		printf 'SKIP --mss-clamp smoke: nft not available\n'
 	fi

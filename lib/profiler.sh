@@ -1869,12 +1869,12 @@ section_xui() {
 	[[ "$dns" == no ]] && st=WARN
 	rpt_kv "xray dns block" "${dns:-?}${dns:+ $(m_get xray/dns_servers)}" "$st"
 	st=OK
-	if [[ "$fs" == AsIs || "$fs" == "" ]]; then
+	# AsIs resolves through the OS resolver: fine once that is a local cache.
+	# Without a dns block every dial waits on the upstream resolver.
+	if [[ ("$fs" == AsIs || "$fs" == "") && "$dns" == no ]]; then
 		st=WARN
-		if [[ "$dns" == no ]]; then
-			finding dns 3 WARN "xray freedom=AsIs and no dns block" \
-				"Each outbound resolves via system resolver (+ IPv6 attempts): xray dns + UseIPv4 + local cache - Phase 3" "3"
-		fi
+		finding dns 3 WARN "xray freedom=AsIs and no dns block" \
+			"Each outbound dial waits on the system resolver: local dnsmasq cache + xray dns -> 127.0.0.1 (UseIPv4 on IPv4-only hosts) - Phase 3" "3"
 	fi
 	rpt_kv "freedom domainStrategy" "${fs:-?}" "$st"
 	rpt_kv "routing domainStrategy" "$(m_get xray/routing_strategy)"

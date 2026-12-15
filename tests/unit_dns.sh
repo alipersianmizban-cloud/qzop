@@ -336,7 +336,7 @@ out=$(xui "$DB" check UseIPv4 "$CFG")
 eq "xui check: change needed" "$(awk -F= '$1 == "changed" { print $2 }' <<<"$out")" 1
 eq "xui check: no domain rules" "$(awk -F= '$1 == "domain_rules" { print $2 }' <<<"$out")" 0
 eq "xui check: hosts counted" "$(awk -F= '$1 == "hosts" { print $2 }' <<<"$out")" 2
-out=$(xui "$DB" apply UseIPv4 "$CFG")
+out=$(xui "$DB" apply UseIPv4 "$CFG" "" UseIPv4)
 yes_ "xui apply writes" grep -q 'written=1' <<<"$out"
 eq "dns: cache server first" "$(tplget 't["dns"]["servers"][0]')" '{"address": "127.0.0.1", "port": 53}'
 eq "dns: split-DNS rule + fakedns kept, 'localhost' replaced" "$(tplget 'len(t["dns"]["servers"])')" 3
@@ -373,7 +373,7 @@ eq "fallback list: poisoned picks never become xray's fallback" "$(_dz_xfb_list)
 DZ_NO_XFB=1
 eq "fallback list: --no-xui-fallback" "$(_dz_xfb_list)" ""
 DZ_NO_XFB=0 DZ_PICKS=() DZ_VERDICT=()
-eq "x-ui meta carries the fallback" "$(DZ_XUI=ok DZ_STRATEGY=UseIP DZ_XUI_FB=1.1.1.1 _dz_xui_meta)" "managed UseIP 1.1.1.1"
+eq "x-ui meta carries the fallback" "$(DZ_XUI=ok DZ_STRATEGY=UseIP DZ_XUI_FB=1.1.1.1 _dz_xui_meta)" "managed UseIP 1.1.1.1 AsIs -"
 
 # missing template -> rebuilt from config.json minus the DB's own inbounds
 python3 -I -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute("DELETE FROM settings WHERE key=?", ("xrayTemplateConfig",)); c.commit()' "$DB"
@@ -404,7 +404,127 @@ eq "iran relay with domain-based routing: patched" "$DZ_XUI" patch
 DZ_IRAN=0 DZ_NO_XUI=1
 _dz_plan_xui
 eq "--no-xui" "$DZ_XUI" skipped
-eq "x-ui meta for verify" "$(DZ_XUI=patch DZ_STRATEGY=UseIPv4 _dz_xui_meta)" "managed UseIPv4"
+eq "x-ui meta for verify" "$(DZ_XUI=patch DZ_STRATEGY=UseIPv4 DZ_FREEDOM=UseIPv4 _dz_xui_meta)" "managed UseIPv4 - UseIPv4 -"
+
+# --- v1.0.2: freedom outbounds are never forced to UseIP --------------------
+# (NET01: v1.0.1's AsIs -> UseIP made xray resolve A+AAAA before every dial
+# and V2Box / v2rayNG "Real Delay" timed out on a 4,700-socket exit)
+FDB=$T/freedom.db
+mkfdb() { # FREEDOM_DOMAINSTRATEGY ("" = key absent)
+	python3 -I - "$FDB" "$1" <<'PY'
+import json, sqlite3, sys
+db, fs = sys.argv[1:3]
+st = {"noises": []}
+if fs:
+    st["domainStrategy"] = fs
+tpl = {"outbounds": [{"tag": "direct", "protocol": "freedom", "settings": st},
+                     {"tag": "blocked", "protocol": "blackhole", "settings": {}}],
+       "routing": {"rules": []}}
+c = sqlite3.connect(db)
+c.execute("DROP TABLE IF EXISTS settings")
+c.execute("CREATE TABLE settings (id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT, value TEXT)")
+c.execute("INSERT INTO settings (key, value) VALUES ('xrayTemplateConfig', ?)", (json.dumps(tpl),))
+c.commit()
+PY
+}
+fget() { DB=$FDB tplget "$1"; }
+mkfdb AsIs
+xui "$FDB" apply UseIP "$CFG" "" AsIs "" >/dev/null
+eq "IPv6 egress: freedom AsIs kept (never UseIP)" "$(fget 't["outbounds"][0]["settings"]["domainStrategy"]')" '"AsIs"'
+eq "IPv6 egress: dns.queryStrategy still UseIP" "$(fget 't["dns"]["queryStrategy"]')" '"UseIP"'
+mkfdb ""
+xui "$FDB" apply UseIP "$CFG" "" AsIs "" >/dev/null
+eq "IPv6 egress: unset freedom stays unset" "$(fget '"domainStrategy" in t["outbounds"][0]["settings"]')" false
+mkfdb AsIs
+xui "$FDB" apply UseIPv4 "$CFG" "" UseIPv4 "" >/dev/null
+eq "IPv4-only: freedom AsIs -> UseIPv4" "$(fget 't["outbounds"][0]["settings"]["domainStrategy"]')" '"UseIPv4"'
+mkfdb ""
+xui "$FDB" apply UseIPv4 "$CFG" "" UseIPv4 "" >/dev/null
+eq "IPv4-only: unset freedom -> UseIPv4" "$(fget 't["outbounds"][0]["settings"]["domainStrategy"]')" '"UseIPv4"'
+mkfdb UseIP
+xui "$FDB" apply UseIP "$CFG" "" AsIs AsIs >/dev/null
+eq "v1.0.1 UseIP over a recorded AsIs: reverted to AsIs" "$(fget 't["outbounds"][0]["settings"]["domainStrategy"]')" '"AsIs"'
+mkfdb UseIP
+xui "$FDB" apply UseIPv4 "$CFG" "" UseIPv4 AsIs >/dev/null
+eq "v1.0.1 UseIP over a recorded AsIs, IPv4-only: -> UseIPv4" "$(fget 't["outbounds"][0]["settings"]["domainStrategy"]')" '"UseIPv4"'
+mkfdb UseIP
+out=$(xui "$FDB" apply UseIP "$CFG" "" AsIs "")
+eq "admin's own UseIP (no qzop record) kept" "$(fget 't["outbounds"][0]["settings"]["domainStrategy"]')" '"UseIP"'
+mkfdb UseIP
+xui "$FDB" apply UseIP "$CFG" "" AsIs "UseIP" >/dev/null
+eq "admin's UseIP recorded before qzop: kept" "$(fget 't["outbounds"][0]["settings"]["domainStrategy"]')" '"UseIP"'
+mkfdb UseIPv6
+xui "$FDB" apply UseIPv4 "$CFG" "" UseIPv4 AsIs >/dev/null
+eq "explicit UseIPv6 never touched" "$(fget 't["outbounds"][0]["settings"]["domainStrategy"]')" '"UseIPv6"'
+mkfdb AsIs
+xui "$FDB" apply UseIP "$CFG" "" AsIs "" >/dev/null
+out=$(xui "$FDB" check UseIP "$CFG" "" AsIs "")
+eq "freedom AsIs: idempotent (no x-ui restart on re-run)" "$(awk -F= '$1 == "changed" { print $2 }' <<<"$out")" 0
+eq "freedom AsIs: other freedom settings kept" "$(fget 't["outbounds"][0]["settings"]["noises"]')" '[]'
+out=$(xui "$FDB" check UseIP "$CFG")
+eq "old 4-arg call (v1.0.1 meta in verify): freedom defaults to AsIs" "$(awk -F= '$1 == "changed" { print $2 }' <<<"$out")" 0
+
+# the plan: IPv6 egress decides freedom, the conf's qzop-before records ORIG
+DZR=$T/dzroot
+mkdir -p "$DZR/etc/dnsmasq.d"
+QZOP_DZ_ROOT=$DZR
+eq "freedom orig: no conf yet" "$(_dz_freedom_orig)" ""
+printf '# qzop-before: dns_ms=12 cache=none upstreams=1.1.1.1 xui=none_-_freedom:AsIs\n' >"$DZR$DZ_F_CONF"
+eq "freedom orig: from qzop-before" "$(_dz_freedom_orig)" AsIs
+printf '# qzop-before: dns_ms=12 cache=none upstreams=1.1.1.1 xui=none_-_freedom:AsIs,UseIPv6\n' >"$DZR$DZ_F_CONF"
+eq "freedom orig: several freedom outbounds" "$(_dz_freedom_orig)" AsIs,UseIPv6
+printf '# qzop-before: dns_ms=12 cache=none upstreams=1.1.1.1 xui=?\n' >"$DZR$DZ_F_CONF"
+eq "freedom orig: unknown" "$(_dz_freedom_orig)" ""
+printf '# qzop-before: dns_ms=12 cache=none upstreams=1.1.1.1 xui=none_-_freedom:AsIs\n' >"$DZR$DZ_F_CONF"
+mkfdb UseIP
+XUI_DB=$FDB XRAY_CONFIG=$CFG DZ_STRATEGY_OPT="" DZ_NO_XUI=0 DZ_IRAN=0 DZ_FORCE_XUI=0 DZ_NO_XFB=1
+_dz_ipv6_egress() { return 0; }
+_dz_plan_xui
+eq "plan, IPv6 egress: queryStrategy UseIP" "$DZ_STRATEGY" UseIP
+eq "plan, IPv6 egress: freedom AsIs" "$DZ_FREEDOM" AsIs
+eq "plan: orig read from the conf" "$DZ_FREEDOM_ORIG" AsIs
+eq "plan: v1.0.1's UseIP is a change" "$DZ_XUI" patch
+eq "plan: the action names the revert" "$(awk -F= '$1 == "after" { print $2 }' <<<"$(xui "$FDB" check UseIP "$CFG" "" AsIs AsIs)")" "127.0.0.1 UseIP freedom:AsIs"
+_dz_ipv6_egress() { return 1; }
+_dz_plan_xui
+eq "plan, IPv4-only: queryStrategy UseIPv4" "$DZ_STRATEGY" UseIPv4
+eq "plan, IPv4-only: freedom UseIPv4" "$DZ_FREEDOM" UseIPv4
+eq "x-ui meta v1.0.2: strategy fallback freedom orig" "$(DZ_XUI=patch DZ_STRATEGY=UseIP DZ_XUI_FB=1.1.1.1 DZ_FREEDOM=AsIs DZ_FREEDOM_ORIG=AsIs _dz_xui_meta)" "managed UseIP 1.1.1.1 AsIs AsIs"
+eq "x-ui meta v1.0.2: empty fields are '-'" "$(DZ_XUI=ok DZ_STRATEGY=UseIPv4 DZ_XUI_FB="" DZ_FREEDOM=UseIPv4 DZ_FREEDOM_ORIG="" _dz_xui_meta)" "managed UseIPv4 - UseIPv4 -"
+unset -f _dz_ipv6_egress
+QZOP_DZ_ROOT="" DZ_NO_XFB=0
+
+# --- v1.0.2: dnsmasq sized for busy exits ------------------------------------
+DZ_PICKS=(1.1.1.1 8.8.8.8) DZ_CACHE=25000 DZ_WHY=test DZ_IRAN=0 DZ_ROLE=kharej DZ_XUI=absent
+QZOP_DZ_ROOT=$T/none
+conf=$(_dz_render_conf)
+QZOP_DZ_ROOT=""
+eq "conf: dns-forward-max=4096" "$(grep -c '^dns-forward-max=4096$' <<<"$conf")" 1
+eq "conf: min-cache-ttl=60" "$(grep -c '^min-cache-ttl=60$' <<<"$conf")" 1
+eq "conf: neg-ttl=30" "$(grep -c '^neg-ttl=30$' <<<"$conf")" 1
+eq "conf: cache-size kept" "$(grep -c '^cache-size=25000$' <<<"$conf")" 1
+printf '%s\n' "$conf" >"$T/q.conf"
+eq "conf value reader" "$(_dz_conf_val dns-forward-max "$T/q.conf")" 4096
+DZ_PICKS=()
+
+# --- v1.0.2: cache-hit judgement on busy nodes ------------------------------
+judge() { dz_hit_judge "$@" | cut -f1; }
+eq "hit: idle node, forwarded +0" "$(judge 3 3 41.2 0.4 100 101 50 50)" OK
+eq "hit: busy node, live traffic moved 'forwarded' (NET01)" "$(judge 3 3 38.0 0.6 90000 90214 41000 41187)" OK
+yes_ "hit: busy detail names the live traffic" grep -q 'forwarded +187 by live traffic' <<<"$(dz_hit_judge 3 3 38.0 0.6 90000 90214 41000 41187)"
+eq "hit: busy + slow repeat = forwarded" "$(judge 3 3 38.0 21.5 90000 90214 41000 41188)" FAIL
+eq "hit: nothing answered locally" "$(judge 0 0 30 0.5 100 100 50 51)" FAIL
+eq "hit: rcode changed" "$(judge 3 2 30 0.5 100 101 50 50)" FAIL
+eq "hit: timeout on the repeat" "$(judge 3 timeout 30 "" 100 101 50 50)" FAIL
+eq "hit: no stats, fast" "$(judge 0 0 30 0.8 "" "" "" "")" OK
+eq "hit: no stats, slow" "$(judge 0 0 30 9.0 "" "" "" "")" FAIL
+live() { dz_live_judge "$@"; }
+eq "live: cached share" "$(live 1000 500 1180 520 | cut -f2)" "+200 q / 5 s, 90% cached"
+eq "live: OK when xray queries arrive" "$(live 1000 500 1180 520 | cut -f1)" OK
+eq "live: no queries -> WARN" "$(live 1000 500 1000 500 | cut -f1)" WARN
+eq "live: since-start share" "$(live 1000 500 1180 520 | cut -f3)" "local +180, forwarded +20; since start 69% cached"
+eq "live: dnsmasq restarted in between" "$(live 1000 500 10 5 | cut -f1)" OK
+eq "live: no stats" "$(live "" 500 10 5 | cut -f1)" WARN
 
 printf '\ndns unit tests: %d passed, %d failed\n' "$pass" "$fail"
 ((fail == 0))

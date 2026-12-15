@@ -776,6 +776,8 @@ _gd_tunnel_restart() { # UNIT IFACE -> rc 0 healthy
 		[[ "$(run_to 5 systemctl show -p SubState --value "$u" 2>/dev/null)" == running ]] && break
 		sleep 1
 	done
+	# Backhaul_Premium auto_tuning rewrites the kernel sysctls at every start
+	qz_sysctl_reassert "$u" >>"$(gd_runlog_file)" 2>&1
 	pid=$(run_to 5 systemctl show -p MainPID --value "$u" 2>/dev/null || echo 0)
 	[[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
 	if [[ -n "$ifc" && -e "/sys/class/net/$ifc" ]]; then
@@ -784,6 +786,7 @@ _gd_tunnel_restart() { # UNIT IFACE -> rc 0 healthy
 	fi
 	sleep 3
 	p2=$(run_to 5 systemctl show -p MainPID --value "$u" 2>/dev/null || echo 0)
+	qz_sysctl_reassert "$u" >>"$(gd_runlog_file)" 2>&1
 	[[ "$p2" == "$pid" ]] && qz_svc_active "$u" || return 1
 	if [[ -n "$ifc" && -e "/sys/class/net/$ifc" ]]; then
 		d1=$(read_first_line "/sys/class/net/$ifc/statistics/tx_dropped" 2>/dev/null || echo 0)
