@@ -26,9 +26,13 @@
 #     formatting are preserved, the write is atomic (same-dir rename)
 #   * only units whose config changed are restarted, one at a time, idle ones
 #     first and the busiest LIVE tunnel last; each restart is gated on: unit
-#     active, interface UP with the new MTU and its old txqueuelen, traffic
-#     flowing again (LIVE tunnels). A failed gate puts that TOML back and
-#     restarts the unit before the runner's full rollback runs
+#     active and its new pid stable, interface UP with the new MTU and its old
+#     txqueuelen, zero fatal journal lines since the restart. Traffic coming
+#     back is logged as evidence; a quiet window is accepted (never a rollback
+#     reason on its own). A failed gate puts that TOML back and restarts the
+#     unit before the runner's full rollback runs
+#   * the `mtu` key is found in [tun] (Backhaul_Premium spoof configs) or in
+#     [server]/[client]; the one whose value matches the live device wins
 #   * drop-in changes never restart a tunnel (daemon-reload + prlimit)
 #   * TCPMSS clamping is checked and suggested, never written: qzop does not
 #     touch firewall rules
@@ -55,6 +59,7 @@ BT_MTU_CEIL=9000
 BT_HEALTH_WAIT=30  # s: unit active + interface back with the new MTU
 BT_TRAFFIC_WAIT=20 # s: a LIVE tunnel must carry packets again
 BT_IDLE_SAMPLE=5   # s: confirmation window before offering a disable
+BT_SETTLE=3        # s: the restarted process must stay up (same pid) this long
 BT_IDLE_RSS_KB=204800
 
 bt_path() { printf '%s%s\n' "$QZOP_BT_ROOT" "$1"; }
@@ -129,6 +134,27 @@ bt_toml_set_mtu() {
 		print line
 	}
 	END { exit (done ? 0 : 1) }' "$1"
+}
+
+# bt_mtu_section FILE MODE [IFACE_MTU] -> "SECTION VALUE" of the `mtu` key that
+# sizes the tunnel device. Backhaul_Premium keeps it in [tun]
+# (spoof-backhaul-*.toml); other builds in [server]/[client]. When both carry
+# one, the value that matches the live interface wins (that is the key the
+# binary applied), else [tun]. Nothing printed (rc 1) when neither has it.
+bt_mtu_section() {
+	local f=$1 mode=$2 ifm=${3:-} sec v first=""
+	for sec in tun "$mode"; do
+		[[ -n "$sec" ]] || continue
+		v=$(bt_toml_get "$f" "$sec" mtu)
+		is_uint "$v" || continue
+		if [[ -n "$ifm" && "$v" == "$ifm" ]]; then
+			printf '%s %s\n' "$sec" "$v"
+			return 0
+		fi
+		[[ -n "$first" ]] || first="$sec $v"
+	done
+	[[ -n "$first" ]] || return 1
+	printf '%s\n' "$first"
 }
 
 # bt_toml_get FILE SECTION KEY -> value of an uncommented key in [SECTION]
@@ -301,9 +327,12 @@ _bt_cpu_pct() {
 # ===========================================================================
 declare -gA BT_CLASS=() BT_OVH=() BT_PEER=() BT_PMTU=() BT_CUR=() BT_IFMTU=() BT_NEW=() BT_ACT=()
 declare -gA BT_WHY=() BT_IF=() BT_TXQ=() BT_VERD=() BT_BPS=() BT_SEC=() BT_CFGR=() BT_DROP=()
-declare -gA BT_IDLE_WHY=() BT_PMTU_CACHE=() BT_NOFILE_BEFORE=()
+declare -gA BT_IDLE_WHY=() BT_PMTU_CACHE=() BT_NOFILE_BEFORE=() BT_MSEC=()
 declare -ga BT_LIST=() BT_RESTART=() BT_IDLE=() BT_DROPINS=() BT_NOTES=() BT_ACTIONS_L=() BT_LIVE_PIDS=()
-BT_PLANNED=0 BT_CLEAN=0 BT_ASK=0 BT_MARGIN=0 BT_NO_MTU=0 BT_ONLY="" BT_WINDOW=2
+# Default headroom below PMTU - encapsulation: end users behind PPPoE (8 B) or
+# mobile carriers (GTP/IPsec) see smaller paths than the relay measures.
+BT_MARGIN_DEFAULT=40
+BT_PLANNED=0 BT_CLEAN=0 BT_ASK=0 BT_MARGIN=$BT_MARGIN_DEFAULT BT_NO_MTU=0 BT_ONLY="" BT_WINDOW=2
 
 backhaul_usage() {
 	cat <<EOF
@@ -315,7 +344,8 @@ qzop --tune-tunnels [--dry-run | --verify] [--yes] [options]
   --yes                  do not ask for confirmation (never implies a disable)
   --clean-idle-tunnels   disable --now tunnels confirmed IDLE-BURNING
                          (otherwise: asked one by one on a terminal, or only listed)
-  --mtu-margin N         keep N extra bytes below PMTU-overhead (0..200, default 0)
+  --mtu-margin N         keep N extra bytes below PMTU-overhead (0..200, default
+                         $BT_MARGIN_DEFAULT: room for PPPoE/mobile end users; 0 = exact)
   --no-mtu               leave every mtu as it is (drop-ins / idle check only)
   --only UNIT            act on one tunnel unit only
   --window N             audit window in seconds (1..10, default $BT_WINDOW)
@@ -361,7 +391,7 @@ _bt_args() {
 _bt_reset() {
 	BT_CLASS=() BT_OVH=() BT_PEER=() BT_PMTU=() BT_CUR=() BT_IFMTU=() BT_NEW=() BT_ACT=()
 	BT_WHY=() BT_IF=() BT_TXQ=() BT_VERD=() BT_BPS=() BT_SEC=() BT_CFGR=() BT_DROP=()
-	BT_IDLE_WHY=() BT_PMTU_CACHE=() BT_NOFILE_BEFORE=()
+	BT_IDLE_WHY=() BT_PMTU_CACHE=() BT_NOFILE_BEFORE=() BT_MSEC=()
 	BT_LIST=() BT_RESTART=() BT_IDLE=() BT_DROPINS=() BT_NOTES=() BT_ACTIONS_L=() BT_LIVE_PIDS=()
 	BT_ASK=0
 	return 0
@@ -403,9 +433,12 @@ _bt_plan_tunnel() {
 	fi
 	BT_CFGR[$id]=""
 	[[ -n "$cfg" ]] && BT_CFGR[$id]=$(readlink -f -- "$cfg" 2>/dev/null || echo "$cfg")
-	BT_CUR[$id]=""
+	BT_CUR[$id]="" BT_MSEC[$id]=""
 	if [[ "${BH[$id/config_state]:-}" == ok && "$mode" =~ ^(server|client)$ ]]; then
-		BT_CUR[$id]=$(bt_toml_get "$cfg" "$mode" mtu)
+		local ms="" msec="" mval=""
+		ms=$(bt_mtu_section "$cfg" "$mode" "${BT_IFMTU[$id]:-}" || true)
+		[[ -n "$ms" ]] && read -r msec mval <<<"$ms"
+		BT_MSEC[$id]=$msec BT_CUR[$id]=$mval
 	fi
 	BT_ACT[$id]=skip BT_NEW[$id]=${BT_CUR[$id]:--} BT_PMTU[$id]="-"
 
@@ -453,7 +486,7 @@ _bt_plan_tunnel() {
 		return 0
 	fi
 	if [[ -z "${BT_CUR[$id]}" ]]; then
-		BT_WHY[$id]="no 'mtu' key in [$mode]: the binary's default is in use; qzop only edits an existing key"
+		BT_WHY[$id]="no 'mtu' key in [tun] or [$mode]: the binary's default is in use; qzop only edits an existing key"
 		return 0
 	fi
 	if [[ -z "$iface" ]]; then
@@ -504,10 +537,10 @@ _bt_plan_tunnel() {
 		# the edit must be exactly one line, or it is not done at all
 		local tmp d
 		tmp=$(mktemp)
-		if bt_toml_set_mtu "${BT_CFGR[$id]}" "$mode" "$new" >"$tmp" && d=$(bt_diff_lines "${BT_CFGR[$id]}" "$tmp") && [[ "$d" == 1 ]]; then
+		if bt_toml_set_mtu "${BT_CFGR[$id]}" "${BT_MSEC[$id]}" "$new" >"$tmp" && d=$(bt_diff_lines "${BT_CFGR[$id]}" "$tmp") && [[ "$d" == 1 ]]; then
 			BT_ACT[$id]=$act
 			BT_RESTART+=("$id")
-			_bt_action "$unit: mtu ${BT_CUR[$id]} -> $new in ${BT_CFGR[$id]} [$mode] (1 line), restart, gate on $iface"
+			_bt_action "$unit: mtu ${BT_CUR[$id]} -> $new in ${BT_CFGR[$id]} [${BT_MSEC[$id]}] (1 line), restart, gate on $iface"
 		else
 			BT_WHY[$id]="could not edit exactly one 'mtu' line in ${BT_CFGR[$id]}: left alone"
 		fi
@@ -745,7 +778,7 @@ _bt_atomic_replace() { # FILE NEWCONTENT_FILE
 _bt_patch_mtu() { # ID
 	local id=$1 f=${BT_CFGR[$1]} tmp d
 	tmp=$(mktemp)
-	if ! bt_toml_set_mtu "$f" "${BT_SEC[$id]}" "${BT_NEW[$id]}" >"$tmp"; then
+	if ! bt_toml_set_mtu "$f" "${BT_MSEC[$id]:-${BT_SEC[$id]}}" "${BT_NEW[$id]}" >"$tmp"; then
 		rm -f -- "$tmp"
 		log_error "$f: 'mtu' line vanished since the plan"
 		return 1
@@ -802,6 +835,22 @@ _bt_wait_traffic() { # IFACE
 	return 1
 }
 
+# bt_fatal_count <<< "journal lines" -> number of lines that mean the tunnel
+# process is broken (not the routine "dial failed, retrying" of a client
+# whose peer restarts at the same moment)
+bt_fatal_count() {
+	grep -ciE '(^|[^[:alnum:]_])(panic|fatal|segfault|segmentation fault|core dumped|sigsegv)([^[:alnum:]_]|$)|address already in use|bind: permission denied|too many open files|cannot allocate memory|invalid (config|toml)|toml: ' || true
+}
+
+# Fatal journal lines of UNIT since EPOCH (0 without systemd/journal)
+_bt_journal_fatal() { # UNIT EPOCH
+	if ! has_systemd || ! have journalctl; then
+		echo 0
+		return 0
+	fi
+	run_to 10 journalctl -q -u "$1" --since "@$2" -o cat --no-pager 2>/dev/null | bt_fatal_count
+}
+
 # Put one tunnel back right away (its TOML from the snapshot + restart), so a
 # failed gate never leaves it down while the runner's rollback is prepared.
 _bt_revert_one() { # ID
@@ -821,9 +870,10 @@ _bt_revert_one() { # ID
 }
 
 _bt_restart_one() { # ID
-	local id=$1 u=${BH[$1/unit]} ifc=${BT_IF[$1]} oldpid newif txq tr
+	local id=$1 u=${BH[$1/unit]} ifc=${BT_IF[$1]} oldpid newif txq tr t0 pid nf
 	oldpid=$(_bt_unit_pid "$u")
 	txq=$(_bt_if_txq "$ifc")
+	t0=$(date +%s)
 	log_info "restarting $u (${BT_VERD[$id]:-?}, mtu ${BT_CUR[$id]} -> ${BT_NEW[$id]}) ..."
 	if ! qz_svc restart "$u"; then
 		log_error "$u: restart failed"
@@ -841,14 +891,40 @@ _bt_restart_one() { # ID
 			log_ok "$newif: txqueuelen $txq restored"
 		fi
 	fi
+	if is_uint "$txq" && is_uint "$(_bt_if_txq "$newif")" && (($(_bt_if_txq "$newif") < txq)); then
+		log_error "$u: $newif txqueuelen $(_bt_if_txq "$newif") < $txq and could not be restored"
+		return 1
+	fi
+	pid=$(_bt_unit_pid "$u")
+	# Health gate = the process stays up on the new config, the device keeps
+	# the new MTU, and the journal shows no fatal error. User traffic is
+	# evidence when it comes back, but a quiet window (off-peak, clients
+	# reconnecting slowly) is not a reason to roll a good change back.
+	tr=""
 	if [[ "${BT_VERD[$id]}" == LIVE ]]; then
-		if ! tr=$(_bt_wait_traffic "$newif"); then
-			log_error "$u: no traffic through $newif within ${BT_TRAFFIC_WAIT}s after the restart (it was LIVE)"
-			return 1
-		fi
-		log_ok "$u: $newif UP, mtu ${BT_NEW[$id]}, traffic flowing ($tr)"
+		tr=$(_bt_wait_traffic "$newif") || tr=""
 	else
-		log_ok "$u: $newif UP, mtu ${BT_NEW[$id]} (was ${BT_VERD[$id]:-idle}: no traffic gate)"
+		sleep "$BT_SETTLE"
+	fi
+	if ! qz_svc_active "$u" || [[ "$(_bt_unit_pid "$u")" != "$pid" ]]; then
+		log_error "$u: did not stay up after the restart (pid $pid -> $(_bt_unit_pid "$u"))"
+		return 1
+	fi
+	if [[ "$(_bt_if_mtu "$newif")" != "${BT_NEW[$id]}" ]] || ! _bt_if_up "$newif"; then
+		log_error "$u: $newif lost its state (mtu $(_bt_if_mtu "$newif"), want ${BT_NEW[$id]})"
+		return 1
+	fi
+	nf=$(_bt_journal_fatal "$u" "$t0")
+	if is_uint "$nf" && ((nf > 0)); then
+		log_error "$u: $nf fatal line(s) in its journal since the restart (journalctl -u $u --since @$t0)"
+		return 1
+	fi
+	if [[ -n "$tr" ]]; then
+		log_ok "$u: $newif UP, mtu ${BT_NEW[$id]}, journal clean, traffic flowing ($tr)"
+	elif [[ "${BT_VERD[$id]}" == LIVE ]]; then
+		log_warn "$u: $newif UP, mtu ${BT_NEW[$id]}, journal clean; no user traffic within ${BT_TRAFFIC_WAIT}s (quiet window): accepted, not rolled back"
+	else
+		log_ok "$u: $newif UP, mtu ${BT_NEW[$id]}, journal clean (was ${BT_VERD[$id]:-idle})"
 	fi
 	return 0
 }
@@ -870,7 +946,7 @@ _bt_write_state() {
 		for id in "${BT_LIST[@]}"; do
 			[[ "${BH[$id/unit]:-}" == *.service ]] || continue
 			printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${BH[$id/unit]}" "${BT_CFGR[$id]:--}" \
-				"${BT_SEC[$id]:--}" "${BT_IF[$id]:--}" "${BH[$id/cfg/transport]:--}" "${BT_PEER[$id]:--}" \
+				"${BT_MSEC[$id]:-${BT_SEC[$id]:--}}" "${BT_IF[$id]:--}" "${BH[$id/cfg/transport]:--}" "${BT_PEER[$id]:--}" \
 				"${BT_PMTU[$id]:--}" "${BT_OVH[$id]:--}" "${BT_CUR[$id]:--}" "${BT_NEW[$id]:--}" \
 				"${BT_TXQ[$id]:--}" "${BT_VERD[$id]:--}" "${BT_ACT[$id]:--}"
 		done
@@ -963,13 +1039,13 @@ backhaul_verify() {
 	# fresh discovery: restarted tunnels have new pids (and maybe interfaces)
 	BH_IDS=() BH=()
 	audit_collect "$BT_WINDOW" >/dev/null
-	local -A st_if=() st_mb=() st_ma=() st_txq=() st_verd=() st_act=()
+	local -A st_if=() st_mb=() st_ma=() st_txq=() st_verd=() st_act=() st_sec=()
 	local f u cfg sec ifc tr peer pmtu ovh mb ma txq verd act
 	f=$(bt_path "$BT_F_STATE")
 	if [[ -r "$f" ]]; then
 		while IFS=$'\t' read -r u cfg sec ifc tr peer pmtu ovh mb ma txq verd act; do
 			[[ -n "$u" && "$u" != \#* ]] || continue
-			st_if[$u]=$ifc st_mb[$u]=$mb st_ma[$u]=$ma
+			st_if[$u]=$ifc st_mb[$u]=$mb st_ma[$u]=$ma st_sec[$u]=$sec
 			st_txq[$u]=$txq st_verd[$u]=$verd st_act[$u]=$act
 		done <"$f"
 	fi
@@ -1017,10 +1093,17 @@ backhaul_verify() {
 		# --- mtu: config vs what qzop set vs the live interface --------------
 		cfg=${BH[$id/config]:-}
 		sec=${BH[$id/mode]:-}
-		cm=""
-		[[ "${BH[$id/config_state]:-}" == ok && "$sec" =~ ^(server|client)$ ]] && cm=$(bt_toml_get "$cfg" "$sec" mtu)
 		ifc=${BH[$id/ifaces]:-}
 		ifc=${ifc%% *}
+		cm=""
+		if [[ "${BH[$id/config_state]:-}" == ok && "$sec" =~ ^(server|client)$ ]]; then
+			# the section qzop edited ([tun] on Backhaul_Premium), else detect it
+			if [[ "${st_sec[$u]:-}" =~ ^(tun|server|client)$ ]]; then
+				cm=$(bt_toml_get "$cfg" "${st_sec[$u]}" mtu)
+			else
+				read -r _ cm <<<"$(bt_mtu_section "$cfg" "$sec" "$(_bt_if_mtu "${ifc:-none}")" || true)"
+			fi
+		fi
 		want=${st_ma[$u]:-}
 		[[ "$want" == - ]] && want=""
 		if [[ -n "$want" && "${st_act[$u]:-}" =~ ^(lower|raise)$ ]]; then

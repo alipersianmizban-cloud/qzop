@@ -412,6 +412,8 @@ else
 	ip netns exec qzpeer ip link set qzv1 up
 	mkdir -p "$BHD" "$BHL"
 	cp "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/fixtures/fake_backhaul.py" "$BHL/backhaul_premium.py"
+	# live: Backhaul_Premium spoof layout (mtu in [tun]);
+	# idle: the older layout (mtu in [client])
 	cat >"$BHD/live.toml" <<'EOF'
 # fake Backhaul_Premium exit (qzop smoke test)
 [client]
@@ -420,12 +422,23 @@ transport = "ipx"
 token = "smoke-s3cr#t"   # must survive the edit
 #spoof_dst_ip = "198.51.100.9"
 dst_ip = "10.99.0.2"
-mtu = 1320  # hand-sized
+
+[tun]
 tun_name = "qzbh0"
 tun_local = "10.77.0.1/30"
+mtu = 1320  # hand-sized
 EOF
-	sed -e 's/qzbh0/qzbh1/; s/10.77.0.1/10.77.1.1/; s/^mtu = 1320.*/mtu = 1400/' "$BHD/live.toml" >"$BHD/idle.toml"
-	printf 'burn = "true"\n' >>"$BHD/idle.toml"
+	cat >"$BHD/idle.toml" <<'EOF'
+[client]
+remote_addr = "10.99.0.2:3081"
+transport = "ipx"
+token = "idle"
+dst_ip = "10.99.0.2"
+mtu = 1400
+tun_name = "qzbh1"
+tun_local = "10.77.1.1/30"
+burn = "true"
+EOF
 	for n in live idle; do
 		printf '[Unit]\nDescription=qzop smoke fake tunnel %s\n[Service]\nExecStart=/usr/bin/python3 %s/backhaul_premium.py -c %s/%s.toml\nRestart=on-failure\n[Install]\nWantedBy=multi-user.target\n' \
 			"$n" "$BHL" "$BHD" "$n" >"$BHU/backhaul-qz$n.service"
@@ -442,7 +455,8 @@ EOF
 
 	touch "$T0"
 	"$QZ" --tune-tunnels --dry-run >"$T0.out" 2>&1 || bad "tunnels dry-run failed"
-	must "dry-run: PMTU 1500 measured, ipx mtu 1320 -> 1460 planned" grep -Eq 'backhaul-qzlive.*LIVE.*1500.*raise 1460' "$T0.out"
+	must "dry-run: PMTU 1500, [tun] mtu 1320 -> 1420 (ipx 40 + default margin 40)" grep -Eq 'backhaul-qzlive.*LIVE.*1500.*raise 1420' "$T0.out"
+	must "dry-run: the edit targets the [tun] section" grep -q 'live.toml \[tun\]' "$T0.out"
 	must "dry-run: idle spinner reported IDLE-BURNING, not disabled" grep -q 'backhaul-qzidle.service is IDLE-BURNING' "$T0.out"
 	must "dry-run: TOML untouched" [ "$(tsum)" == "$t0" ]
 
@@ -457,11 +471,11 @@ EOF
 	"$QZ" --tune-tunnels --yes --clean-idle-tunnels >"$T0.out" 2>&1 || bad "tunnels apply failed: $(grep -E 'FAIL|ERROR' "$T0.out" | head -8)"
 	snapt=$(grep -o 'qzop --rollback [0-9-]*' "$T0.out" | tail -n1 | awk '{print $3}')
 	must "tunnels apply + closed-loop verify" grep -q 'tunnel verify: units, interfaces, mtu and limits in effect' "$T0.out"
-	must "restart gate saw traffic flow again" grep -q 'traffic flowing' "$T0.out"
-	must "TOML: mtu = 1460, comment kept" grep -qx 'mtu = 1460  # hand-sized' "$BHD/live.toml"
+	must "restart gate: journal clean, traffic seen" grep -q 'journal clean, traffic flowing' "$T0.out"
+	must "TOML: [tun] mtu = 1420, comment kept" grep -qx 'mtu = 1420  # hand-sized' "$BHD/live.toml"
 	must "TOML: token and commented keys untouched" bash -c "grep -qx 'token = \"smoke-s3cr#t\"   # must survive the edit' $BHD/live.toml && grep -qx '#spoof_dst_ip = \"198.51.100.9\"' $BHD/live.toml"
-	must "TOML: exactly one line changed" [ "$(diff <(sed 's/^mtu = 1460/mtu = 1320/' "$BHD/live.toml") <(cat "$BHD/live.toml") | grep -c '^[<>]')" == 2 ]
-	must "qzbh0 UP with mtu 1460" wait_mtu qzbh0 1460
+	must "TOML: exactly one line changed" [ "$(diff <(sed 's/^mtu = 1420/mtu = 1320/' "$BHD/live.toml") <(cat "$BHD/live.toml") | grep -c '^[<>]')" == 2 ]
+	must "qzbh0 UP with mtu 1420" wait_mtu qzbh0 1420
 	must "LimitNOFILE drop-in loaded" [ "$(systemctl show -p LimitNOFILE --value backhaul-qzlive.service)" == 1048576 ]
 	must "IDLE-BURNING tunnel disabled with consent flag" bash -c "! systemctl is-active --quiet backhaul-qzidle.service && ! systemctl is-enabled --quiet backhaul-qzidle.service"
 	"$QZ" --tune-tunnels --verify >"$T0.out" 2>&1 || bad "standalone tunnels verify failed: $(grep FAIL "$T0.out" | head -5)"
@@ -469,12 +483,13 @@ EOF
 	"$QZ" --tune-tunnels --yes >"$T0.out" 2>&1 || bad "tunnels re-run failed"
 	must "tunnels re-run is idempotent" grep -q 'nothing to change' "$T0.out"
 
-	# the peer's path shrinks to 1400: mtu must come down to 1400 - 40
+	# the peer's path shrinks to 1400: with --mtu-margin 0 the mtu must come
+	# down to exactly 1400 - 40 (ipx)
 	# both ends: a veth accepts a few bytes over its MTU on receive (VLAN
 	# slack), so clamping only the peer would measure 1404
 	ip netns exec qzpeer ip link set qzv1 mtu 1400
 	ip link set qzv0 mtu 1400
-	"$QZ" --tune-tunnels --yes >"$T0.out" 2>&1 || bad "tunnels lower failed: $(grep -E 'FAIL|ERROR' "$T0.out" | head -8)"
+	"$QZ" --tune-tunnels --yes --mtu-margin 0 >"$T0.out" 2>&1 || bad "tunnels lower failed: $(grep -E 'FAIL|ERROR' "$T0.out" | head -8)"
 	must "PMTU 1400 measured -> mtu lowered to 1360" bash -c "grep -qx 'mtu = 1360  # hand-sized' $BHD/live.toml && [ \"\$(cat /sys/class/net/qzbh0/mtu)\" == 1360 ]"
 	must "PMTU < 1500: TCP MSS clamp suggested, never applied" bash -c "grep -q 'clamp-mss-to-pmtu' '$T0.out' && ! iptables-save -t mangle 2>/dev/null | grep -q TCPMSS"
 	sed -i 's/^mtu = 1360/mtu = 1300/' "$BHD/live.toml"

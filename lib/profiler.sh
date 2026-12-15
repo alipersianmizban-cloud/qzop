@@ -428,8 +428,13 @@ bh_parse_config() {
 		case "$short" in
 		token | *password* | *secret* | *key) v="(set, masked)" ;;
 		esac
-		# keep the first occurrence of each short key
-		[[ -n "${BH[$id/cfg/$short]+x}" ]] || BH["$id/cfg/$short"]=$v
+		# keep the first occurrence of each short key; Backhaul_Premium sizes
+		# the device in [tun], which wins over a [server]/[client] mtu
+		if [[ "$k" == tun.mtu ]]; then
+			BH["$id/cfg/mtu"]=$v
+		else
+			[[ -n "${BH[$id/cfg/$short]+x}" ]] || BH["$id/cfg/$short"]=$v
+		fi
 	done < <(toml_flatten "$cfg")
 	return 0
 }

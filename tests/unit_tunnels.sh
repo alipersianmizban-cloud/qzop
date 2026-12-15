@@ -190,7 +190,14 @@ reset_bh() {
 export FAKE_PMTU=1500
 reset_bh
 _bt_plan_tunnel bh.service
-eq "gate: ipx, PMTU 1500, mtu 1320 -> raise" "${BT_ACT[bh.service]} ${BT_NEW[bh.service]}" "raise 1460"
+eq "default --mtu-margin is 40" "$BT_MARGIN" 40
+eq "gate: ipx, PMTU 1500, mtu 1320 -> raise (margin 40)" "${BT_ACT[bh.service]} ${BT_NEW[bh.service]}" "raise 1420"
+eq "gate: [client] layout edits [client]" "${BT_MSEC[bh.service]}" client
+reset_bh
+BT_MARGIN=0
+_bt_plan_tunnel bh.service
+eq "gate: --mtu-margin 0 -> exact PMTU - overhead" "${BT_ACT[bh.service]} ${BT_NEW[bh.service]}" "raise 1460"
+BT_MARGIN=$BT_MARGIN_DEFAULT
 eq "gate: queued for a restart" "${BT_RESTART[*]}" bh.service
 reset_bh
 FAKE_BLOCKED=1 _bt_plan_tunnel bh.service
@@ -225,7 +232,70 @@ reset_bh
 FAKE_PMTU=1400 FAKE_IFMTU=1460
 sed -i 's/=  1320/=  1460/' "$T/live.toml"
 _bt_plan_tunnel bh.service
-eq "gate: lower on a 1400 path" "${BT_ACT[bh.service]} ${BT_NEW[bh.service]}" "lower 1360"
+eq "gate: lower on a 1400 path (margin 40)" "${BT_ACT[bh.service]} ${BT_NEW[bh.service]}" "lower 1320"
+unset FAKE_IFMTU
+
+# --- Backhaul_Premium [tun] section ---------------------------------------------------
+cat >"$T/prem.toml" <<'EOF'
+[server]
+bind_addr = "0.0.0.0:3080"
+transport = "ipx"
+token = "p#q"
+# mtu = 1500   (not here on premium)
+
+[tun]   # device settings
+tun_name = "backhaul"
+mtu = 1320
+tun_subnet = "10.10.10.0/24"
+EOF
+eq "[tun]: section found" "$(bt_mtu_section "$T/prem.toml" server)" "tun 1320"
+eq "[tun]: set only touches [tun]" "$(bt_toml_set_mtu "$T/prem.toml" tun 1420 | grep -c '^mtu = 1420$')" 1
+eq "[tun]: commented server mtu untouched" "$(bt_toml_set_mtu "$T/prem.toml" tun 1420 | grep -c '^# mtu = 1500')" 1
+eq "[tun]: one line differs" "$(bt_toml_set_mtu "$T/prem.toml" tun 1420 >"$T/prem.new"; bt_diff_lines "$T/prem.toml" "$T/prem.new")" 1
+printf '[client]\nmtu = 1400\n[tun]\nmtu = 1320\n' >"$T/both.toml"
+eq "both: the value matching the device wins ([client])" "$(bt_mtu_section "$T/both.toml" client 1400)" "client 1400"
+eq "both: the value matching the device wins ([tun])" "$(bt_mtu_section "$T/both.toml" client 1320)" "tun 1320"
+eq "both: no device evidence -> [tun]" "$(bt_mtu_section "$T/both.toml" client)" "tun 1320"
+no_ "neither section has mtu -> rc 1" bt_mtu_section "$T/nomtu.toml" client
+reset_bh
+FAKE_PMTU=1500
+BH[bh.service/config]=$T/prem.toml
+BH[bh.service/mode]=server
+_bt_plan_tunnel bh.service
+eq "gate: premium [tun] mtu planned" "${BT_MSEC[bh.service]} ${BT_ACT[bh.service]} ${BT_NEW[bh.service]}" "tun raise 1420"
+yes_ "gate: action names the [tun] section" grep -q 'prem.toml \[tun\]' <<<"${BT_ACTIONS_L[*]}"
+cp "$T/prem.toml" "$T/prem.orig"
+BT_CFGR[bh.service]=$T/prem.toml
+_bt_patch_mtu bh.service 2>/dev/null
+eq "apply: [tun] mtu written" "$(bt_toml_get "$T/prem.toml" tun mtu)" 1420
+eq "apply: [tun] edit is one line" "$(bt_diff_lines "$T/prem.orig" "$T/prem.toml")" 1
+
+# --- fatal journal lines vs routine reconnect noise ------------------------------------
+eq "journal: clean restart" "$(printf 'starting\nclient: dial tcp 1.2.3.4:3080: connect: connection refused, retrying\ntunnel established\n' | bt_fatal_count)" 0
+eq "journal: panic counted" "$(printf 'panic: runtime error: index out of range\ngoroutine 1 [running]\n' | bt_fatal_count)" 1
+eq "journal: bind conflict counted" "$(printf 'listen tcp :3080: bind: address already in use\n' | bt_fatal_count)" 1
+eq "journal: fd exhaustion counted" "$(printf 'accept: too many open files\n' | bt_fatal_count)" 1
+eq "journal: 'fatalism' is not fatal" "$(printf 'peer fatalism=0\n' | bt_fatal_count)" 0
+
+# --- restart gate: a quiet LIVE tunnel is not rolled back; a fatal journal is ---------
+BT_SETTLE=0 BT_TRAFFIC_WAIT=1
+qz_svc() { return 0; }
+qz_svc_active() { return 0; }
+_bt_unit_pid() { echo "${FAKE_PID:-200}"; }
+_bt_wait_up() { echo qzbh0; }
+_bt_if_mtu() { echo "${FAKE_IFMTU:-1420}"; }
+_bt_if_txq() { echo 1000; }
+_bt_if_up() { return 0; }
+_bt_wait_traffic() { return 1; }
+_bt_journal_fatal() { echo "${FAKE_FATAL:-0}"; }
+reset_bh
+BT_IF[bh.service]=qzbh0 BT_VERD[bh.service]=LIVE BT_CUR[bh.service]=1320 BT_NEW[bh.service]=1420
+yes_ "restart gate: quiet LIVE tunnel accepted (no rollback)" _bt_restart_one bh.service 2>"$T/gate.err"
+yes_ "restart gate: quiet window logged as a warning" grep -q 'quiet window): accepted' "$T/gate.err"
+FAKE_FATAL=2
+no_ "restart gate: fatal journal lines -> fail" _bt_restart_one bh.service 2>/dev/null
+FAKE_FATAL=0 FAKE_IFMTU=1320
+no_ "restart gate: device not on the new mtu -> fail" _bt_restart_one bh.service 2>/dev/null
 unset FAKE_IFMTU
 
 # --- apply-side TOML write: atomic, mode kept, missing final newline kept -----------
