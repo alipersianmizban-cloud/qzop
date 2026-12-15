@@ -16,8 +16,13 @@ SYSCTL_PATH=/proc/sys/net/ipv4/tcp_fin_timeout
 QZFILE=/etc/sysctl.d/99-qzop-smoke.conf
 pass=0
 T0=$(mktemp /tmp/qzop-smoke.XXXXXX)
+# Ubuntu 26.04 ships no /etc/sysctl.conf (procps defaults live in
+# /usr/lib/sysctl.d): the phases below that need an admin file get a
+# stand-in, removed again at exit
+SYSCTL_CONF_MADE=0
 cleanup() {
 	rm -f -- "$T0" "$T0.out" "$T0.sysctl" "$T0.rc" "$T0.bad" "$T0.ping"
+	((SYSCTL_CONF_MADE)) && rm -f -- /etc/sysctl.conf
 	[[ "$(type -t bh_teardown)" == function ]] && bh_teardown
 	return 0
 }
@@ -66,7 +71,9 @@ snap=$("$QZ" --list-backups 2>/dev/null | awk '$NF == "smoke" {id = $1} END {pri
 [[ -n "$snap" ]] && ok "snapshot $snap created"
 
 orig_val=$(cat "$SYSCTL_PATH")
-orig_sha=$(sha256sum /etc/sysctl.conf | awk '{print $1}')
+orig_sha=absent
+[[ -e /etc/sysctl.conf ]] && orig_sha=$(sha256sum /etc/sysctl.conf | awk '{print $1}')
+fsha() { if [[ -e "$1" ]]; then sha256sum "$1" | awk '{print $1}'; else echo absent; fi; }
 
 # Simulate a tuning phase
 printf 'net.core.somaxconn = 4096\n' >"$QZFILE"
@@ -79,7 +86,12 @@ echo 17 >"$SYSCTL_PATH" 2>/dev/null || writable=0
 
 "$QZ" --rollback "$snap" --yes >/dev/null 2>&1 || bad "rollback failed"
 [[ ! -e "$QZFILE" ]] && ok "qzop-created file removed"
-[[ "$(sha256sum /etc/sysctl.conf | awk '{print $1}')" == "$orig_sha" ]] && ok "edited file restored"
+if [[ "$orig_sha" == absent ]]; then
+	# 26.04: the file did not exist at snapshot time, so a rollback removes it
+	[[ "$(fsha /etc/sysctl.conf)" == absent ]] && ok "file created after the snapshot removed (no /etc/sysctl.conf, Ubuntu 26.04)"
+else
+	[[ "$(fsha /etc/sysctl.conf)" == "$orig_sha" ]] && ok "edited file restored"
+fi
 if ((writable)); then
 	[[ "$(cat "$SYSCTL_PATH")" == "$orig_val" ]] && ok "runtime $SYSCTL_KEY restored"
 fi
@@ -90,6 +102,11 @@ fi
 "$QZ" --rollback "$snap" --yes >"$T0.out" 2>&1 || bad "second rollback failed"
 [[ ! -e "$QZFILE" ]] && ok "rolled back again"
 "$QZ" --rollback "$snap" --yes 2>&1 | grep -q 'nothing to roll back' && ok "rollback is idempotent"
+
+if [[ ! -e /etc/sysctl.conf ]]; then
+	printf '# qzop smoke stand-in (this image ships no /etc/sysctl.conf)\n' >/etc/sysctl.conf
+	SYSCTL_CONF_MADE=1
+fi
 
 # ---------------------------------------------------------------------------
 # Phase 2: kernel tuner (dry-run -> apply -> verify -> idempotency ->
