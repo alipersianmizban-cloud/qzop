@@ -298,6 +298,11 @@ PY
 	"$QZ" --tune-dns --verify >"$T0.out" 2>&1 || rc=$?
 	must "v1.0.2 x-ui.db changes are drift (the guardian heals them)" bash -c "[ $rc -eq 1 ] && grep -q 'still in x-ui.db' '$T0.out'"
 	"$QZ" --tune-dns --yes --queries 3 >"$T0.out" 2>&1 || bad "dns release run failed: $(grep -E 'FAIL|ERROR' "$T0.out" | head -8)"
+	if ! tplsame "$c0"; then
+		printf 'want: %s\nhave: %s\n' "$c0" "$(tplcanon)"
+		grep -E '^# qzop-(before|xui):' "$DF" || true
+		grep -E 'x-ui|xui|Actions|nothing to change|skip' "$T0.out" | head -20 || true
+	fi
 	must "release: x-ui.db back to the pre-qzop template" tplsame "$c0"
 	must "release: conf records it" grep -qx '# qzop-xui: released' "$DF"
 	"$QZ" --tune-dns --yes --queries 3 >"$T0.out" 2>&1 || bad "dns re-run after release failed"
