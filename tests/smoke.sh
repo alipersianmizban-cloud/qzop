@@ -445,7 +445,6 @@ EOF
 	must "dry-run: PMTU 1500 measured, ipx mtu 1320 -> 1460 planned" grep -Eq 'backhaul-qzlive.*LIVE.*1500.*raise 1460' "$T0.out"
 	must "dry-run: idle spinner reported IDLE-BURNING, not disabled" grep -q 'backhaul-qzidle.service is IDLE-BURNING' "$T0.out"
 	must "dry-run: TOML untouched" [ "$(tsum)" == "$t0" ]
-	must "dry-run: MSS clamp suggested, not applied" bash -c "grep -q 'clamp-mss-to-pmtu' '$T0.out' && ! iptables-save -t mangle 2>/dev/null | grep -q TCPMSS"
 
 	rc=0
 	QZOP_TEST_FAIL_VERIFY=1 "$QZ" --tune-tunnels --yes >"$T0.out" 2>&1 || rc=$?
@@ -474,6 +473,7 @@ EOF
 	ip netns exec qzpeer ip link set qzv1 mtu 1400
 	"$QZ" --tune-tunnels --yes >"$T0.out" 2>&1 || bad "tunnels lower failed: $(grep -E 'FAIL|ERROR' "$T0.out" | head -8)"
 	must "PMTU 1400 measured -> mtu lowered to 1360" bash -c "grep -qx 'mtu = 1360  # hand-sized' $BHD/live.toml && [ \"\$(cat /sys/class/net/qzbh0/mtu)\" == 1360 ]"
+	must "PMTU < 1500: TCP MSS clamp suggested, never applied" bash -c "grep -q 'clamp-mss-to-pmtu' '$T0.out' && ! iptables-save -t mangle 2>/dev/null | grep -q TCPMSS"
 	sed -i 's/^mtu = 1360/mtu = 1300/' "$BHD/live.toml"
 	rc=0
 	"$QZ" --tune-tunnels --verify >"$T0.out" 2>&1 || rc=$?

@@ -288,7 +288,12 @@ _bt_cpu_pct() {
 	t0=$(mx_pid_ticks "$pid")
 	sleep "$n"
 	t1=$(mx_pid_ticks "$pid")
-	fcalc 1 "($t1 - $t0) * 100 / ($hz * $n)"
+	if ! is_uint "$t0" || ! is_uint "$t1" || ! is_uint "$hz" || ! is_uint "$n" || ((hz == 0 || n == 0 || t1 < t0)); then
+		echo 0
+		return 0
+	fi
+	# CPU% of one core over the sample: ticks * 100 / (hz * seconds).
+	awk -v d="$((t1 - t0))" -v hz="$hz" -v n="$n" 'BEGIN { printf "%.1f\n", d * 100 / (hz * n) }'
 }
 
 # ===========================================================================

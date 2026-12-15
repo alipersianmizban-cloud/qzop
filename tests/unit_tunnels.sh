@@ -238,5 +238,13 @@ eq "apply: no newline added at EOF" "$(tail -c1 "$T/nonl.toml" | od -An -c | tr 
 eq "apply: mode kept" "$(stat -c %a "$T/nonl.toml")" 640
 eq "apply: no temp file left" "$(find "$T" -name '*.qzop-tmp.*' | wc -l)" 0
 
+# --- CPU sampler used by the IDLE-BURNING confirmation (live pid) --------------------
+(while :; do :; done) &
+spin=$!
+c=$(_bt_cpu_pct "$spin" 1)
+kill "$spin" 2>/dev/null; wait "$spin" 2>/dev/null || true
+yes_ "cpu sample: busy loop reads >= 50%" awk -v c="$c" 'BEGIN { exit !(c + 0 >= 50) }'
+eq "cpu sample: vanished pid reads 0" "$(_bt_cpu_pct 999999999 0)" "0"
+
 printf '\ntunnel unit tests: %d passed, %d failed\n' "$pass" "$fail"
 ((fail == 0))
