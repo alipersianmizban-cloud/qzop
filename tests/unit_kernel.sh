@@ -97,6 +97,14 @@ eq "txq drops -> 2x" "$(kz_txq_target 500 2000 7 LIVE)" 4000
 eq "txq STALLED untouched" "$(kz_txq_target 500 2000 7 STALLED)" ""
 eq "txq noqueue untouched" "$(kz_txq_target 0 2000 0 "")" ""
 
+# --- qdisc parsing (tc output formats seen on real hosts) ----------------------
+eq "qdisc single queue" "$(printf 'qdisc pfifo_fast 0: root refcnt 2 bands 3\n' | bk_parse_root_qdisc)" pfifo_fast
+eq "qdisc default mq (children 'parent :1')" "$(printf 'qdisc mq 0: root\nqdisc fq_codel 0: parent :2 limit 10240p\nqdisc fq_codel 0: parent :1 limit 10240p\n' | bk_parse_root_qdisc)" mq:fq_codel
+eq "qdisc qzop mq 1: (children 'parent 1:1')" "$(printf 'qdisc mq 1: dev eth0 root\nqdisc fq 8001: dev eth0 parent 1:1 limit 10000p\n' | bk_parse_root_qdisc)" mq:fq
+eq "qdisc admin htb" "$(printf 'qdisc htb 1: root refcnt 2 r2q 10\nqdisc fq_codel 8001: parent 1:10\n' | bk_parse_root_qdisc)" htb
+eq "qdisc ingress ignored" "$(printf 'qdisc fq 8002: root refcnt 2\nqdisc ingress ffff: parent ffff:fff1\n' | bk_parse_root_qdisc)" fq
+eq "qdisc none" "$(printf '' | bk_parse_root_qdisc)" -
+
 # --- sysctl parser -------------------------------------------------------------
 cat >"$T/p.conf" <<'EOF'
 # comment

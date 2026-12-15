@@ -256,20 +256,30 @@ _bk_capture_sysctl() {
 # Root qdisc of an interface as "kind", or "mq:<child-kind>" for multiqueue
 # roots (the per-queue children are what default_qdisc actually changes).
 bk_root_qdisc() {
-	local out
-	out=$(run_to 5 tc qdisc show dev "$1" 2>/dev/null || true)
+	run_to 5 tc qdisc show dev "$1" 2>/dev/null | bk_parse_root_qdisc || echo "-"
+}
+
+# stdin: `tc qdisc show [dev X]` -> "kind" | "mq:<child>" | "-"
+# Children of the default root (handle 0:) are printed as "parent :1".
+bk_parse_root_qdisc() {
 	awk '
-		$1 == "qdisc" && $4 == "root" { kind = $2; h = $3 }
-		$1 == "qdisc" && $4 == "parent" { child[++n] = $2; par[n] = $5 }
+		# "qdisc KIND HANDLE [dev IFACE] root|parent X ..." (dev is omitted with "show dev")
+		$1 == "qdisc" {
+			for (i = 4; i <= NF; i++) {
+				if ($i == "root") { kind = $2; h = $3; break }
+				if ($i == "parent") { child[++n] = $2; par[n] = $(i + 1); break }
+			}
+		}
 		END {
 			if (kind == "") { print "-"; exit }
 			if (kind == "mq") {
 				c = "-"
-				for (i = 1; i <= n; i++) if (index(par[i], h) == 1) { c = child[i]; break }
+				for (i = 1; i <= n; i++)
+					if (index(par[i], h) == 1 || (h == "0:" && substr(par[i], 1, 1) == ":")) { c = child[i]; break }
 				print "mq:" c; exit
 			}
 			print kind
-		}' <<<"$out"
+		}'
 }
 
 # Runtime per-interface state that lives only in the kernel (not in files):
@@ -725,7 +735,9 @@ _rb_plan_netdev() {
 		[[ -n "${now_txq[$i]+x}" ]] || continue
 		[[ "$txq" != "-" && "${now_txq[$i]}" != "$txq" ]] && RB_NET+=("txqlen|$i|$txq")
 		nq=${now_qd[$i]}
-		[[ "$qd" == *:* ]] || nq=${nq%%:*} # pre-0.2 snapshots recorded the root kind only
+		# root kind only: pre-0.2 snapshots, or an unknown mq child ("mq:-")
+		[[ "$qd" == *:- ]] && qd=${qd%%:*}
+		[[ "$qd" == *:* ]] || nq=${nq%%:*}
 		[[ "$qd" != "-" && "$nq" != "-" && "$nq" != "$qd" ]] && RB_NET+=("qdisc|$i|$qd")
 		[[ "$rps" != "-" && "${now_rps[$i]}" != "$rps" ]] && RB_NET+=("rps|$i|$rps")
 	done <"$file"
