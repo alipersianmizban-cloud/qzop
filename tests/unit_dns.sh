@@ -227,6 +227,12 @@ st=$(dz_parse_stats <<<"$old")
 eq "stats: old format server" "$(grep '^server=' <<<"$st")" "server=8.8.8.8#53 sent=12 retried=1 failed=1"
 eq "stats: journal -o cat lines" "$(dz_parse_stats <<<'cache size 10000, 0/1 cache insertions re-used unexpired cache entries.' | head -n1)" "cache_size=10000"
 no_ "stats: nothing parsable -> rc 1" dz_parse_stats <<<"random text"
+# two SIGUSR1 dumps in one journal window: only the one stamped after the signal
+two=$'dnsmasq[9]: time 1000\ndnsmasq[9]: cache size 150, 0/1 cache insertions re-used unexpired cache entries.\ndnsmasq[9]: queries forwarded 4, queries answered locally 5\ndnsmasq[9]: time 1003\ndnsmasq[9]: cache size 150, 0/2 cache insertions re-used unexpired cache entries.\ndnsmasq[9]: queries forwarded 4, queries answered locally 6'
+eq "stats: dump at/after the signal is ours" "$(dz_stats_since 1003 <<<"$two" | dz_parse_stats | sed -n 's/^local=//p')" 6
+eq "stats: old dump only -> nothing yet" "$(dz_stats_since 1004 <<<"$two")" ""
+yes_ "stats: stamped dump detected" dz_stats_stamped <<<"$two"
+no_ "stats: pre-2.86 dump has no stamp" dz_stats_stamped <<<"cache size 150, 0/1 cache insertions re-used unexpired cache entries."
 
 # --- dnsmasq config inspection on a fixture root -----------------------------
 R=$T/root

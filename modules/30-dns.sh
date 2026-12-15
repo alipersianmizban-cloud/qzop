@@ -527,6 +527,18 @@ dz_parse_stats() {
 	}'
 }
 
+# The last SIGUSR1 dump stamped "time T" with T >= SINCE (stdin: log lines);
+# prints nothing when no such dump has been logged yet.
+dz_stats_since() {
+	awk -v since="$1" '{ l = $0; sub(/^.*dnsmasq\[[0-9]*\]: /, "", l) }
+	l ~ /^time [0-9]+$/ { split(l, t, " "); if (t[2] + 0 >= since + 0) { buf = ""; on = 1 } else on = 0 }
+	on { buf = buf $0 "\n" }
+	END { printf "%s", buf }'
+}
+
+# True when the dump text carries dnsmasq's "time <epoch>" stamp at all
+dz_stats_stamped() { awk '{ sub(/^.*dnsmasq\[[0-9]*\]: /, "") } /^time [0-9]+$/ { f = 1 } END { exit !f }'; }
+
 # Value of KEY from dz_parse_stats output
 dz_stat() { awk -F= -v k="$1" '$1 == k { print $2; exit }' <<<"$2"; }
 
@@ -1458,13 +1470,29 @@ _dz_stats() {
 	since=$(date +%s)
 	[[ -f "$DZ_F_LOG" ]] && off=$(stat -c %s "$DZ_F_LOG" 2>/dev/null || echo 0)
 	kill -USR1 "$pid" 2>/dev/null || return 1
-	sleep 1
-	if has_systemd; then
-		raw=$(run_to 10 journalctl -q -u dnsmasq --since "@$((since - 1))" -o cat 2>/dev/null || true)
-	fi
-	if [[ -z "${raw:-}" && -f "$DZ_F_LOG" ]]; then
-		raw=$(tail -c "+$((off + 1))" "$DZ_F_LOG" 2>/dev/null || true)
-	fi
+	# journald can lag behind the signal on a busy host, and the read window
+	# overlaps the previous dump: reading too early would return the OLD
+	# counters. dnsmasq >= 2.86 stamps each dump with "time <epoch>", so wait
+	# (up to ~5 s) for a dump stamped at or after the signal and parse only it.
+	# Older builds print no stamp: they keep the plain 1 s wait.
+	local i ours
+	for ((i = 1; i <= 10; i++)); do
+		sleep 0.5
+		raw=""
+		if has_systemd; then
+			raw=$(run_to 10 journalctl -q -u dnsmasq --since "@$((since - 1))" -o cat 2>/dev/null || true)
+		fi
+		if [[ -z "$raw" && -f "$DZ_F_LOG" ]]; then
+			raw=$(tail -c "+$((off + 1))" "$DZ_F_LOG" 2>/dev/null || true)
+		fi
+		ours=$(dz_stats_since "$since" <<<"$raw")
+		if [[ -n "$ours" ]]; then
+			raw=$ours
+			break
+		fi
+		# no stamp at all after 1 s: a pre-2.86 dnsmasq, take what is there
+		((i >= 2)) && ! dz_stats_stamped <<<"$raw" && break
+	done
 	dz_parse_stats <<<"${raw:-}"
 }
 
