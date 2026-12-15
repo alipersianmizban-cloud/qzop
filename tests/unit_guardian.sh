@@ -9,7 +9,7 @@
 # Everything runs against a temp state/log dir with stubbed side effects.
 #
 # shellcheck disable=SC2034  # globals below are read by the sourced modules
-# shellcheck disable=SC2317  # stubs are called by the module under test
+# shellcheck disable=SC2317,SC2329  # stubs are called by the module under test
 set -euo pipefail
 
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)

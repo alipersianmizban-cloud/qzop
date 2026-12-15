@@ -573,10 +573,21 @@ _gd_dns_emergency() {
 		gd_event dns.svc emergency fail "dnsmasq down and no upstream answers: resolv.conf left as is"
 		return 1
 	fi
+	# snapshot first, in a subshell (a `die` there must not end the tick);
+	# no metrics: the dead resolver would only add timeouts
+	local snap
 	tmp=$(mktemp)
 	printf 'auto\t/etc/resolv.conf\t-\n' >"$tmp"
-	backup_create "phase5:guardian-dns-emergency" "$tmp" >/dev/null
+	snap=$( (
+		qz_subshell_init
+		QZ_AUDIT_DONE=0
+		backup_create "phase5:guardian-dns-emergency" "$tmp" >/dev/null 2>&1 && printf '%s' "$QZOP_LAST_SNAPSHOT"
+	) || true)
 	rm -f -- "$tmp"
+	if [[ -z "$snap" ]]; then
+		gd_event dns.svc emergency fail "snapshot of resolv.conf failed: resolv.conf left as is"
+		return 1
+	fi
 	p=/etc/resolv.conf
 	{
 		printf '# Written by qzop-guardian %s: EMERGENCY fail-safe, dnsmasq (127.0.0.1) is down.\n' "$QZOP_VERSION"
@@ -593,11 +604,14 @@ _gd_dns_emergency() {
 	fi
 	if run_to 10 getent ahostsv4 "$QZOP_DNS_TEST_DOMAIN" >/dev/null 2>&1; then
 		gd_x_set dns.svc emergency "$best"
-		gd_event dns.svc emergency ok "resolv.conf -> $best${second:+,$second} (${bms} ms) while dnsmasq is down" "$QZOP_LAST_SNAPSHOT"
+		gd_event dns.svc emergency ok "resolv.conf -> $best${second:+,$second} (${bms} ms) while dnsmasq is down" "$snap"
 		return 0
 	fi
-	QZOP_ASSUME_YES=1 rollback_main "$QZOP_LAST_SNAPSHOT" >>"$(gd_runlog_file)" 2>&1 || true
-	gd_event dns.svc emergency rolledback "system resolution failed through $best: resolv.conf restored" "$QZOP_LAST_SNAPSHOT"
+	(
+		qz_subshell_init
+		QZOP_ASSUME_YES=1 rollback_main "$snap"
+	) >>"$(gd_runlog_file)" 2>&1 || true
+	gd_event dns.svc emergency rolledback "system resolution failed through $best: resolv.conf restored" "$snap"
 	return 1
 }
 

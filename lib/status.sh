@@ -160,8 +160,20 @@ _st_kernel() {
 	ssai=$(read_first_line /proc/sys/net/ipv4/tcp_slow_start_after_idle 2>/dev/null || echo '?')
 	ctp=$(m_get kernel/conntrack_pct)
 	det="${cc:-?} + ${qd:-?}, slow_start_after_idle=$ssai${ctp:+, conntrack ${ctp}%}"
-	if [[ "$cc" != bbr* || "$qd" != fq* || "$ssai" != 0 ]]; then
-		if ((managed)); then st=WARN; else st=INFO; fi
+	if ((managed)); then
+		# what qzop decided from evidence (it may have chosen no fq, e.g. in LXC)
+		local f="${QZOP_KZ_ROOT:-}${KZ_F_SYSCTL:-/etc/sysctl.d/99-qzop-net.conf}" k want live
+		for k in net.ipv4.tcp_congestion_control net.core.default_qdisc net.ipv4.tcp_slow_start_after_idle; do
+			want=$(sed -n "s/^${k//./\\.}[[:space:]]*=[[:space:]]*//p" "$f" 2>/dev/null | tail -n1)
+			[[ -n "$want" ]] || continue
+			live=$(read_first_line "/proc/sys/${k//.//}" 2>/dev/null || true)
+			if [[ "$live" != "$want" ]]; then
+				st=WARN
+				det+=", ${k##*.} drifted ($live, want $want)"
+			fi
+		done
+	elif [[ "$cc" != bbr* || "$qd" != fq* || "$ssai" != 0 ]]; then
+		st=INFO
 	fi
 	((managed)) || det+=" (not tuned by qzop: qzop --tune-kernel)"
 	_st_row Kernel "$st" "$det" "${_ST_GD[kernel]:-}"
