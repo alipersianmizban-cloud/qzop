@@ -42,6 +42,7 @@ KZ_NOFILE=1048576     # hard limit everywhere; soft limit for x-ui/backhaul unit
 KZ_SOFT_FLOOR=1024    # global soft limit floor (select()-based tools stay safe)
 KZ_PORTS_LO=10240     # widest ephemeral range we open on a busy exit node
 KZ_PORTS_MIN_CONC=1000
+KZ_RESERVED_MAX=3800  # bytes: ip_local_reserved_ports must fit one procfs page (4096)
 KZ_NOTSENT_LOWAT=131072
 
 # Test hooks: a fake root for every file path, and a fake /proc/sys tree.
@@ -525,6 +526,7 @@ _kz_reset() {
 	KZ_KEYS=() KZ_T=() KZ_WHY=() KZ_BEFORE=() KZ_STATE=() KZ_PREFIX=()
 	KZ_TXQ=() KZ_TXQ_BEFORE=() KZ_TXQ_WHY=() KZ_QD_BEFORE=() KZ_QDISC_IFACES=() KZ_QDISC_SKIP=()
 	KZ_FILE=() KZ_FILE_ORDER=() KZ_CONFLICTS=() KZ_NOTES=()
+	KZ_RES_BEFORE="" KZ_RES_FOREIGN=""
 	KZ_UNITS=() KZ_PIDS=() KZ_UNIT_BEFORE=() KZ_PID_BEFORE=() KZ_PID_NAME=() KZ_RPS_BEFORE=()
 	KZ_PAM_SOFT=$KZ_SOFT_FLOOR KZ_SD_SOFT=$KZ_SOFT_FLOOR
 	KZ_RPS="off" KZ_RPS_WHY="" KZ_RPS_DEV="" KZ_RPS_MASK="" KZ_RPS_FLOW=0
@@ -546,7 +548,7 @@ _kz_want() {
 		KZ_STATE[$k]=absent
 	else
 		KZ_BEFORE[$k]=$v
-		if [[ "$v" == "$t" ]]; then
+		if kz_val_same "$k" "$v" "$t"; then
 			# already right; persist only what this system may write at boot
 			if kz_writable "$k"; then KZ_STATE[$k]=ok; else KZ_STATE[$k]=ok-locked; fi
 		elif kz_writable "$k"; then
@@ -832,24 +834,147 @@ _kz_plan_tcp() {
 	return 0
 }
 
-# Listening ports (TCP+UDP) plus the inbound ports in xray's config.json, so
-# that a stopped inbound keeps its reservation too.
+# kz_ports_within NEED HAVE -> rc 0 when every port of NEED is in HAVE (both
+# in any N / N-M / comma-or-space form). Reservations someone else adds
+# later make HAVE a superset: that still satisfies NEED.
+kz_ports_within() {
+	awk -v need="$1" -v have="$2" '
+		function load(str, arr,   n, i, t, lo, hi, p, r) {
+			gsub(/[^0-9-]+/, " ", str); n = split(str, t, " ")
+			for (i = 1; i <= n; i++) {
+				if (t[i] !~ /^[0-9]+(-[0-9]+)?$/) continue
+				split(t[i], r, "-"); lo = r[1] + 0; hi = (t[i] ~ /-/ ? r[2] + 0 : lo)
+				if (hi < lo) { p = lo; lo = hi; hi = p }
+				if (hi > 65535) hi = 65535
+				for (p = lo; p <= hi; p++) arr[p] = 1
+			}
+		}
+		BEGIN { load(need, N); load(have, H); for (p in N) if (!(p in H)) exit 1; exit 0 }'
+}
+
+# kz_ports_minus A B -> canonical A without the ports of B
+kz_ports_minus() {
+	local a b
+	a=$(kz_ports_canon "$1")
+	b=$(kz_ports_canon "$2")
+	[[ -n "$b" ]] || {
+		printf '%s\n' "$a"
+		return 0
+	}
+	kz_ports_canon "$(awk -v a="$a" -v b="$b" '
+		function load(str, arr,   n, i, t, r, p, hi) {
+			n = split(str, t, ",")
+			for (i = 1; i <= n; i++) {
+				split(t[i], r, "-"); hi = (t[i] ~ /-/ ? r[2] + 0 : r[1] + 0)
+				for (p = r[1] + 0; p <= hi; p++) arr[p] = 1
+			}
+		}
+		BEGIN { load(a, A); load(b, B); for (p in A) if (!(p in B)) printf "%d ", p }')"
+}
+
+# kz_val_same KEY A B -> the same value as the kernel means it (plan time:
+# a reservation list with extra, stale ports is NOT the target)
+kz_val_same() {
+	case "$1" in
+	net.ipv4.ip_local_reserved_ports) [[ "$(kz_ports_canon "$2")" == "$(kz_ports_canon "$3")" ]] ;;
+	*) [[ "$(kz_norm "$2")" == "$(kz_norm "$3")" ]] ;;
+	esac
+}
+
+# kz_val_meets KEY LIVE TARGET -> rc 0 when the live value satisfies the
+# target as the kernel means it: whitespace-normalised for every key; for
+# ip_local_reserved_ports a port-set comparison (the kernel prints ranges
+# compacted, and pre-existing reservations may surround ours).
+kz_val_meets() {
+	case "$1" in
+	net.ipv4.ip_local_reserved_ports) kz_ports_within "$3" "$2" ;;
+	*) [[ "$(kz_norm "$2")" == "$(kz_norm "$3")" ]] ;;
+	esac
+}
+
+# Reservations that are not qzop's: what the admin had before qzop first
+# touched the key (recorded as "# qzop-reserved-before:" in our sysctl file),
+# plus anything added since by others. A v1.0.0 file has no such record: the
+# list it wrote (which could hold hundreds of xray ephemeral UDP ports) is
+# recomputed from scratch instead of being carried forever.
+KZ_RES_BEFORE="" KZ_RES_FOREIGN=""
+_kz_reserved_foreign() { # sets KZ_RES_BEFORE (to record) and KZ_RES_FOREIGN (to keep)
+	local f live own meta
+	f=$(kz_path "$KZ_F_SYSCTL")
+	live=$(kz_live net.ipv4.ip_local_reserved_ports || true)
+	own=$(sed -n 's/^net\.ipv4\.ip_local_reserved_ports *= *//p' "$f" 2>/dev/null | tail -n1)
+	if grep -q '^# qzop-reserved-before:' "$f" 2>/dev/null; then
+		meta=$(sed -n 's/^# qzop-reserved-before: *//p' "$f" | head -n1)
+		KZ_RES_BEFORE=$(kz_ports_canon "$meta")
+		# the admin's original list, plus what others reserved after us
+		KZ_RES_FOREIGN=$(kz_ports_canon "$KZ_RES_BEFORE" "$(kz_ports_minus "$live" "$own")")
+	elif [[ -n "$own" ]]; then
+		KZ_RES_BEFORE=$(kz_ports_minus "$live" "$own")
+		KZ_RES_FOREIGN=$KZ_RES_BEFORE
+	else
+		KZ_RES_BEFORE=$(kz_ports_canon "$live")
+		KZ_RES_FOREIGN=$KZ_RES_BEFORE
+	fi
+	return 0
+}
+
+# test hooks: the socket table and x-ui's database
+: "${QZOP_KZ_SS:=ss}"
+
+# _kz_listen_ports LO HI -> the STATIC service ports to protect from the
+# ephemeral allocator (one per line):
+#   - every TCP LISTEN socket;
+#   - UDP sockets bound OUTSIDE the current ephemeral range LO-HI: the kernel
+#     never autobinds there, so they were bound on purpose. Unconnected UDP
+#     sockets inside the range are what xray/NAT outbounds hold by the
+#     thousand on a busy exit (`ss -lu` lists them as listeners): reserving
+#     them starves the very pool we are widening;
+#   - inbound ports configured in xray's config.json and x-ui.db, backhaul
+#     `bind_addr`, WireGuard listen ports: kept even while stopped.
 _kz_listen_ports() {
+	local lo=${1:-32768} hi=${2:-60999} id b
 	{
-		run_to 10 ss -H -ltun 2>/dev/null | awk '{ n = split($5, a, ":"); if (a[n] ~ /^[0-9]+$/) print a[n] }' || true
-		if [[ -n "${XRAY_CONFIG:-}" && -r "$XRAY_CONFIG" ]] && have python3; then
-			python3 - "$XRAY_CONFIG" <<'PY' 2>/dev/null || true
-import json, sys
-try:
-    for ib in json.load(open(sys.argv[1])).get("inbounds") or []:
-        p = ib.get("port")
-        if isinstance(p, int) or (isinstance(p, str) and p.replace("-", "").isdigit()):
-            print(p)
-except Exception:
-    pass
+		run_to 10 "$QZOP_KZ_SS" -H -ltn 2>/dev/null | awk '{ n = split($4, a, ":"); if (a[n] ~ /^[0-9]+$/) print a[n] }' || true
+		run_to 10 "$QZOP_KZ_SS" -H -lun 2>/dev/null | awk -v lo="$lo" -v hi="$hi" '
+			{ n = split($4, a, ":"); p = a[n] }
+			p ~ /^[0-9]+$/ && (p + 0 < lo + 0 || p + 0 > hi + 0) { print p }' || true
+		_kz_config_ports
+		for id in "${BH_IDS[@]}"; do
+			b=${BH[$id/cfg/bind_addr]:-}
+			b=${b##*:}
+			is_uint "$b" && echo "$b"
+		done
+		if have wg; then run_to 5 wg show all listen-port 2>/dev/null | awk '$2 ~ /^[0-9]+$/ && $2 > 0 { print $2 }' || true; fi
+	} | awk '/^[0-9]+(-[0-9]+)?$/' | sort -u
+}
+
+# Inbound ports an admin configured (xray config.json, x-ui.db), whatever
+# their protocol and whether or not they listen right now.
+_kz_config_ports() {
+	have python3 || return 0
+	python3 -I - "${XRAY_CONFIG:-}" "${XUI_DB:-}" <<'PY' 2>/dev/null || true
+import json, sqlite3, sys
+def emit(p):
+    if isinstance(p, int) and 0 < p < 65536:
+        print(p)
+    elif isinstance(p, str) and p.replace("-", "").isdigit():
+        print(p)
+cfg, db = sys.argv[1], sys.argv[2]
+if cfg:
+    try:
+        for ib in json.load(open(cfg)).get("inbounds") or []:
+            emit(ib.get("port"))
+    except Exception:
+        pass
+if db:
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % db, uri=True, timeout=2)
+        for (p,) in con.execute("SELECT port FROM inbounds"):
+            emit(p)
+        con.close()
+    except Exception:
+        pass
 PY
-		fi
-	} | sort -u
 }
 
 # Ephemeral ports on a busy kharej exit: thousands of outbound connections
@@ -879,7 +1004,7 @@ _kz_plan_ports() {
 	((nlo > KZ_PORTS_LO)) && nlo=$KZ_PORTS_LO
 	((hi > nhi)) && nhi=$hi
 
-	local p n=0 res existing
+	local p n=0 res
 	local -a inr=()
 	while IFS= read -r p; do
 		local pa=${p%-*} pb=${p#*-}
@@ -888,11 +1013,18 @@ _kz_plan_ports() {
 			inr+=("$p")
 			n=$((n + 1))
 		fi
-	done < <(_kz_listen_ports)
-	existing=$(kz_live net.ipv4.ip_local_reserved_ports || true)
-	res=$(kz_ports_canon "$existing" "${inr[@]}")
+	done < <(_kz_listen_ports "$lo" "$hi")
+	_kz_reserved_foreign
+	res=$(kz_ports_canon "$KZ_RES_FOREIGN" "${inr[@]}")
+	# /proc/sys writes are capped at one page: a longer list is rejected or
+	# cut. Without the reservations a wider range could hand a stopped
+	# inbound's port to an outbound connection, so the range stays as is.
+	if ((${#res} > KZ_RESERVED_MAX)); then
+		_kz_note "ephemeral port range left alone: $n static ports to reserve need ${#res} bytes in ip_local_reserved_ports (limit $KZ_RESERVED_MAX)"
+		return 0
+	fi
 	if [[ -n "$res" ]]; then
-		_kz_want net.ipv4.ip_local_reserved_ports "$res" "never hand a listening port out as an ephemeral source port ($n listener(s)/inbound(s) in ${nlo}-${nhi}; existing reservations kept)"
+		_kz_want net.ipv4.ip_local_reserved_ports "$res" "never hand a static service port out as an ephemeral source port ($n listener(s)/inbound(s) in ${nlo}-${nhi}; existing reservations kept)"
 	fi
 	_kz_want net.ipv4.ip_local_port_range "$nlo $nhi" "${role:-?}: $conc estab+timewait sockets: $((nhi - nlo + 1)) ephemeral ports instead of $((hi - lo + 1))"
 	return 0
@@ -1216,6 +1348,7 @@ _kz_render_sysctl() {
 		printf '# qzop-qdisc:%s\n' "$qd"
 		printf '# qzop-locked:%s\n' "$locked"
 		printf '# qzop-unsupported: %s%s\n' "$(uname -r)" "$KZ_UNSUPPORTED"
+		[[ -n "${KZ_T[net.ipv4.ip_local_reserved_ports]:-}" ]] && printf '# qzop-reserved-before: %s\n' "$KZ_RES_BEFORE"
 		for k in "${KZ_KEYS[@]}"; do
 			s=${KZ_STATE[$k]}
 			printf '\n# %s\n' "${KZ_WHY[$k]}"
@@ -1332,7 +1465,7 @@ LimitNOFILE=$KZ_NOFILE"
 
 # Significant content = non-comment lines + qzop metadata comments.
 _kz_significant() { grep -v '^[[:space:]]*$' | grep -v '^#' || true; }
-_kz_sig_meta() { grep -E '^[^#]|^# qzop-(qdisc|locked|txq|rps|unsupported):' | grep -v '^[[:space:]]*$' || true; }
+_kz_sig_meta() { grep -E '^[^#]|^# qzop-(qdisc|locked|txq|rps|unsupported|reserved-before):' | grep -v '^[[:space:]]*$' || true; }
 
 _kz_file_differs() { # PATH CONTENT
 	local f
@@ -1754,10 +1887,10 @@ _kz_v_sysctl() {
 			continue
 		fi
 		b="ok" src=""
-		if [[ "${KZ_BOOT_VAL[$k]:-}" != "$t" ]]; then
+		if ! kz_val_meets "$k" "${KZ_BOOT_VAL[$k]:-}" "$t"; then
 			b="NO" src=${KZ_BOOT_SRC[$k]:-?}
 		fi
-		if [[ "$live" != "$t" ]]; then
+		if ! kz_val_meets "$k" "$live" "$t"; then
 			_kz_vrow "$(_kz_dk "$k")" "$before" "$live" "$b" FAIL "target $t"
 		elif [[ "$b" == NO ]]; then
 			if [[ "$src" == "$QZOP_KZ_ROOT"/etc/* ]]; then

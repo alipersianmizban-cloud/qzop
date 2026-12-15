@@ -1,0 +1,210 @@
+#!/usr/bin/env bash
+#
+# Runtime regressions found on live servers (v1.0.1):
+#   - SIGHUP (SSH drop) during a state-changing run: it finishes, output
+#     moves to the log; a read-only command still just ends (rc 129)
+#   - package installs: own session (no SIGHUP), interrupted dpkg finished
+#     first, needrestart suspended, stdin /dev/null; qzop's temporary
+#     policy-rc.d is removed, an admin's never
+#   - /proc/<pid>/* of a process exiting mid-sample: no stderr noise
+#   - `ss -p` owner names without stray quotes; a multi-queue TUN is one
+#     interface, not one per queue fd
+#   - `qzop --status` on a terminal prints once and exits (chained commands)
+# Touches nothing outside a temp dir (the TUN test creates and removes one
+# interface when run as root).
+#
+# shellcheck disable=SC2034  # globals below are read by the sourced libraries
+# shellcheck disable=SC2016  # single-quoted scripts are expanded by the inner shell
+set -euo pipefail
+
+REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+T=$(mktemp -d /tmp/qzop-unit.XXXXXX)
+trap 'rm -rf -- "$T"' EXIT
+pass=0 fail=0
+
+ok() { pass=$((pass + 1)); }
+eq() { # NAME GOT WANT
+	if [[ "$2" == "$3" ]]; then
+		ok
+	else
+		fail=$((fail + 1))
+		printf 'FAIL %s: got [%s] want [%s]\n' "$1" "$2" "$3" >&2
+	fi
+}
+yes_() { # NAME cmd...
+	local n=$1
+	shift
+	if "$@"; then ok; else
+		fail=$((fail + 1))
+		printf 'FAIL %s\n' "$n" >&2
+	fi
+}
+
+export QZOP_HOME=$REPO NO_COLOR=1 QZOP_LOG_DIR="$T/log" QZOP_LOCK_FILE="$T/qzop.lock"
+# shellcheck source=lib/common.sh
+source "$REPO/lib/common.sh"
+# shellcheck source=lib/metrics.sh
+source "$REPO/lib/metrics.sh"
+# shellcheck source=lib/profiler.sh
+source "$REPO/lib/profiler.sh"
+# shellcheck source=lib/backup.sh
+source "$REPO/lib/backup.sh"
+# shellcheck source=lib/modules.sh
+source "$REPO/lib/modules.sh"
+qz_modules_load
+qz_init_colors
+
+# --- SIGHUP ---------------------------------------------------------------------
+# a state-changing run (lock held) gets a hangup mid-transaction
+hup_run() { # LOCK(0|1) -> rc; output of the run in $T/hup.out
+	bash -c '
+		set -euo pipefail
+		source "$1/lib/common.sh"
+		qz_install_traps
+		qz_enable_file_log
+		[[ "$2" == 1 ]] && qz_lock_acquire
+		echo "before the hangup"
+		kill -HUP $$
+		echo "after the hangup: still running"
+		log_info "verify ok, transaction complete"
+		exit 0' _ "$REPO" "$1" >"$T/hup.out" 2>&1
+}
+rm -rf -- "$QZOP_LOG_DIR"
+rc=0
+hup_run 1 || rc=$?
+eq "SIGHUP with the lock held: the run carries on to the end (rc 0)" "$rc" 0
+yes_ "SIGHUP: the hangup is recorded in the log" grep -q 'terminal hung up' "$QZOP_LOG_DIR/qzop.log"
+yes_ "SIGHUP: later output lands in the log" grep -q 'after the hangup: still running' "$QZOP_LOG_DIR/qzop.log"
+yes_ "SIGHUP: later log lines land once in the log" test "$(grep -c 'transaction complete' "$QZOP_LOG_DIR/qzop.log")" -eq 1
+yes_ "SIGHUP: nothing more on the dead terminal" bash -c "! grep -q 'after the hangup' '$T/hup.out'"
+rc=0
+hup_run 0 || rc=$?
+eq "SIGHUP without the lock (read-only command): ends with 129" "$rc" 129
+
+# --- package installs -----------------------------------------------------------------
+mkdir -p "$T/bin" "$T/dpkg/updates"
+cat >"$T/bin/apt-get" <<'EOF'
+#!/bin/bash
+{
+	printf 'apt-get %s\n' "$*"
+	printf 'env NEEDRESTART_SUSPEND=%s DEBIAN_FRONTEND=%s\n' "${NEEDRESTART_SUSPEND:-}" "${DEBIAN_FRONTEND:-}"
+	printf 'sid %s parent-sid %s\n' "$(ps -o sid= -p $$ | tr -d ' ')" "$QZ_TEST_SID"
+	[[ -t 0 ]] && echo "stdin tty" || echo "stdin not a tty"
+} >>"$QZ_TEST_LOG"
+exit "${QZ_TEST_APT_RC:-0}"
+EOF
+cat >"$T/bin/dpkg" <<'EOF'
+#!/bin/bash
+printf 'dpkg %s\n' "$*" >>"$QZ_TEST_LOG"
+rm -f "$QZOP_DPKG_DIR"/updates/*
+EOF
+chmod +x "$T/bin/apt-get" "$T/bin/dpkg"
+export QZ_TEST_LOG="$T/pkg.log" QZOP_DPKG_DIR="$T/dpkg" QZ_TEST_SID
+QZ_TEST_SID=$(ps -o sid= -p $$ | tr -d ' ')
+: >"$T/dpkg/updates/0003"
+: >"$QZ_TEST_LOG"
+(PATH="$T/bin:$PATH" qz_apt_install dnsmasq) || true
+yes_ "dpkg interrupted: dpkg --configure -a runs first" grep -q '^dpkg .*--configure -a' "$QZ_TEST_LOG"
+eq "dpkg recovery comes before apt-get" "$(grep -m1 -oE '^(dpkg|apt-get)' "$QZ_TEST_LOG")" dpkg
+yes_ "apt-get install, conffiles kept, lock wait" grep -qE '^apt-get .*Lock::Timeout=[0-9]+.*--force-confold install dnsmasq' "$QZ_TEST_LOG"
+yes_ "needrestart suspended (no x-ui/backhaul restarts), noninteractive" grep -q 'NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive' "$QZ_TEST_LOG"
+yes_ "stdin is never the terminal" grep -q 'stdin not a tty' "$QZ_TEST_LOG"
+if setsid --help 2>&1 | grep -q -- --wait; then
+	sids=$(awk '/^sid / { print ($2 != $4) ? "own" : "shared" }' "$QZ_TEST_LOG" | sort -u)
+	eq "apt-get runs in its own session (no SIGHUP from the terminal)" "$sids" own
+fi
+: >"$QZ_TEST_LOG"
+(PATH="$T/bin:$PATH" qz_apt_install dnsmasq) || true
+yes_ "dpkg healthy: no recovery step" bash -c "! grep -q '^dpkg ' '$QZ_TEST_LOG'"
+: >"$QZ_TEST_LOG"
+rc=0
+(PATH="$T/bin:$PATH" QZ_TEST_APT_RC=100 qz_apt_install dnsmasq) || rc=$?
+eq "apt failure is reported (rc != 0)" "$((rc != 0))" 1
+yes_ "a failed install retries after apt-get update" grep -q '^apt-get .* update' "$QZ_TEST_LOG"
+
+# policy-rc.d: only qzop's own temporary guard is ever removed
+DZ_POLICY_RC=$T/policy-rc.d
+printf '#!/bin/sh\n%s\nexit 101\n' "$DZ_POLICY_MARK" >"$DZ_POLICY_RC"
+dz_policy_guard_cleanup
+yes_ "stale qzop policy-rc.d removed" test ! -e "$DZ_POLICY_RC"
+printf '#!/bin/sh\n# admin: no service starts during image build\nexit 101\n' >"$DZ_POLICY_RC"
+dz_policy_guard_cleanup
+yes_ "an admin's policy-rc.d is never touched" test -e "$DZ_POLICY_RC"
+
+# --- /proc races: a process that exits between listing and reading ------------------
+sleep 0.2 &
+gone=$!
+wait "$gone" 2>/dev/null || true
+err=$(
+	{
+		mx_pid_rss_kb "$gone"
+		mx_pid_io "$gone"
+		mx_pid_fd_usage "$gone"
+		mx_pid_comm "$gone"
+		mx_pid_cmdline "$gone"
+		mx_pid_ticks "$gone"
+		mx_pid_tun_ifaces "$gone"
+		read_first_line "/proc/$gone/status" || true
+	} 2>&1 >/dev/null
+)
+eq "vanished pid: no '/proc/<pid>/status: No such file' noise" "$err" ""
+eq "vanished pid: RSS 0" "$(mx_pid_rss_kb "$gone")" 0
+# many short-lived processes while sampling (the 2 s audit window)
+err=$(
+	for i in $(seq 1 40); do (sleep 0.0$((i % 9 + 1))) & done
+	for p in $(jobs -p); do mx_pid_rss_kb "$p" >/dev/null; mx_pid_fd_usage "$p" >/dev/null; done
+	wait
+) 2>&1
+eq "churning processes: stderr stays clean" "$err" ""
+
+# --- ss owners ---------------------------------------------------------------------
+ssp=$'udp UNCONN 0 0 127.0.0.53%lo:53 0.0.0.0:* users:(("systemd-resolve",pid=571,fd=13))\ntcp LISTEN 0 4096 127.0.0.53%lo:53 0.0.0.0:* users:(("systemd-resolve",pid=571,fd=14))'
+eq "port 53 owner: no stray quote" "$(ss_proc_names <<<"$ssp")" "systemd-resolve"
+ssp+=$'\nudp UNCONN 0 0 127.0.0.1:53 0.0.0.0:* users:(("dnsmasq",pid=9,fd=4),("dnsmasq",pid=10,fd=4))'
+eq "several owners, each once, in order" "$(ss_proc_names <<<"$ssp")" "systemd-resolve dnsmasq"
+eq "no owner info (container)" "$(ss_proc_names <<<'udp UNCONN 0 0 0.0.0.0:53 0.0.0.0:*')" ""
+
+# --- multi-queue TUN: one name per interface, not per queue fd ----------------------
+if [[ $EUID -eq 0 && -c /dev/net/tun ]] && have python3; then
+	python3 -I - "$T/tun.ready" <<'PY' &
+import fcntl, os, struct, sys, time
+TUNSETIFF, IFF_TUN, IFF_NO_PI, IFF_MULTI_QUEUE = 0x400454ca, 0x0001, 0x1000, 0x0100
+fds = []
+try:
+    for _ in range(3):
+        fd = os.open("/dev/net/tun", os.O_RDWR)
+        fcntl.ioctl(fd, TUNSETIFF, struct.pack("16sH", b"qzmq0", IFF_TUN | IFF_NO_PI | IFF_MULTI_QUEUE))
+        fds.append(fd)
+except OSError:
+    pass
+open(sys.argv[1], "w").write(str(len(fds)))
+time.sleep(20)
+PY
+	tp=$!
+	for _ in $(seq 1 50); do [[ -s "$T/tun.ready" ]] && break; sleep 0.1; done
+	if [[ "$(cat "$T/tun.ready" 2>/dev/null)" == 3 ]]; then
+		eq "multi-queue TUN (3 queue fds): listed once" "$(mx_pid_tun_ifaces "$tp" | tr '\n' ' ')" "qzmq0 "
+	else
+		printf 'SKIP multi-queue TUN test (kernel refused IFF_MULTI_QUEUE here)\n'
+	fi
+	kill "$tp" 2>/dev/null || true
+	wait "$tp" 2>/dev/null || true
+else
+	printf 'SKIP multi-queue TUN test (needs root, /dev/net/tun, python3)\n'
+fi
+
+# --- qzop --status on a terminal returns ---------------------------------------------
+if have script && [[ $EUID -eq 0 ]]; then
+	rc=0
+	timeout 120 script -qec "$REPO/qzop --status --no-color" /dev/null >"$T/status.out" 2>&1 || rc=$?
+	eq "--status on a tty prints once and exits 0 (chainable with &&)" "$rc" 0
+	yes_ "--status printed the dashboard" grep -q 'qzop' "$T/status.out"
+	rc=0
+	timeout 15 script -qec "$REPO/qzop --status --watch --interval 5 --no-color" /dev/null >/dev/null 2>&1 || rc=$?
+	eq "--status --watch keeps refreshing (until stopped)" "$rc" 124
+else
+	printf 'SKIP --status tty tests (needs root and script(1))\n'
+fi
+
+printf '\nruntime unit tests: %d passed, %d failed\n' "$pass" "$fail"
+((fail == 0))

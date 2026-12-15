@@ -8,7 +8,7 @@ qzop never applies static templates. Every finding and (from Phase 2 on) every
 change is derived from live measurements taken on the server itself. Every
 state-changing action is snapshotted first and can be rolled back.
 
-> **Status: v1.0.0 (Phase 5, complete).** Deep read-only profiler with a
+> **Status: v1.0.1 (production fixes from live Iran/Kharej nodes).** Deep read-only profiler with a
 > health score; snapshots and rollback; an adaptive kernel / socket / conntrack /
 > NIC+TUN tuner (`--tune-kernel`); a measured local DNS cache with a
 > transactional 3x-ui sync (`--tune-dns`); a Backhaul tunnel optimizer
@@ -25,7 +25,7 @@ curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/in
 sudo qzop --audit                 # read-only: evidence + health score
 sudo qzop --apply --dry-run       # what every module would change, and why
 sudo qzop --apply                 # baseline, then kernel -> dns -> tunnels -> disk -> guardian
-sudo qzop --status                # one-screen dashboard
+sudo qzop --status                # one-screen dashboard, printed once (--watch to refresh)
 sudo qzop --audit --compare <baseline-id>   # IMPROVED / UNCHANGED / REGRESSED
 ```
 
@@ -38,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/in
 Options go after `bash -s --`, for example to install a specific branch or tag:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash -s -- --ref v1.0.0
+curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash -s -- --ref v1.0.1
 ```
 
 The installer puts qzop in `/opt/qzop`, links `/usr/local/bin/qzop`, installs
@@ -56,7 +56,7 @@ Each release (`vX.Y.Z` tag) also publishes `qzop-vX.Y.Z.tar.gz`, `install.sh` an
 `SHA256SUMS` on the GitHub release page, for offline installs:
 
 ```bash
-sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v1.0.0.tar.gz
+sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v1.0.1.tar.gz
 ```
 
 ### Updating
@@ -64,7 +64,7 @@ sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v1.0.0.tar.gz
 ```bash
 sudo qzop --update                 # same ref as installed (or QZOP_UPDATE_REF), atomic swap
 sudo qzop --update --check         # is there a newer commit? (rc 10 = yes)
-sudo qzop --update --ref v1.0.0    # a specific branch / tag / commit
+sudo qzop --update --ref v1.0.1    # a specific branch / tag / commit
 sudo qzop --update --from qzop.tar.gz   # offline / air-gapped servers
 sudo qzop --update --revert        # swap back to the previous install
 ```
@@ -88,6 +88,18 @@ keys are accepted, with safe characters only, and environment variables win:
 below). Numeric keys accept whole numbers only; anything else is reported and
 ignored.
 
+### SSH drops during a run
+
+A state-changing run (`--apply`, a `--tune-*` module, `--rollback`) that loses
+its terminal (SIGHUP) does **not** stop half way: it moves its output to
+`/var/log/qzop/qzop.log`, answers any remaining question with "no", and
+finishes each transaction with its verify or its automatic rollback. Package
+installs (dnsmasq) run in their own session with `needrestart` suspended (no
+x-ui/backhaul restarts), finish an interrupted `dpkg` first, and never leave
+qzop's temporary `policy-rc.d` behind. `sudo qzop --apply --detach` runs the
+whole pipeline as a transient systemd unit, fully independent of the SSH
+session (`journalctl -fu qzop-apply-<time>` to re-attach).
+
 ## Usage
 
 | Command | What it does |
@@ -100,8 +112,9 @@ ignored.
 | `sudo qzop --audit --compare ID` | Measure now, diff against a snapshot's metrics: IMPROVED / UNCHANGED / REGRESSED (`--json` too) |
 | `sudo qzop --apply [--yes]` | Whole pipeline: baseline snapshot → kernel → dns → backhaul → disk → guardian, each verified with its own auto-rollback |
 | `sudo qzop --apply --dry-run` | Every module's plan; nothing written |
-| `sudo qzop --status` | One-screen dashboard, refreshed every 10 s (`--once` for one frame) |
-| `sudo qzop --status --live` | Per-interface / per-process rates, refreshed every 2 s |
+| `sudo qzop --status` | One-screen dashboard, printed once (exit 0: safe after `&&` and in scripts) |
+| `sudo qzop --status --watch` | The same, refreshed every 10 s until Ctrl-C (`-w`, `--interval N`) |
+| `sudo qzop --status --live [--watch]` | Per-interface / per-process rates over a 2 s sample |
 | `sudo qzop --guardian` / `--verify` / `--remove` | Install / check / remove the qzop-guardian + hourly qzop-logrotate timers |
 | `sudo qzop --guardian-tick [--dry-run] [--only kernel,dns,tunnels,disk]` | One closed-loop pass by hand (what the timer runs) |
 | `sudo qzop --guardian-unfreeze KEY\|all` | Close a circuit breaker / lift the SSH dead-man freeze |
@@ -175,7 +188,7 @@ Each run first measures the host with the same code as `--audit` (silently,
 | RAM tier (≤1 / 1–2 / 2–4 / >4 GiB) | per-socket buffer cap 8/16/32/64 MiB, `tcp_mem` 8/10/12/15 % of RAM, backlog floors, conntrack budget |
 | RTT p90 of live sockets (user side) and of the backhaul tunnel sockets (tunnel peer, measured separately; 5 pings to `remote_addr` when no TCP tunnel socket is up) × link rate | `rmem_max`/`wmem_max`/`tcp_rmem`/`tcp_wmem` = 2×BDP over the larger measured RTT, rounded to a power of two, ≥4 MiB, ≤ tier cap (100 ms, labelled "assumed", only when nothing could be measured) |
 | BBR target or live | `tcp_notsent_lowat=131072` (only replaces the kernel's "unlimited" default) |
-| kharej-exit role with ≥ 1000 established + TIME_WAIT sockets (`--port-range` / `--no-port-range`) | `ip_local_port_range` widened to `10240 65535` (never narrowed); every listening port and xray inbound port in the new range goes into `ip_local_reserved_ports` first (existing reservations kept) |
+| kharej-exit role with ≥ 1000 established + TIME_WAIT sockets (`--port-range` / `--no-port-range`) | `ip_local_port_range` widened to `10240 65535` (never narrowed); the **static** service ports in the new range go into `ip_local_reserved_ports` first: TCP listeners, UDP sockets bound outside the current ephemeral range, inbound ports from xray `config.json` / `x-ui.db`, backhaul `bind_addr`, WireGuard. The thousands of unconnected UDP sockets xray holds for outbound traffic are never reserved (that would starve the pool being widened). Existing reservations are kept and recorded (`# qzop-reserved-before:`); the list is written in the kernel's compacted `a-b` form and compared as a port set, so compaction or ports reserved later by others never fail verify. A list over 3800 bytes (one procfs page) leaves the range alone |
 | `tcp_available_congestion_control`, module tree | `bbr` + `fq`; `modprobe tcp_bbr` and `/etc/modules-load.d/99-qzop-bbr.conf` when BBR is a module; current algorithm kept when the kernel has no BBR |
 | softnet drops / `time_squeeze` in the window | `netdev_max_backlog` (doubled when dropping), `netdev_budget`/`_usecs` only when squeezed |
 | conntrack fill and drops | `nf_conntrack_max` ≈ 5 % of RAM (≥ 2× live count), buckets = max/4 (also as a module option), `tcp_timeout_established` 7200 only when ≥ 50 % full or dropping |
@@ -454,11 +467,11 @@ sudo tests/smoke.sh        # test VM / CI only: really applies and rolls back Ph
 ### Releasing
 
 ```bash
-git tag -a v1.0.0 -m "qzop v1.0.0" && git push origin v1.0.0
+git tag -a v1.0.1 -m "qzop v1.0.1" && git push origin v1.0.1
 ```
 
 The `release` workflow re-runs ShellCheck and the unit tests, checks that the
-tag equals `QZOP_VERSION`, and publishes `qzop-v1.0.0.tar.gz`, `install.sh` and
+tag equals `QZOP_VERSION`, and publishes `qzop-v1.0.1.tar.gz`, `install.sh` and
 `SHA256SUMS` on the GitHub release.
 ```
 

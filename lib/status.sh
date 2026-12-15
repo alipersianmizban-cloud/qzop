@@ -364,25 +364,32 @@ _st_dashboard() {
 
 status_usage() {
 	cat <<EOF
-Usage: qzop --status [--once] [--interval SECONDS] [--live]
+Usage: qzop --status [--watch|-w] [--interval SECONDS] [--live]
 
-  (default)   one-screen dashboard; refreshes every 10s on a terminal
-  --once      print one screen and exit (default when not on a terminal)
-  --interval  refresh period (dashboard: 5..300, --live: 1..60 seconds)
-  --live      per-interface / per-process rates (Phase 1 view, 2s refresh)
+  (default)     print the dashboard once and exit 0 (safe in scripts and
+                after &&: sudo qzop --apply --yes && sudo qzop --status)
+  --watch, -w   keep refreshing on a terminal until Ctrl-C
+  --interval N  refresh period, implies --watch (dashboard: 5..300,
+                --live: 1..60 seconds)
+  --live        per-interface / per-process rates over a 2 s sample
+  --once        accepted for compatibility (it is the default)
 EOF
 }
 
 status_main() {
-	local once=0 interval="" live=0
+	# one frame by default: a status that never returns would block
+	# `qzop --apply --yes && qzop --status` and every script that calls it
+	local once=1 watch=0 force_once=0 interval="" live=0
 	while (($#)); do
 		case "$1" in
-		--once) once=1 ;;
+		--once) force_once=1 ;;
+		--watch | -w) watch=1 ;;
 		--live) live=1 ;;
 		--interval)
 			shift
 			if ! { is_uint "${1:-}" && (($1 >= 1 && $1 <= 300)); }; then die "--interval needs 1..300 seconds"; fi
 			interval=$1
+			watch=1
 			;;
 		-h | --help)
 			status_usage
@@ -392,6 +399,7 @@ status_main() {
 		esac
 		shift
 	done
+	((watch && !force_once)) && once=0
 	[[ -t 1 ]] || once=1
 	_qz_init_glyphs
 	if ((!once)); then

@@ -70,7 +70,7 @@ mx_uptime() {
 mx_pid_cmdline() {
 	local pid=$1 out=""
 	[[ -r "/proc/$pid/cmdline" ]] || return 1
-	out=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)
+	out=$(tr '\0' ' ' 2>/dev/null <"/proc/$pid/cmdline" || true)
 	printf '%s\n' "${out% }"
 }
 
@@ -80,7 +80,7 @@ mx_pid_comm() { read_first_line "/proc/$1/comm" 2>/dev/null || true; }
 mx_pid_name() {
 	local pid=$1 argv0=""
 	if [[ -r "/proc/$pid/cmdline" ]]; then
-		IFS= read -r -d '' argv0 <"/proc/$pid/cmdline" 2>/dev/null || true
+		IFS= read -r -d '' argv0 2>/dev/null <"/proc/$pid/cmdline" || true
 	fi
 	if [[ -n "$argv0" ]]; then
 		printf '%s\n' "${argv0##*/}"
@@ -113,7 +113,7 @@ mx_pid_io() {
 	}
 	while read -r k v; do
 		case "$k" in rchar: | wchar:) total=$((total + v)) ;; esac
-	done <"/proc/$pid/io" 2>/dev/null || true
+	done 2>/dev/null <"/proc/$pid/io" || true
 	echo "$total"
 }
 
@@ -124,7 +124,7 @@ mx_pid_rss_kb() {
 			echo "$v"
 			return 0
 		}
-	done <"/proc/$1/status" 2>/dev/null || true
+	done 2>/dev/null <"/proc/$1/status" || true
 	echo 0
 }
 
@@ -139,24 +139,29 @@ mx_pid_fd_usage() {
 			limit=$(awk '{print $4}' <<<"$line")
 			break
 		fi
-	done <"/proc/$pid/limits" 2>/dev/null || true
+	done 2>/dev/null <"/proc/$pid/limits" || true
 	printf '%s %s\n' "$open" "${limit:-unknown}"
 }
 
 # TUN/TAP interfaces owned by a pid (from /proc/<pid>/fdinfo "iff:" lines).
 # This maps a tunnel process to its exact kernel interface, no guessing.
 mx_pid_tun_ifaces() {
-	local pid=$1 fd target info line
+	local pid=$1 fd line
 	local -a out=()
+	local -A seen=()
 	[[ -d "/proc/$pid/fd" ]] || return 0
-	for fd in "/proc/$pid/fd/"*; do
-		target=$(readlink "$fd" 2>/dev/null || true)
-		[[ "$target" == "/dev/net/tun" ]] || continue
-		info="/proc/$pid/fdinfo/${fd##*/}"
+	# one find for all fds: a busy tunnel holds thousands of sockets, and a
+	# readlink per fd would fork thousands of processes per audit/tick.
+	# A multi-queue TUN is open once per queue: each name is listed once.
+	while IFS= read -r fd; do
+		[[ "$fd" =~ ^[0-9]+$ ]] || continue
 		while IFS= read -r line; do
-			[[ "$line" =~ ^iff:[[:space:]]*(.+)$ ]] && out+=("${BASH_REMATCH[1]}")
-		done <"$info" 2>/dev/null || true
-	done
+			if [[ "$line" =~ ^iff:[[:space:]]*(.+)$ && -z "${seen[${BASH_REMATCH[1]}]:-}" ]]; then
+				seen[${BASH_REMATCH[1]}]=1
+				out+=("${BASH_REMATCH[1]}")
+			fi
+		done 2>/dev/null <"/proc/$pid/fdinfo/$fd" || true
+	done < <(find "/proc/$pid/fd" -mindepth 1 -maxdepth 1 -lname /dev/net/tun -printf '%f\n' 2>/dev/null || true)
 	((${#out[@]})) && printf '%s\n' "${out[@]}"
 	return 0
 }
@@ -168,7 +173,7 @@ mx_pid_unit() {
 		if [[ "$line" =~ /([^/]+\.service)(/|$) ]]; then
 			unit=${BASH_REMATCH[1]}
 		fi
-	done <"/proc/$pid/cgroup" 2>/dev/null || true
+	done 2>/dev/null <"/proc/$pid/cgroup" || true
 	printf '%s\n' "$unit"
 }
 
@@ -242,7 +247,7 @@ mx_softnet_snapshot() {
 		read -r -a f <<<"$line"
 		drop=$((drop + 16#${f[1]:-0}))
 		squeeze=$((squeeze + 16#${f[2]:-0}))
-	done </proc/net/softnet_stat 2>/dev/null || true
+	done 2>/dev/null </proc/net/softnet_stat || true
 	printf '%s %s\n' "$drop" "$squeeze"
 }
 

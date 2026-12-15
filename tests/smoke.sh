@@ -578,10 +578,16 @@ if ((sd)); then
 	"$QZ" --guardian --verify >"$T0.out" 2>&1 || bad "guardian verify failed: $(grep FAIL "$T0.out" | head -5)"
 	ok "guardian --verify: timers + a detection pass end to end"
 	gd_idle
+	# --detach: the pipeline as a transient systemd unit (disk is already
+	# applied above, so this run is a quick no-op transaction)
+	"$QZ" --apply --detach --no-baseline --skip kernel,dns,backhaul,guardian >"$T0.out" 2>&1 ||
+		bad "apply --detach failed: $(tail -8 "$T0.out")"
+	must "apply --detach: ran as unit qzop-apply-* and reported its result" bash -c "grep -q 'qzop-apply-.* finished' '$T0.out' && grep -Eq '^disk +(no change needed|applied)' '$T0.out'"
+	gd_idle
 fi
 
 "$QZ" --status --once >"$T0.out" 2>&1 || bad "status failed: $(tail -5 "$T0.out")"
-must "status: one-screen dashboard" bash -c "grep -q 'qzop 1.0.0 status' '$T0.out' && grep -q '^ Health' '$T0.out' && grep -q '^ Kernel ' '$T0.out' && grep -q '^ Guardian' '$T0.out'"
+must "status: one-screen dashboard" bash -c "grep -Eq 'qzop [0-9]+\.[0-9]+\.[0-9]+ status' '$T0.out' && grep -q '^ Health' '$T0.out' && grep -q '^ Kernel ' '$T0.out' && grep -q '^ Guardian' '$T0.out'"
 "$QZ" --audit --compare "$base" >"$T0.out" 2>&1 || bad "compare failed: $(tail -5 "$T0.out")"
 must "compare: verdict table vs the apply baseline" bash -c "grep -q SUMMARY '$T0.out' && grep -Eq 'health-score .*(IMPROVED|UNCHANGED|REGRESSED)' '$T0.out'"
 must "compare: qdisc/cc changes reported" grep -Eq 'default-qdisc|congestion-control' "$T0.out"

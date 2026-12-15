@@ -89,7 +89,7 @@ install_deps() {
 		return 0
 	fi
 	info "installing missing packages: ${uniq[*]}"
-	local -a apt=(env DEBIAN_FRONTEND=noninteractive apt-get -y -q --no-install-recommends -o DPkg::Lock::Timeout=120)
+	local -a apt=(env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get -y -q --no-install-recommends -o DPkg::Lock::Timeout=120)
 	if ! "${apt[@]}" install "${uniq[@]}" >/dev/null 2>&1; then
 		info "refreshing package lists and retrying"
 		"${apt[@]}" update >/dev/null 2>&1 || warn "apt-get update failed"
@@ -320,7 +320,7 @@ main() {
     sudo qzop --audit            # read-only deep audit + health score
     sudo qzop --apply --dry-run  # every module's evidence-based plan, nothing written
     sudo qzop --apply            # baseline + kernel/dns/backhaul/disk/guardian, verified
-    sudo qzop --status           # one-screen dashboard
+    sudo qzop --status           # one-screen dashboard (--watch to keep refreshing)
     sudo qzop                    # interactive menu
 
 EOF

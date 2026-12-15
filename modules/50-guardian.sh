@@ -1007,6 +1007,13 @@ guardian_tick_main() {
 	fi
 	rm -f -- "$QZOP_GD_STATE_DIR/deadman"
 	gd_state_load
+	# a --tune-dns killed mid-install (kill -9, power loss) can leave its
+	# temporary policy-rc.d behind, which blocks every package's service
+	# start: we hold the lock, so no install of ours is running right now
+	if [[ -f "$DZ_POLICY_RC" ]] && grep -qxF "$DZ_POLICY_MARK" "$DZ_POLICY_RC" 2>/dev/null; then
+		((GD_DRY)) || dz_policy_guard_cleanup
+		gd_event dns.svc heal policy-rc.d "removed a stale $DZ_POLICY_RC left by an interrupted --tune-dns"
+	fi
 	GD_SSH0=$(gd_ssh_ports)
 	AUDIT_SILENT=1
 	audit_collect 2 >/dev/null 2>&1

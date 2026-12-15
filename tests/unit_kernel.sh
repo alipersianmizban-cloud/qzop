@@ -22,6 +22,14 @@ eq() { # NAME GOT WANT
 		printf 'FAIL %s: got [%s] want [%s]\n' "$1" "$2" "$3" >&2
 	fi
 }
+no_() { # NAME cmd...
+	local n=$1
+	shift
+	if "$@"; then
+		fail=$((fail + 1))
+		printf 'FAIL %s (expected false)\n' "$n" >&2
+	else ok; fi
+}
 yes_() { # NAME cmd...
 	local n=$1
 	shift
@@ -182,6 +190,104 @@ if [[ $EUID -eq 0 ]] && unshare -m true 2>/dev/null; then
 else
 	printf 'SKIP host-locked EROFS test (needs root + unshare)\n'
 fi
+
+# --- ip_local_reserved_ports on a busy kharej exit (NET01 regression) --------
+# 1,342 xray UDP outbound sockets inside the ephemeral range must not be
+# reserved; only static listeners / configured inbounds are.
+eq "ports within: compacted live satisfies a list" "$(kz_ports_within "1180,1181,1182" "1180-1182" && echo y || echo n)" y
+eq "ports within: pre-existing extra reservations are fine" "$(kz_ports_within "443,8443" "80,443,1000-2000,8443" && echo y || echo n)" y
+eq "ports within: a missing port is not" "$(kz_ports_within "443,8444" "443,8443" && echo y || echo n)" n
+eq "ports within: empty target" "$(kz_ports_within "" "1-2" && echo y || echo n)" y
+yes_ "val meets: reserved ports by set" kz_val_meets net.ipv4.ip_local_reserved_ports "1180-1182,5000" "5000,1180,1181,1182"
+yes_ "val meets: other keys by normalised string" kz_val_meets net.ipv4.tcp_rmem "4096	131072 6291456" "4096 131072  6291456"
+printf '8080-8082\n' >"$P/net/ipv4/ip_local_reserved_ports"
+_kz_reset
+_kz_want net.ipv4.ip_local_reserved_ports "8080,8081,8082" test
+eq "reserved ports: kernel-compacted live counts as ok (no false change)" "${KZ_STATE[net.ipv4.ip_local_reserved_ports]}" ok
+
+printf '32768\t60999\n' >"$P/net/ipv4/ip_local_port_range"
+printf '50000\n' >"$P/net/ipv4/ip_local_reserved_ports"
+{
+	printf '#!/bin/bash\n'
+	printf 'case "$*" in\n'
+	printf '*-ltn*) cat <<EOF\n'
+	printf 'LISTEN 0 4096 0.0.0.0:22 0.0.0.0:*\nLISTEN 0 4096 *:443 *:*\nLISTEN 0 4096 [::]:54321 [::]:*\nLISTEN 0 4096 127.0.0.1:62789 0.0.0.0:*\nLISTEN 0 4096 0.0.0.0:3080 0.0.0.0:*\n'
+	printf 'EOF\n;;\n*-lun*) cat <<EOF\n'
+	printf 'UNCONN 0 0 127.0.0.53%%lo:53 0.0.0.0:*\nUNCONN 0 0 0.0.0.0:20000 0.0.0.0:*\n'
+	awk 'BEGIN { srand(7); for (i = 0; i < 1342; i++) printf "UNCONN 0 0 *:%d *:*\n", 32768 + int(rand() * 28231) }'
+	printf 'EOF\n;;\nesac\n'
+} >"$T/fake_ss"
+chmod +x "$T/fake_ss"
+if have python3; then
+	python3 - "$T/x-ui.db" <<'PY'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("CREATE TABLE inbounds (id INTEGER PRIMARY KEY, port INTEGER, protocol TEXT)")
+c.executemany("INSERT INTO inbounds (port, protocol) VALUES (?, ?)", [(443, "vless"), (45000, "vless"), (46113, "hysteria2")])
+c.commit()
+PY
+fi
+kz_ports_case() { # -> "reserved | range | notes"
+	(
+		QZOP_KZ_SS=$T/fake_ss XUI_DB=$T/x-ui.db XRAY_CONFIG="" QZOP_KZ_ROOT=$T/kzroot
+		BH_IDS=(bh1) BH=([bh1/cfg/bind_addr]=0.0.0.0:3080)
+		M=()
+		m_set role/detected kharej-exit
+		m_set sockets/tcp_estab 6000
+		m_set sockets/tcp_timewait 900
+		_kz_reset
+		_kz_plan_ports
+		printf '%s | %s | %s\n' "${KZ_T[net.ipv4.ip_local_reserved_ports]:-}" "${KZ_T[net.ipv4.ip_local_port_range]:-}" "${KZ_NOTES[*]:-}"
+	)
+}
+kp=$(kz_ports_case)
+res=${kp%% | *}
+if have python3; then
+	eq "NET01: only static ports reserved (TCP listeners, UDP outside range, x-ui.db inbounds, bind_addr)" "$res" "20000,45000,46113,50000,54321,62789"
+else
+	eq "NET01: only static ports reserved (no python3: no x-ui.db)" "$res" "20000,50000,54321,62789"
+fi
+yes_ "NET01: none of the 1,342 xray UDP sockets reserved" test "$(tr ',' '\n' <<<"$res" | wc -l)" -le 6
+yes_ "NET01: reservation fits one procfs page" test "${#res}" -lt 3800
+yes_ "NET01: pre-existing reservation 50000 kept" grep -q '50000' <<<"$res"
+yes_ "NET01: wide range still planned" grep -q '| 10240 65535 |' <<<"$kp"
+yes_ "NET01: 3080 (below the range) not reserved needlessly" bash -c "! grep -qw 3080 <<<'$res'"
+# kz_ports_minus / migration from a v1.0.0 list full of xray ephemeral ports
+eq "ports minus" "$(kz_ports_minus "1000-1005,2000" "1002,2000")" "1000-1001,1003-1005"
+eq "ports minus nothing" "$(kz_ports_minus "1000-1002" "")" "1000-1002"
+no_ "plan: a list with extra stale ports is not 'ok'" kz_val_same net.ipv4.ip_local_reserved_ports "443,46113,52258" "443"
+mkdir -p "$T/kzroot/etc/sysctl.d"
+# v1.0.0 wrote 50000 (admin's) + xray ephemeral ports; the kernel has them live
+printf 'net.ipv4.ip_local_reserved_ports = 46113,50000,52258,58401\n' >"$T/kzroot$KZ_F_SYSCTL"
+printf '46113,50000,52258,58401,59999\n' >"$P/net/ipv4/ip_local_reserved_ports"
+kp=$(kz_ports_case)
+res=${kp%% | *}
+yes_ "v1.0.0 list: stale ephemeral 52258/58401 dropped" bash -c "! grep -qwE '52258|58401' <<<'$res'"
+yes_ "v1.0.0 list: a port reserved by someone else since (59999) kept" grep -qw 59999 <<<"$res"
+have python3 && yes_ "v1.0.0 list: configured inbound 46113 (x-ui.db) still reserved" grep -qw 46113 <<<"$res"
+# v1.0.1 records the admin's original list and honours it on every re-run
+printf '# qzop-reserved-before: 50000\nnet.ipv4.ip_local_reserved_ports = 20000,50000\n' >"$T/kzroot$KZ_F_SYSCTL"
+printf '20000,50000\n' >"$P/net/ipv4/ip_local_reserved_ports"
+kp=$(kz_ports_case)
+yes_ "recorded original (50000) kept across re-runs" grep -qw 50000 <<<"${kp%% | *}"
+rendered=$(
+	KZ_RES_BEFORE=50000
+	KZ_KEYS=(net.ipv4.ip_local_reserved_ports) KZ_T=([net.ipv4.ip_local_reserved_ports]="20000,50000")
+	KZ_STATE=([net.ipv4.ip_local_reserved_ports]=change) KZ_WHY=([net.ipv4.ip_local_reserved_ports]=t) KZ_PREFIX=([net.ipv4.ip_local_reserved_ports]="")
+	_kz_render_sysctl
+)
+yes_ "sysctl file records the pre-qzop reservations" grep -qx '# qzop-reserved-before: 50000' <<<"$rendered"
+rm -rf -- "$T/kzroot"
+printf '50000\n' >"$P/net/ipv4/ip_local_reserved_ports"
+# a reservation list too long for /proc: range left alone, nothing reserved
+{
+	printf '#!/bin/bash\ncase "$*" in *-ltn*)\n'
+	awk 'BEGIN { for (p = 11000; p < 13000; p += 2) printf "echo \"LISTEN 0 4096 0.0.0.0:%d 0.0.0.0:*\"\n", p }'
+	printf ';; esac\n'
+} >"$T/fake_ss"
+kp=$(kz_ports_case)
+eq "too many static ports: no reservation written" "${kp%% | *}" ""
+yes_ "too many static ports: range left alone, with the reason" grep -q '|  | ephemeral port range left alone: .*limit 3800' <<<"$kp"
 
 # --- rendered files -------------------------------------------------------------
 _kz_reset

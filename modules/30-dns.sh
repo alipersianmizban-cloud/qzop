@@ -1212,24 +1212,34 @@ _dz_write() { # PATH [MODE]
 	printf '%s\n' "${DZ_FILE[$1]}" | qz_write_file "$p" "${2:-0644}"
 }
 
+DZ_POLICY_RC=${QZOP_DZ_POLICY_RC:-/usr/sbin/policy-rc.d}
+DZ_POLICY_MARK="# temporary, qzop --tune-dns"
+# Remove qzop's own temporary policy-rc.d (never an admin's): also the one a
+# killed run (kill -9, power loss) left behind.
+dz_policy_guard_cleanup() {
+	if [[ -f "$DZ_POLICY_RC" ]] && grep -qxF "$DZ_POLICY_MARK" "$DZ_POLICY_RC" 2>/dev/null; then
+		rm -f -- "$DZ_POLICY_RC"
+	fi
+	return 0
+}
+
 _dz_install() {
 	log_info "installing dnsmasq with $DZ_PKG ..."
 	local rc=0 guard=""
 	case "$DZ_PKG" in
 	apt-get)
-		# keep the package from starting dnsmasq on its defaults (0.0.0.0:53)
-		if [[ ! -e /usr/sbin/policy-rc.d ]]; then
-			guard=/usr/sbin/policy-rc.d
-			printf '#!/bin/sh\n# temporary, qzop --tune-dns\nexit 101\n' >"$guard"
+		# keep the package from starting dnsmasq on its defaults (0.0.0.0:53);
+		# removed by an exit hook too: a guard left behind would block every
+		# package's service start on this host
+		dz_policy_guard_cleanup
+		if [[ ! -e "$DZ_POLICY_RC" ]]; then
+			guard=$DZ_POLICY_RC
+			printf '#!/bin/sh\n%s\nexit 101\n' "$DZ_POLICY_MARK" >"$guard"
 			chmod 0755 "$guard"
+			qz_on_exit dz_policy_guard_cleanup
 		fi
-		DEBIAN_FRONTEND=noninteractive run_to 300 apt-get install -y -q -o Dpkg::Options::=--force-confdef \
-			-o Dpkg::Options::=--force-confold dnsmasq >/dev/null 2>&1 || {
-			run_to 300 apt-get update -q >/dev/null 2>&1 || true
-			DEBIAN_FRONTEND=noninteractive run_to 300 apt-get install -y -q -o Dpkg::Options::=--force-confdef \
-				-o Dpkg::Options::=--force-confold dnsmasq >/dev/null 2>&1
-		} || rc=$?
-		[[ -n "$guard" ]] && rm -f -- "$guard"
+		qz_apt_install dnsmasq || rc=$?
+		[[ -n "$guard" ]] && dz_policy_guard_cleanup
 		;;
 	dnf | yum) run_to 300 "$DZ_PKG" -y -q install dnsmasq >/dev/null 2>&1 || rc=$? ;;
 	apk) run_to 300 apk add -q dnsmasq >/dev/null 2>&1 || rc=$? ;;

@@ -90,9 +90,9 @@ ${C_BOLD}USAGE${C_RESET}
         --no-pmtu               skip DF-ping path-MTU probes
         --baseline              record a metrics snapshot to compare against later
         --compare ID            live metrics vs a snapshot: IMPROVED/UNCHANGED/REGRESSED
-  qzop --status [--once] [--interval N] [--live]
-                                one-screen dashboard (modules, tunnels, guardian, snapshots);
-                                --live = per-interface/per-process rates
+  qzop --status [--watch|-w] [--interval N] [--live]
+                                one-screen dashboard (modules, tunnels, guardian, snapshots),
+                                printed once; --watch refreshes; --live = per-interface/process rates
   qzop --backup [--reason TEXT] atomic snapshot to $QZOP_BACKUP_ROOT/<timestamp>/
   qzop --list-backups           list snapshots
   qzop --rollback [latest|undo|baseline|ID] [--dry-run] [--diff] [--yes] [--no-restart] [--include-db]

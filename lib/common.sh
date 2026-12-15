@@ -22,7 +22,7 @@ _QZOP_COMMON_LOADED=1
 # ---------------------------------------------------------------------------
 # Constants & tunables (all overridable through the environment)
 # ---------------------------------------------------------------------------
-QZOP_VERSION="1.0.0"
+QZOP_VERSION="1.0.1"
 QZOP_PHASE="5"
 : "${QZOP_CONFIG:=/etc/qzop/qzop.conf}"
 : "${QZOP_HOME:=/opt/qzop}"
@@ -197,7 +197,39 @@ qz_install_traps() {
 	trap _qz_run_exit_hooks EXIT
 	trap 'exit 130' INT
 	trap 'exit 143' TERM
-	trap 'exit 129' HUP
+	trap _qz_on_hup HUP
+}
+
+# SIGHUP = the terminal went away (SSH dropped). A read-only command just
+# ends. A state-changing run (it holds the lock) must never stop half way:
+# a transaction cut between apply and verify would skip its rollback. It
+# moves its output to the log, answers any later question with "no" (stdin
+# is /dev/null, so an unconfirmed module aborts cleanly) and carries on.
+_QZ_DETACHED=0 _QZ_HUP_LOG=""
+_qz_on_hup() {
+	if [[ -z "$QZOP_LOCK_FD" && -z "$_QZOP_LOCK_DIR" ]]; then
+		exit 129
+	fi
+	((_QZ_DETACHED)) && return 0
+	_QZ_DETACHED=1
+	local f=${QZOP_LOG_FILE:-}
+	if [[ -z "$f" ]]; then
+		mkdir -p "$QZOP_LOG_DIR" 2>/dev/null || true
+		f="$QZOP_LOG_DIR/qzop.log"
+	fi
+	# a bare exec: inside `{ ...; } 2>/dev/null` bash would restore the old
+	# (dead terminal) stderr when the group ends
+	if : 2>/dev/null >>"$f"; then
+		exec </dev/null >>"$f" 2>&1
+	else
+		exec </dev/null >/dev/null 2>&1
+	fi
+	qz_init_colors
+	# stderr IS the log now: _qz_log must not write each line twice
+	_QZ_HUP_LOG=$f QZOP_LOG_FILE=""
+	printf '%s WARN  [%s] terminal hung up (SSH dropped?): continuing unattended, the run finishes and verifies or rolls back; output continues here\n' \
+		"$(date -Is)" "$$"
+	return 0
 }
 
 # First thing in a `( ... )` that runs a module while the parent holds the
@@ -228,7 +260,8 @@ run_to() {
 read_first_line() {
 	local f=$1 line=""
 	[[ -r "$f" ]] || return 1
-	IFS= read -r line <"$f" || [[ -n "$line" ]] || return 1
+	# /proc/<pid>/* of a process that exits right now: no stderr noise
+	{ IFS= read -r line <"$f"; } 2>/dev/null || [[ -n "$line" ]] || return 1
 	printf '%s\n' "$line"
 }
 
@@ -545,6 +578,41 @@ qz_lock_try() {
 	qz_on_exit qz_lock_release
 	log_debug "lock acquired ($lock)"
 	return 0
+}
+
+# ---------------------------------------------------------------------------
+# Package installation that survives an SSH drop and never leaves dpkg half
+# done: apt/dpkg run in their own session (no SIGHUP from the terminal),
+# unattended, with conffiles kept, needrestart suspended (it would restart
+# x-ui/backhaul units on Ubuntu 22.04+), and an interrupted dpkg finished
+# first. Output goes to the qzop log.
+# ---------------------------------------------------------------------------
+: "${QZOP_DPKG_DIR:=/var/lib/dpkg}"
+qz_dpkg_interrupted() { compgen -G "$QZOP_DPKG_DIR/updates/[0-9]*" >/dev/null 2>&1; }
+
+# qz_detached_run SECS CMD...: in a new session, stdin /dev/null, output to
+# the log; rc of CMD (setsid --wait), lock fd closed
+qz_detached_run() {
+	local secs=$1 log=${QZOP_LOG_FILE:-${_QZ_HUP_LOG:-/dev/null}}
+	shift
+	if have setsid && setsid --help 2>&1 | grep -q -- '--wait'; then
+		qz_nolock run_to "$secs" setsid --wait "$@" </dev/null >>"$log" 2>&1
+	else
+		qz_nolock run_to "$secs" "$@" </dev/null >>"$log" 2>&1
+	fi
+}
+
+qz_apt_install() { # PKG...
+	local -a env=(env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l APT_LISTCHANGES_FRONTEND=none)
+	local -a apt=(apt-get -y -q -o DPkg::Lock::Timeout=180 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+	if qz_dpkg_interrupted; then
+		log_warn "dpkg was interrupted earlier (half-installed packages): running dpkg --configure -a first"
+		qz_detached_run 1800 "${env[@]}" dpkg --force-confdef --force-confold --configure -a ||
+			log_warn "dpkg --configure -a did not finish (lock held by another apt?): apt-get will retry"
+	fi
+	qz_detached_run 1800 "${env[@]}" "${apt[@]}" install "$@" && return 0
+	qz_detached_run 600 "${env[@]}" "${apt[@]}" update || true
+	qz_detached_run 1800 "${env[@]}" "${apt[@]}" install "$@"
 }
 
 # qz_nolock CMD...: run CMD without the lock fd, for anything that may leave

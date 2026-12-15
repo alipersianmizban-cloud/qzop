@@ -33,6 +33,8 @@ jobs:
         run: sudo tests/unit_guardian.sh
       - name: compare unit tests (verdicts, tolerances, baseline pruning) + MSS clamp rendering checked by nft -c
         run: sudo apt-get install -y -qq nftables >/dev/null && sudo tests/unit_compare.sh
+      - name: runtime regressions (SIGHUP mid-run, apt/dpkg recovery, /proc races, ss owners, multi-queue TUN, --status once)
+        run: sudo tests/unit_runtime.sh
       - name: self-updater tests (staging, corrupt archives, revert) + real GitHub download
         run: sudo QZOP_TEST_NETWORK=1 QZOP_TEST_REF=${{ github.sha }} tests/test_update.sh
 

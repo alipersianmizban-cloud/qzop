@@ -522,6 +522,14 @@ bh_normalize() {
 }
 
 # Interfaces that can carry a tunnel (never the underlay ethernet/bridge/lo)
+# ss_proc_names < `ss -p` lines -> the owning process names, unquoted, each
+# once, in order of appearance ("systemd-resolve dnsmasq"). One socket can
+# list several owners: users:(("nginx",pid=1,fd=6),("nginx",pid=2,fd=6)).
+ss_proc_names() {
+	{ grep -oE '\("[^"]+",pid=' || true; } | sed -E 's/^\("//; s/",pid=$//' |
+		awk '!seen[$0]++' | tr '\n' ' ' | sed 's/ $//'
+}
+
 bh_tunnel_kind() {
 	case "$(iface_kind "$1")" in
 	tun | none | gre | ipip | sit | ip6gre | ip6tnl) return 0 ;;
@@ -1256,7 +1264,7 @@ section_conntrack() {
 					esac
 				done
 			done
-		} <"$f" 2>/dev/null || true
+		} 2>/dev/null <"$f" || true
 		m_set kernel/conntrack_drop "$drop"
 		m_set kernel/conntrack_insert_failed "$ifail"
 		m_set kernel/conntrack_early_drop "$edrop"
@@ -1716,7 +1724,7 @@ section_dns() {
 		nameserver*) servers+=("$(awk '{print $2}' <<<"$line")") ;;
 		options*) opts+="${line#options} " ;;
 		esac
-	done <"$rc" 2>/dev/null || true
+	done 2>/dev/null <"$rc" || true
 	ns="${servers[*]:-none}"
 	m_set dns/resolv_conf_symlink "${target:-no}"
 	m_set dns/nameservers "$ns"
@@ -1732,8 +1740,7 @@ section_dns() {
 	# Port 53 listener
 	local listener="none" users=""
 	if have ss; then
-		users=$(ss -H -lntup 'sport = :53' 2>/dev/null | grep -oE 'users:\(\("[^"]+"' | sed 's/users:(("//' | sort -u | tr '\n' ' ' || true)
-		users=$(trim "$users")
+		users=$(ss -H -lntup 'sport = :53' 2>/dev/null | ss_proc_names || true)
 		[[ -n "$users" ]] && listener=$users
 		if [[ -z "$users" ]] && ss -H -lnu 'sport = :53' 2>/dev/null | grep -q .; then listener="unknown process"; fi
 	fi

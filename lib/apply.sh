@@ -21,7 +21,7 @@ QZ_APPLY_STEPS=(kernel dns backhaul disk guardian)
 
 apply_usage() {
 	cat <<EOF
-Usage: qzop --apply [--yes] [--dry-run] [--skip LIST] [--mss-clamp] [--no-baseline]
+Usage: qzop --apply [--yes] [--dry-run] [--detach] [--skip LIST] [--mss-clamp] [--no-baseline]
 
 Runs the whole pipeline: baseline snapshot, then ${QZ_APPLY_STEPS[*]}.
   --yes          no prompts (idle tunnels are still never disabled unattended)
@@ -30,6 +30,11 @@ Runs the whole pipeline: baseline snapshot, then ${QZ_APPLY_STEPS[*]}.
   --mss-clamp    also clamp TCP MSS on packet tunnels whose PMTU < 1500
                  (nftables table inet qzop_mss; removed by --rollback)
   --no-baseline  do not record the metrics baseline snapshot
+  --detach       run as a transient systemd unit (implies --yes) and follow
+                 its output: an SSH drop cannot touch the run at all
+                 (re-attach: journalctl -fu qzop-apply-<time>)
+A plain run survives an SSH drop too: it finishes (verify or rollback) with
+its output in /var/log/qzop/qzop.log.
 Each module snapshots first and rolls itself back when its verify fails.
 Undo everything: qzop --rollback <baseline id printed at the end>
 EOF
@@ -46,10 +51,11 @@ _ap_args_for() {
 AP_MSS=0
 
 apply_main() {
-	local dry=0 skip="" baseline=1 id rc res snap rf base=""
-	local -a steps=() margs=() rows=()
+	local dry=0 skip="" baseline=1 id rc res snap rf base="" detach=0
+	local -a steps=() margs=() rows=() fwd=()
 	while (($#)); do
 		case "$1" in
+		--detach) detach=1 ;;
 		--yes | -y) QZOP_ASSUME_YES=1 ;;
 		--dry-run | --plan) dry=1 ;;
 		--skip)
@@ -65,8 +71,13 @@ apply_main() {
 			;;
 		*) die "--apply: unknown option $1 (see qzop --apply --help)" 2 ;;
 		esac
+		[[ "$1" == --detach ]] || fwd+=("$1")
 		shift
 	done
+	if ((detach && !dry)); then
+		_ap_detached "${fwd[@]}"
+		return
+	fi
 	for id in "${QZ_APPLY_STEPS[@]}"; do
 		[[ ",$skip," == *",$id,"* ]] && continue
 		[[ "${QZ_MOD_STATUS[$id]:-}" == ready ]] || continue
@@ -95,6 +106,9 @@ apply_main() {
 	qz_lock_acquire
 	printf '%sqzop %s --apply%s: baseline -> %s\n' "$C_BOLD" "$QZOP_VERSION" "$C_RESET" "${steps[*]// / -> }"
 	printf '  each module shows its plan, snapshots, verifies live and rolls itself back on failure\n'
+	if [[ -n "${SSH_CONNECTION:-}" && -t 1 && -z "${TMUX:-}${STY:-}" && -z "${INVOCATION_ID:-}" ]]; then
+		log_info "over SSH: a dropped connection does not stop this run (it finishes in /var/log/qzop/qzop.log); qzop --apply --detach is fully independent of the session"
+	fi
 	qz_confirm "Run the pipeline now?" || die "aborted by user" 1
 
 	if ((baseline)); then
@@ -145,6 +159,46 @@ apply_main() {
 	done
 	_ap_summary "$base" "${rows[@]}"
 	((failed == 0))
+}
+
+# `--apply --detach`: the pipeline runs as a transient systemd service (PID 1
+# owns it, no terminal, no SIGHUP); this process only shows its journal and
+# returns its exit status. Ctrl-C / an SSH drop end the viewer, not the run.
+_ap_detached() { # forwarded args (without --detach)
+	require_root --apply
+	{ has_systemd && have systemd-run; } || die "--detach needs systemd (systemd-run): run qzop --apply --yes inside tmux/screen instead" 2
+	local unit rc=0 jpid="" line
+	unit="qzop-apply-$(date +%Y%m%d-%H%M%S)"
+	log_info "starting $unit (re-attach any time: journalctl -fu $unit)"
+	if have journalctl; then
+		# show the unit's journal until systemd logs the unit's end
+		# ("Deactivated successfully" / "Failed with result"): every line of
+		# the run is shown even when journald lags behind the exit
+		(
+			while IFS= read -r line; do
+				printf '%s\n' "$line"
+				[[ "$line" == *"$unit.service: Deactivated successfully"* || "$line" == *"$unit.service: Failed with result"* ]] && break
+			done < <(journalctl -q -f -o cat -u "$unit" --since now 2>/dev/null)
+			kill "$!" 2>/dev/null || true
+		) &
+		jpid=$!
+	fi
+	systemd-run --quiet --wait --collect --unit "$unit" --description "qzop --apply (detached)" \
+		--setenv=NO_COLOR=1 --setenv=QZOP_ASSUME_YES=1 \
+		"$QZOP_HOME/qzop" --apply --yes "$@" || rc=$?
+	if [[ -n "$jpid" ]]; then
+		local i
+		for ((i = 0; i < 100; i++)); do
+			kill -0 "$jpid" 2>/dev/null || break
+			sleep 0.1
+		done
+		kill "$jpid" 2>/dev/null || true
+		wait "$jpid" 2>/dev/null || true
+		# the follower of a viewer that timed out must not linger
+		pkill -f -- "journalctl -q -f -o cat -u $unit" 2>/dev/null || true
+	fi
+	if ((rc == 0)); then log_ok "$unit finished"; else log_error "$unit ended with rc=$rc (journalctl -u $unit)"; fi
+	return "$rc"
 }
 
 # _ap_summary BASELINE ROW... (row: id<TAB>result<TAB>snapshot)
