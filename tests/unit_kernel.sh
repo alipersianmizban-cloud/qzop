@@ -272,6 +272,7 @@ kp=$(kz_ports_case)
 yes_ "recorded original (50000) kept across re-runs" grep -qw 50000 <<<"${kp%% | *}"
 rendered=$(
 	KZ_RES_BEFORE=50000
+	# shellcheck disable=SC2030  # local to this rendering subshell on purpose
 	KZ_KEYS=(net.ipv4.ip_local_reserved_ports) KZ_T=([net.ipv4.ip_local_reserved_ports]="20000,50000")
 	KZ_STATE=([net.ipv4.ip_local_reserved_ports]=change) KZ_WHY=([net.ipv4.ip_local_reserved_ports]=t) KZ_PREFIX=([net.ipv4.ip_local_reserved_ports]="")
 	_kz_render_sysctl
@@ -367,6 +368,69 @@ eq "bdp rtt: floor" "$KZ_BDP_RTT" 20
 KZ_TRTT=0 KZ_RTT=100 KZ_RTT_MEASURED=0
 _kz_bdp_rtt
 eq "bdp rtt: assumed" "$KZ_BDP_RTT/$KZ_BDP_RTT_SRC" "100/assumed"
+
+# --- v1.0.4: conntrack hash rounded by the kernel (Ubuntu 26.04, 3.7 GiB KVM) ----
+# nf_conntrack_max 521216 -> target buckets 130304; the kernel stores 130560
+# (whole 4 KiB pages of 8-byte heads): v1.0.3 failed verify and rolled back
+eq "hash step, 4 KiB pages" "$(QZOP_PAGESIZE=4096 qz_ct_hash_quantum)" 512
+eq "hash step, 64 KiB pages" "$(QZOP_PAGESIZE=65536 qz_ct_hash_quantum)" 8192
+eq "hash step, junk page size -> 4 KiB" "$(QZOP_PAGESIZE=x qz_ct_hash_quantum)" 512
+eq "round 130304 -> 130560 (what the kernel stores)" "$(QZOP_PAGESIZE=4096 qz_ct_hash_round 130304)" 130560
+eq "round: already aligned" "$(QZOP_PAGESIZE=4096 qz_ct_hash_round 130560)" 130560
+eq "round: 0" "$(QZOP_PAGESIZE=4096 qz_ct_hash_round 0)" 0
+export QZOP_PAGESIZE=4096
+yes_ "meets: kernel rounded 130304 up to 130560" qz_sysctl_meets net.netfilter.nf_conntrack_buckets 130560 130304
+yes_ "meets: exact" qz_sysctl_meets net.netfilter.nf_conntrack_buckets 130560 130560
+yes_ "meets: +4096 still rounding" qz_sysctl_meets net.netfilter.nf_conntrack_buckets 134400 130304
+no_ "meets: below target is drift" qz_sysctl_meets net.netfilter.nf_conntrack_buckets 130048 130304
+no_ "meets: far above target is someone else's value" qz_sysctl_meets net.netfilter.nf_conntrack_buckets 262144 130304
+no_ "meets: other keys stay exact" qz_sysctl_meets net.netfilter.nf_conntrack_max 521472 521216
+yes_ "meets: whitespace-normalised" qz_sysctl_meets net.ipv4.tcp_rmem "4096	87380  6291456" "4096 87380 6291456"
+yes_ "kz_val_meets: kernel-rounded buckets" kz_val_meets net.netfilter.nf_conntrack_buckets 130560 130304
+yes_ "kz_val_same: kernel-rounded buckets is not a change" kz_val_same net.netfilter.nf_conntrack_buckets 130560 130304
+eq "ct target 3.7 GiB: 521216" "$(kz_conntrack_target 3909120 0 0)" 521216
+mkdir -p "$P/net/netfilter"
+printf '65536\n' >"$P/net/netfilter/nf_conntrack_max"
+printf '16384\n' >"$P/net/netfilter/nf_conntrack_buckets"
+printf '432000\n' >"$P/net/netfilter/nf_conntrack_tcp_timeout_established"
+ctp=$(
+	M=()
+	m_set kernel/conntrack_count 900
+	m_set kernel/conntrack_pct 1
+	_kz_reset
+	KZ_MEM_KB=3909120
+	_kz_plan_conntrack
+	# shellcheck disable=SC2031  # set by _kz_plan_conntrack in this same subshell
+	printf '%s %s' "${KZ_T[net.netfilter.nf_conntrack_max]}" "${KZ_T[net.netfilter.nf_conntrack_buckets]}"
+)
+eq "plan 3.7 GiB: max 521216, buckets planned already aligned (130560)" "$ctp" "521216 130560"
+# verify + guardian drift check (kernel verify) on the live 26.04 numbers
+mkdir -p "$T/ctroot/etc/sysctl.d"
+printf 'net.netfilter.nf_conntrack_max = 521216\nnet.netfilter.nf_conntrack_buckets = 130304\n' >"$T/ctroot$KZ_F_SYSCTL"
+printf '521216\n' >"$P/net/netfilter/nf_conntrack_max"
+printf '130560\n' >"$P/net/netfilter/nf_conntrack_buckets"
+ctv=$(
+	QZOP_KZ_ROOT=$T/ctroot
+	KZ_V_FAIL=0
+	_kz_v_sysctl
+	printf '|%s' "$KZ_V_FAIL"
+)
+eq "verify: 130560 live vs target 130304 is not a FAIL" "${ctv##*|}" 0
+yes_ "verify: the row says the kernel rounded it" grep -q 'kernel rounded target 130304 up' <<<"$ctv"
+printf '120000\n' >"$P/net/netfilter/nf_conntrack_buckets"
+ctv=$(
+	QZOP_KZ_ROOT=$T/ctroot
+	KZ_V_FAIL=0
+	_kz_v_sysctl
+	printf '|%s' "$KZ_V_FAIL"
+)
+eq "verify: buckets below target still FAIL (real drift)" "${ctv##*|}" 1
+printf '130560\n' >"$P/net/netfilter/nf_conntrack_buckets"
+eq "re-assert after a tunnel restart: rounding is no drift" "$(qz_sysctl_drift "$T/ctroot$KZ_F_SYSCTL")" ""
+printf '65536\n' >"$P/net/netfilter/nf_conntrack_buckets"
+eq "re-assert: a reset hash is drift" "$(qz_sysctl_drift "$T/ctroot$KZ_F_SYSCTL")" "net.netfilter.nf_conntrack_buckets(65536->130304)"
+rm -rf -- "$T/ctroot" "$P/net/netfilter"
+unset QZOP_PAGESIZE
 
 printf '\nkernel unit tests: %d passed, %d failed\n' "$pass" "$fail"
 ((fail == 0))

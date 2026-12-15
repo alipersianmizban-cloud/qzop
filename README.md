@@ -8,7 +8,7 @@ qzop never applies static templates. Every finding and (from Phase 2 on) every
 change is derived from live measurements taken on the server itself. Every
 state-changing action is snapshotted first and can be rolled back.
 
-> **Status: v1.0.3 (production fixes from live Iran/Kharej nodes).** Deep read-only profiler with a
+> **Status: v1.0.4 (production fixes from live Iran/Kharej nodes).** Deep read-only profiler with a
 > health score; snapshots and rollback; an adaptive kernel / socket / conntrack /
 > NIC+TUN tuner (`--tune-kernel`); a measured local DNS cache that xray uses
 > through the OS resolver (`--tune-dns`); a Backhaul tunnel optimizer
@@ -38,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/in
 Options go after `bash -s --`, for example to install a specific branch or tag:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash -s -- --ref v1.0.3
+curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash -s -- --ref v1.0.4
 ```
 
 The installer puts qzop in `/opt/qzop`, links `/usr/local/bin/qzop`, installs
@@ -56,7 +56,7 @@ Each release (`vX.Y.Z` tag) also publishes `qzop-vX.Y.Z.tar.gz`, `install.sh` an
 `SHA256SUMS` on the GitHub release page, for offline installs:
 
 ```bash
-sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v1.0.3.tar.gz
+sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v1.0.4.tar.gz
 ```
 
 ### Updating
@@ -64,7 +64,7 @@ sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v1.0.3.tar.gz
 ```bash
 sudo qzop --update                 # same ref as installed (or QZOP_UPDATE_REF), atomic swap
 sudo qzop --update --check         # is there a newer commit? (rc 10 = yes)
-sudo qzop --update --ref v1.0.3    # a specific branch / tag / commit
+sudo qzop --update --ref v1.0.4    # a specific branch / tag / commit
 sudo qzop --update --from qzop.tar.gz   # offline / air-gapped servers
 sudo qzop --update --revert        # swap back to the previous install
 ```
@@ -192,7 +192,7 @@ Each run first measures the host with the same code as `--audit` (silently,
 | kharej-exit role with ≥ 1000 established + TIME_WAIT sockets (`--port-range` / `--no-port-range`) | `ip_local_port_range` widened to `10240 65535` (never narrowed); the **static** service ports in the new range go into `ip_local_reserved_ports` first: TCP listeners, UDP sockets bound outside the current ephemeral range, inbound ports from xray `config.json` / `x-ui.db`, backhaul `bind_addr`, WireGuard. The thousands of unconnected UDP sockets xray holds for outbound traffic are never reserved (that would starve the pool being widened). Existing reservations are kept and recorded (`# qzop-reserved-before:`); the list is written in the kernel's compacted `a-b` form and compared as a port set, so compaction or ports reserved later by others never fail verify. A list over 3800 bytes (one procfs page) leaves the range alone |
 | `tcp_available_congestion_control`, module tree | `bbr` + `fq`; `modprobe tcp_bbr` and `/etc/modules-load.d/99-qzop-bbr.conf` when BBR is a module; current algorithm kept when the kernel has no BBR |
 | softnet drops / `time_squeeze` in the window | `netdev_max_backlog` (doubled when dropping), `netdev_budget`/`_usecs` only when squeezed |
-| conntrack fill and drops | `nf_conntrack_max` ≈ 5 % of RAM (≥ 2× live count), buckets = max/4 (also as a module option), `tcp_timeout_established` 7200 only when ≥ 50 % full or dropping |
+| conntrack fill and drops | `nf_conntrack_max` ≈ 5 % of RAM (≥ 2× live count), buckets = max/4 rounded up to the kernel's hash step (PAGE_SIZE/8 = 512 buckets on 4 KiB pages, so the value written is the value read back; a kernel-rounded live value up to max(4096, one step) above the target is accepted by verify, the guardian and the post-restart re-assert, never a false drift or rollback) (also as a module option), `tcp_timeout_established` 7200 only when ≥ 50 % full or dropping |
 | NET_RX softirq share, ksoftirqd CPU, RX queues | RPS/RFS only with ≥ 2 vCPU, fewer RX queues than CPUs and a measured single-core hotspot (`--no-rps`/`--force-rps`) |
 | TX drops per interface, tunnel verdict | `txqueuelen` 2000 (4000 when dropping) on the default NIC and active `backhaul*`/`tun*`/`gre*` interfaces; never on a STALLED tunnel; persisted with udev for re-created TUNs |
 | `/proc/sys` writability, capabilities | host-locked keys (LXC/OpenVZ/Docker) are skipped and not persisted, so boot-time `sysctl --system` stays clean |
@@ -483,14 +483,16 @@ sudo tests/smoke.sh        # test VM / CI only: really applies and rolls back Ph
 ### Releasing
 
 ```bash
-git tag -a v1.0.3 -m "qzop v1.0.3" && git push origin v1.0.3
+git tag -a v1.0.4 -m "qzop v1.0.4" && git push origin v1.0.4
 ```
 
 The `release` workflow re-runs ShellCheck and the unit tests, checks that the
-tag equals `QZOP_VERSION`, and publishes `qzop-v1.0.3.tar.gz`, `install.sh` and
+tag equals `QZOP_VERSION`, and publishes `qzop-v1.0.4.tar.gz`, `install.sh` and
 `SHA256SUMS` on the GitHub release.
 ```
 
-Requires bash ≥ 4.4 and Ubuntu 18.04+ or Debian 10+ (`--tune-dns` also needs
-`python3`). Without systemd (containers, chroots), qzop reads unit files
+Supported and tested in CI: **Ubuntu 24.04 LTS and Ubuntu 26.04 LTS** (full
+smoke on GitHub-hosted VMs with systemd, plus LXC-like containers without
+systemd). Requires bash ≥ 4.4 (`--tune-dns` also needs `python3`); other
+Debian-family releases may work but are not tested. Without systemd (containers, chroots), qzop reads unit files
 directly and drives services through their init scripts.

@@ -22,7 +22,7 @@ _QZOP_COMMON_LOADED=1
 # ---------------------------------------------------------------------------
 # Constants & tunables (all overridable through the environment)
 # ---------------------------------------------------------------------------
-QZOP_VERSION="1.0.3"
+QZOP_VERSION="1.0.4"
 QZOP_PHASE="5"
 : "${QZOP_CONFIG:=/etc/qzop/qzop.conf}"
 : "${QZOP_HOME:=/opt/qzop}"
@@ -288,6 +288,46 @@ sysctl_get() {
 : "${QZOP_PROC_SYS:=/proc/sys}"
 qz_sysctl_file() { printf '%s/etc/sysctl.d/99-qzop-net.conf\n' "${QZOP_KZ_ROOT:-}"; }
 
+# The kernel sizes the conntrack hash in whole pages of bucket heads
+# (nf_ct_alloc_hashtable: roundup(size, PAGE_SIZE / sizeof(void *))), so a
+# written nf_conntrack_buckets / hashsize can read back larger: 130304 ->
+# 130560 on 4 KiB pages. qz_ct_hash_quantum -> that step (512 on x86_64).
+qz_ct_hash_quantum() {
+	local pg=${QZOP_PAGESIZE:-}
+	[[ "$pg" =~ ^[0-9]+$ ]] || pg=$(getconf PAGESIZE 2>/dev/null || echo 4096)
+	[[ "$pg" =~ ^[0-9]+$ ]] && ((pg >= 4096)) || pg=4096
+	echo $((pg / 8))
+}
+# qz_ct_hash_round N -> N rounded up to the kernel's hash step
+qz_ct_hash_round() {
+	local n=${1:-0} q
+	[[ "$n" =~ ^[0-9]+$ ]] || n=0
+	q=$(qz_ct_hash_quantum)
+	echo $(((n + q - 1) / q * q))
+}
+# qz_sysctl_meets KEY LIVE WANT -> rc 0 when LIVE is what writing WANT gives:
+# equal (whitespace-normalised), or for the conntrack hash size the kernel's
+# own round-up (LIVE >= WANT, at most max(4096, one hash step) above it)
+qz_sysctl_meets() {
+	local k=$1 live want tol q
+	local -a _qz_m=()
+	read -r -a _qz_m <<<"$2"
+	live="${_qz_m[*]}"
+	read -r -a _qz_m <<<"$3"
+	want="${_qz_m[*]}"
+	[[ "$live" == "$want" ]] && return 0
+	case "$k" in
+	net.netfilter.nf_conntrack_buckets | nf_conntrack.hashsize)
+		[[ "$live" =~ ^[0-9]+$ && "$want" =~ ^[0-9]+$ ]] || return 1
+		q=$(qz_ct_hash_quantum)
+		tol=4096
+		((q > tol)) && tol=$q
+		((live >= want && live - want <= tol))
+		;;
+	*) return 1 ;;
+	esac
+}
+
 # qz_sysctl_drift FILE -> "key(live->want) ..." for keys whose live value differs
 qz_sysctl_drift() {
 	local f=$1 line key want cur out=""
@@ -303,7 +343,7 @@ qz_sysctl_drift() {
 		cur=$(read_first_line "$QZOP_PROC_SYS/${key//.//}" 2>/dev/null) || continue
 		read -r -a _qz_w <<<"$cur"
 		cur="${_qz_w[*]}"
-		[[ "$cur" == "$want" ]] || out+="${out:+ }$key(${cur// /,}->${want// /,})"
+		qz_sysctl_meets "$key" "$cur" "$want" || out+="${out:+ }$key(${cur// /,}->${want// /,})"
 	done <"$f"
 	printf '%s\n' "$out"
 }

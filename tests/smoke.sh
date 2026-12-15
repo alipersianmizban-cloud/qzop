@@ -654,6 +654,15 @@ touch "$T0"
 must "apply --dry-run: all five modules planned" [ "$(grep -cE '^(kernel|dns|backhaul|disk|guardian) +planned' "$T0.out")" == 5 ]
 must "apply --dry-run wrote nothing" bash -c "[ -z \"\$(find /etc -newer $T0 -name '*qzop*' 2>/dev/null)\" ]"
 
+# v1.0.4: a module that rolls itself back ends --apply with rc 1 and a clean
+# report, not "unexpected failure ... ((failed == 0))" (Ubuntu 26.04)
+rc=0
+QZOP_TEST_FAIL_VERIFY=1 "$QZ" --apply --yes --no-baseline --skip dns,backhaul,disk,guardian >"$T0.out" 2>&1 || rc=$?
+must "apply, kernel rolled back: exit code 1" [ "$rc" -eq 1 ]
+must "apply, kernel rolled back: reported in the summary" grep -Eq '^kernel +rolled' "$T0.out"
+must "apply, kernel rolled back: no 'unexpected failure' (ERR trap)" bash -c "! grep -q 'unexpected failure' '$T0.out'"
+must "apply, kernel rolled back: no qzop sysctl file left" [ ! -e /etc/sysctl.d/99-qzop-net.conf ]
+
 "$QZ" --apply --yes >"$T0.out" 2>&1 || bad "apply failed: $(grep -E 'FAIL|ERROR|failed|rolledback' "$T0.out" | head -10)"
 base=$(sed -n 's/^baseline: //p' "$T0.out")
 must "apply: baseline snapshot with live metrics" [ -s "/var/backups/qzop/$base/state/metrics.tsv" ]

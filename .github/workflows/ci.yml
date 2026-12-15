@@ -4,9 +4,11 @@ on:
   push:
   pull_request:
 
+# Production fleet: Ubuntu 24.04 LTS and Ubuntu 26.04 LTS only (22.04 dropped).
+
 jobs:
   lint:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: ShellCheck
@@ -18,7 +20,11 @@ jobs:
 
   unit:
     needs: lint
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - name: kernel tuner unit tests (calculations, boot order, mocked /proc/sys, udev text)
@@ -36,18 +42,18 @@ jobs:
       - name: runtime regressions (SIGHUP mid-run, apt/dpkg recovery, /proc races, ss owners, multi-queue TUN, --status once)
         run: sudo tests/unit_runtime.sh
       - name: self-updater tests (staging, corrupt archives, revert) + real GitHub download
-        run: sudo QZOP_TEST_NETWORK=1 QZOP_TEST_REF=${{ github.sha }} tests/test_update.sh
+        run: sudo env QZOP_TEST_NETWORK=1 QZOP_TEST_REF=${{ github.sha }} tests/test_update.sh
 
   smoke-ubuntu:
     needs: lint
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, ubuntu-24.04]
+        os: [ubuntu-24.04, ubuntu-26.04]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      # nftables: exercises the opt-in --mss-clamp path end to end
+      # nftables: exercises the automatic / explicit MSS clamp end to end
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq nftables
       - run: sudo ./install.sh
       - run: sudo qzop --audit --no-color
@@ -56,7 +62,8 @@ jobs:
       - run: sudo qzop --tune-tunnels --dry-run --no-color
       - run: sudo qzop --tune-disk --dry-run --no-color
       - run: sudo qzop --apply --dry-run --no-color
-      - run: sudo QZ=/usr/local/bin/qzop tests/smoke.sh
+      # env: works with sudo-rs (26.04's default sudo) and classic sudo alike
+      - run: sudo env QZ=/usr/local/bin/qzop tests/smoke.sh
       - name: uninstall --purge leaves no qzop unit, command or broken DNS
         run: |
           sudo ./install.sh --uninstall --purge
@@ -74,14 +81,19 @@ jobs:
         if: failure()
         run: sudo sh -c 'tail -n 60 /var/log/qzop/guardian.jsonl; tail -n 120 /var/log/qzop/guardian.log' || true
 
-  smoke-debian-container:
+  # LXC-like: no systemd, a bind-mounted resolv.conf, ss without socket owners
+  smoke-container:
     needs: lint
-    runs-on: ubuntu-latest
-    container: debian:12
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['ubuntu:24.04', 'ubuntu:26.04']
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
     steps:
       - uses: actions/checkout@v4
-      # python3 for --tune-dns; no systemd and a bind-mounted resolv.conf here
-      - run: apt-get update -qq && apt-get install -y -qq python3 procps iproute2 logrotate
+      # python3 for --tune-dns
+      - run: apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 procps iproute2 logrotate
       - run: ./install.sh
       - run: qzop --audit --quick --no-color
       - run: QZ=/usr/local/bin/qzop tests/smoke.sh

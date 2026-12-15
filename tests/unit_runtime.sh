@@ -202,6 +202,48 @@ ap_fwd=$(
 )
 eq "--apply --detach: options and values forwarded, --detach dropped" "$ap_fwd" "--skip|kernel,dns|--no-baseline|--mss-clamp|--yes|"
 
+# --- v1.0.4: --apply ends with rc 1 after a module rollback, no ERR-trap report ---
+# (Ubuntu 26.04: "ERROR unexpected failure (rc=1) near line 173: ((failed == 0))")
+# no `|| ...` around the substitution: a conditional context mutes ERR inside
+ap_err=$(
+	set +e -E
+	errs=""
+	trap 'case "$BASH_COMMAND" in return*) ;; *) errs+="$LINENO:$BASH_COMMAND;" ;; esac' ERR
+	require_root() { :; }
+	qz_enable_file_log() { :; }
+	qz_lock_acquire() { :; }
+	qz_confirm() { return 0; }
+	_ap_summary() { :; }
+	# shellcheck disable=SC2031  # apply_main sets it in the step's own subshell
+	qz_module_run() { printf 'rolledback 20261215-000000\n' >"$QZOP_RUN_RESULT_FILE"; return 1; }
+	QZ_APPLY_STEPS=(kernel)
+	QZ_MOD_STATUS[kernel]=ready
+	# a plain call, as qzop's dispatcher makes it (a || context would mute ERR)
+	apply_main --yes --no-baseline >/dev/null 2>&1
+	rc=$?
+	printf '%s|%s' "$rc" "$errs"
+)
+eq "--apply after a module rollback: rc 1, the ERR trap never fires" "$ap_err" "1|"
+ap_err=$(
+	set +e -E
+	errs=""
+	trap 'case "$BASH_COMMAND" in return*) ;; *) errs+="$LINENO:$BASH_COMMAND;" ;; esac' ERR
+	require_root() { :; }
+	qz_enable_file_log() { :; }
+	qz_lock_acquire() { :; }
+	qz_confirm() { return 0; }
+	_ap_summary() { :; }
+	# shellcheck disable=SC2031  # apply_main sets it in the step's own subshell
+	qz_module_run() { printf 'applied 20261215-000000\n' >"$QZOP_RUN_RESULT_FILE"; }
+	QZ_APPLY_STEPS=(kernel)
+	QZ_MOD_STATUS[kernel]=ready
+	# a plain call, as qzop's dispatcher makes it (a || context would mute ERR)
+	apply_main --yes --no-baseline >/dev/null 2>&1
+	rc=$?
+	printf '%s|%s' "$rc" "$errs"
+)
+eq "--apply, every module applied: rc 0" "$ap_err" "0|"
+
 # --- v1.0.3: the MSS clamp mode reaches the backhaul step --------------------------
 eq "--apply: auto MSS clamp by default (no flag forwarded)" "$(AP_MSS=auto; _ap_args_for backhaul | tr '\n' ' ')" ""
 eq "--apply --mss-clamp: forwarded" "$(AP_MSS=1; _ap_args_for backhaul | tr '\n' ' ')" "--mss-clamp "

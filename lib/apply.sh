@@ -170,7 +170,12 @@ apply_main() {
 		rows+=("$id"$'\t'"$res"$'\t'"${snap:--}")
 	done
 	_ap_summary "$base" "${rows[@]}"
-	((failed == 0))
+	# a module that rolled itself back is a reported result, not a crash:
+	# plain return codes (a bare ((failed == 0)) tripped the ERR trap)
+	if ((failed > 0)); then
+		return 1
+	fi
+	return 0
 }
 
 # `--apply --detach`: the pipeline runs as a transient systemd service (PID 1

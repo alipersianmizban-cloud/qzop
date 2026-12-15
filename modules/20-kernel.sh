@@ -873,22 +873,25 @@ kz_ports_minus() {
 }
 
 # kz_val_same KEY A B -> the same value as the kernel means it (plan time:
-# a reservation list with extra, stale ports is NOT the target)
+# a reservation list with extra, stale ports is NOT the target; a conntrack
+# hash the kernel rounded up to whole pages IS the target)
 kz_val_same() {
 	case "$1" in
 	net.ipv4.ip_local_reserved_ports) [[ "$(kz_ports_canon "$2")" == "$(kz_ports_canon "$3")" ]] ;;
-	*) [[ "$(kz_norm "$2")" == "$(kz_norm "$3")" ]] ;;
+	*) qz_sysctl_meets "$1" "$(kz_norm "$2")" "$(kz_norm "$3")" ;;
 	esac
 }
 
 # kz_val_meets KEY LIVE TARGET -> rc 0 when the live value satisfies the
 # target as the kernel means it: whitespace-normalised for every key; for
 # ip_local_reserved_ports a port-set comparison (the kernel prints ranges
-# compacted, and pre-existing reservations may surround ours).
+# compacted, and pre-existing reservations may surround ours); for
+# nf_conntrack_buckets the kernel's page round-up (130304 reads back as
+# 130560 on 4 KiB pages: not drift, not a failed verify).
 kz_val_meets() {
 	case "$1" in
 	net.ipv4.ip_local_reserved_ports) kz_ports_within "$3" "$2" ;;
-	*) [[ "$(kz_norm "$2")" == "$(kz_norm "$3")" ]] ;;
+	*) qz_sysctl_meets "$1" "$(kz_norm "$2")" "$(kz_norm "$3")" ;;
 	esac
 }
 
@@ -1118,9 +1121,11 @@ _kz_plan_conntrack() {
 	[[ -e /sys/module/nf_conntrack/initstate ]] && KZ_CT_MODULE=1
 	local buckets
 	buckets=$(kz_live net.netfilter.nf_conntrack_buckets || read_first_line /sys/module/nf_conntrack/parameters/hashsize 2>/dev/null || echo 0)
-	hb=$(kz_max "$buckets" "$((t / 4))")
+	# max/4, rounded up to the kernel's hash step (whole pages of bucket
+	# heads): the value written is the value read back
+	hb=$(kz_max "$buckets" "$(qz_ct_hash_round "$((t / 4))")")
 	if kz_writable net.netfilter.nf_conntrack_buckets; then
-		_kz_want net.netfilter.nf_conntrack_buckets "$hb" "hash buckets = max/4 (short chains under load)" -
+		_kz_want net.netfilter.nf_conntrack_buckets "$hb" "hash buckets = max/4 rounded to the kernel's $(qz_ct_hash_quantum)-bucket step (short chains under load)" -
 	elif ((hb > buckets)) && [[ -w /sys/module/nf_conntrack/parameters/hashsize ]]; then
 		KZ_CT_HASH=$hb
 	fi
@@ -1898,6 +1903,8 @@ _kz_v_sysctl() {
 			else
 				_kz_vrow "$(_kz_dk "$k")" "$before" "$live" "$b" WARN "boot: overridden by package file $src"
 			fi
+		elif [[ "$k" != net.ipv4.ip_local_reserved_ports && "$(kz_norm "$live")" != "$(kz_norm "$t")" ]]; then
+			_kz_vrow "$(_kz_dk "$k")" "$before" "$live" "$b" OK "kernel rounded target $t up"
 		else
 			_kz_vrow "$(_kz_dk "$k")" "$before" "$live" "$b" OK
 		fi
