@@ -23,6 +23,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: kernel tuner unit tests (calculations, boot order, mocked /proc/sys, udev text)
         run: sudo tests/unit_kernel.sh
+      - name: DNS module unit tests (fake resolvers incl. Iran poisoning, selection, dnsmasq stats, mocked x-ui.db)
+        run: tests/unit_dns.sh
       - name: self-updater tests (staging, corrupt archives, revert) + real GitHub download
         run: sudo QZOP_TEST_NETWORK=1 QZOP_TEST_REF=${{ github.sha }} tests/test_update.sh
 
@@ -37,6 +39,7 @@ jobs:
       - run: sudo ./install.sh
       - run: sudo qzop --audit --no-color
       - run: sudo qzop --tune-kernel --dry-run --no-color
+      - run: sudo qzop --tune-dns --dry-run --no-color
       - run: sudo QZ=/usr/local/bin/qzop tests/smoke.sh
 
   smoke-debian-container:
@@ -45,6 +48,8 @@ jobs:
     container: debian:12
     steps:
       - uses: actions/checkout@v4
+      # python3 for --tune-dns; no systemd and a bind-mounted resolv.conf here
+      - run: apt-get update -qq && apt-get install -y -qq python3 procps iproute2
       - run: ./install.sh
       - run: qzop --audit --quick --no-color
       - run: QZ=/usr/local/bin/qzop tests/smoke.sh

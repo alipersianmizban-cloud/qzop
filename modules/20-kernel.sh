@@ -38,7 +38,11 @@
 # ---------------------------------------------------------------------------
 qz_module_register kernel 2 --tune-kernel ready "Adaptive kernel / socket / conntrack / limits / NIC+TUN tuner"
 
-KZ_NOFILE=1048576
+KZ_NOFILE=1048576     # hard limit everywhere; soft limit for x-ui/backhaul units
+KZ_SOFT_FLOOR=1024    # global soft limit floor (select()-based tools stay safe)
+KZ_PORTS_LO=10240     # widest ephemeral range we open on a busy exit node
+KZ_PORTS_MIN_CONC=1000
+KZ_NOTSENT_LOWAT=131072
 
 # Test hooks: a fake root for every file path, and a fake /proc/sys tree.
 : "${QZOP_KZ_ROOT:=}"
@@ -230,6 +234,84 @@ kz_txq_target() {
 kz_norm() {
 	local v=${1//$'\t'/ }
 	tr -s ' ' <<<"$v" | sed 's/^ //; s/ $//'
+}
+
+# kz_ports_canon TOKENS... -> the kernel's canonical form of a port set
+# ("a-b,c": sorted, de-duplicated, adjacent ports merged), exactly as
+# /proc/sys/net/ipv4/ip_local_reserved_ports prints it. Tokens are N or N-M,
+# separated by commas or spaces; anything else is ignored.
+kz_ports_canon() {
+	printf '%s\n' "$*" | tr -c '0-9-' '\n' | awk -F- '
+		/^[0-9]+(-[0-9]+)?$/ {
+			lo = $1 + 0; hi = (NF > 1 ? $2 + 0 : lo)
+			if (hi < lo) { t = lo; lo = hi; hi = t }
+			if (hi > 65535) hi = 65535
+			for (p = lo; p <= hi; p++) seen[p] = 1
+		}
+		END {
+			out = ""; start = -1; prev = -2
+			for (p = 0; p <= 65536; p++) {
+				if (p <= 65535 && (p in seen)) {
+					if (start < 0) start = p
+					prev = p
+					continue
+				}
+				if (start >= 0) {
+					out = out (out == "" ? "" : ",") (start == prev ? start : start "-" prev)
+					start = -1
+				}
+			}
+			print out
+		}'
+}
+
+# kz_rtt_values < ss -ti output -> one RTT (ms) per line ("minrtt:" excluded)
+kz_rtt_values() { grep -oE '(^|[[:space:]])rtt:[0-9.]+' | sed 's/.*rtt://' || true; }
+
+# kz_pct_stats < numbers -> "count p50 p90" ("0 0 0" when empty)
+kz_pct_stats() {
+	sort -n | awk '{ a[NR] = $1 } END {
+		if (NR == 0) { print "0 0 0"; exit }
+		i50 = int(NR * 0.5); if (i50 < 1) i50 = 1
+		i90 = int(NR * 0.9); if (i90 < 1) i90 = 1
+		print NR, a[i50], a[i90] }'
+}
+
+# kz_ping_max < ping output -> max RTT in ms (iputils and busybox formats)
+kz_ping_max() {
+	awk -F'= ' '/min\/avg\/max/ { split($2, a, "/"); sub(/[^0-9.].*/, "", a[3]); print a[3]; exit }'
+}
+
+# Highest soft nofile an admin already gives "*"/root sessions in
+# limits.conf / limits.d (qzop's own file excluded): we never lower it.
+kz_limits_soft_existing() {
+	local f
+	local -a files=("$(kz_path /etc/security/limits.conf)")
+	for f in "$(kz_path /etc/security/limits.d)"/*.conf; do
+		[[ -f "$f" && "$f" != "$(kz_path "$KZ_F_LIMITS")" ]] && files+=("$f")
+	done
+	awk '$1 !~ /^#/ && ($1 == "*" || $1 == "root") && ($2 == "soft" || $2 == "-") && $3 == "nofile" && $4 ~ /^[0-9]+$/ {
+		if ($4 + 0 > m) m = $4 + 0 } END { if (m > 0) print m }' "${files[@]}" 2>/dev/null || true
+}
+
+# Soft part of the DefaultLimitNOFILE systemd would use without qzop
+# (system.conf, then system.conf.d/*.conf in order; the last one wins).
+kz_systemd_soft_existing() {
+	local f
+	local -a files=("$(kz_path /etc/systemd/system.conf)")
+	for f in "$(kz_path /etc/systemd/system.conf.d)"/*.conf; do
+		[[ -f "$f" && "$f" != "$(kz_path "$KZ_F_SYSTEMD")" ]] && files+=("$f")
+	done
+	awk -F= '/^[[:space:]]*DefaultLimitNOFILE[[:space:]]*=/ { x = $2; gsub(/[[:space:]]/, "", x); sub(/:.*/, "", x); v = x }
+		END { if (v ~ /^[0-9]+$/) print v }' "${files[@]}" 2>/dev/null || true
+}
+
+# kz_soft_target EXISTING -> max(KZ_SOFT_FLOOR, existing) capped at KZ_NOFILE
+kz_soft_target() {
+	local v=$KZ_SOFT_FLOOR
+	is_uint "${1:-}" && (($1 > v)) && v=$1
+	((v > KZ_NOFILE)) && v=$KZ_NOFILE
+	echo "$v"
 }
 
 # ===========================================================================
@@ -435,12 +517,15 @@ KZ_TIER=1 KZ_MEM_KB=0 KZ_RTT=100 KZ_RTT_SRC="" KZ_RATE=0 KZ_RATE_SRC="" KZ_CPUS=
 KZ_CONTAINER=0 KZ_VIRT="" KZ_BBR="" KZ_BBR_MOD="" KZ_FQ=""
 KZ_RPS="off" KZ_RPS_WHY="" KZ_RPS_DEV="" KZ_RPS_MASK="" KZ_RPS_FLOW=0
 KZ_CT=0 KZ_CT_HASH="" KZ_CT_MODULE=0 KZ_ACTIONS=0 KZ_TXQ_BASE=2000 KZ_UNSUPPORTED="" KZ_LAST_ERR=""
+KZ_RTT_MEASURED=0 KZ_TRTT=0 KZ_TRTT_SRC="" KZ_BDP_RTT=100 KZ_BDP_RTT_SRC="" KZ_PORTS_FORCE=0
+KZ_PAM_SOFT=1024 KZ_SD_SOFT=1024
 
 _kz_reset() {
 	KZ_KEYS=() KZ_T=() KZ_WHY=() KZ_BEFORE=() KZ_STATE=() KZ_PREFIX=()
 	KZ_TXQ=() KZ_TXQ_BEFORE=() KZ_TXQ_WHY=() KZ_QD_BEFORE=() KZ_QDISC_IFACES=() KZ_QDISC_SKIP=()
 	KZ_FILE=() KZ_FILE_ORDER=() KZ_CONFLICTS=() KZ_NOTES=()
 	KZ_UNITS=() KZ_PIDS=() KZ_UNIT_BEFORE=() KZ_PID_BEFORE=() KZ_PID_NAME=() KZ_RPS_BEFORE=()
+	KZ_PAM_SOFT=$KZ_SOFT_FLOOR KZ_SD_SOFT=$KZ_SOFT_FLOOR
 	KZ_RPS="off" KZ_RPS_WHY="" KZ_RPS_DEV="" KZ_RPS_MASK="" KZ_RPS_FLOW=0
 	KZ_CT=0 KZ_CT_HASH="" KZ_CT_MODULE=0 KZ_ACTIONS=0 KZ_BBR="" KZ_BBR_MOD="" KZ_FQ="" KZ_UNSUPPORTED="" KZ_LAST_ERR=""
 	return 0
@@ -513,6 +598,8 @@ qzop --tune-kernel [--dry-run | --verify] [--yes] [options]
   --rate MBIT      link rate for BDP sizing (default: NIC speed or RAM-tier guess)
   --no-rps         never enable RPS/RFS
   --force-rps      enable RPS/RFS on >=2 vCPU even without a softirq bottleneck
+  --port-range     widen the ephemeral port range even off a busy kharej exit
+  --no-port-range  never touch ip_local_port_range / ip_local_reserved_ports
 
 Apply = lock -> evidence -> plan -> confirm -> snapshot -> apply -> verify,
 with automatic rollback when verify fails. No service is restarted.
@@ -534,6 +621,8 @@ _kz_args() {
 			;;
 		--no-rps) KZ_RPS_FORCE=-1 ;;
 		--force-rps) KZ_RPS_FORCE=1 ;;
+		--port-range) KZ_PORTS_FORCE=1 ;;
+		--no-port-range) KZ_PORTS_FORCE=-1 ;;
 		-h | --help)
 			kernel_usage
 			exit 0
@@ -558,7 +647,9 @@ _kz_evidence() {
 	local p90 n
 	p90=$(m_get kernel/rtt_p90_ms)
 	n=$(m_get kernel/rtt_samples)
+	KZ_RTT_MEASURED=0
 	if is_num "$p90" && is_uint "$n" && ((n >= 20)); then
+		KZ_RTT_MEASURED=1
 		KZ_RTT=$(fround "$p90")
 		KZ_RTT_SRC="p90 of $n live sockets"
 		if ((KZ_RTT < 20)); then
@@ -572,6 +663,8 @@ _kz_evidence() {
 		KZ_RTT=100
 		KZ_RTT_SRC="assumed: only ${n:-0} live sockets to sample"
 	fi
+	_kz_tunnel_rtt
+	_kz_bdp_rtt
 
 	local speed
 	speed=$(m_get nic/speed_mbit)
@@ -593,6 +686,82 @@ _kz_evidence() {
 		[[ -n "$ct" && "$ct" != none ]]; then
 		KZ_CONTAINER=1
 	fi
+	return 0
+}
+
+# Tunnel-peer RTT, measured apart from the user side: the backhaul sockets
+# carry the aggregate, so their RTT is what the buffer ceiling must cover.
+# Passive first (ss -ti on the tunnel's own sockets), then 5 light pings to
+# a client's remote_addr when the transport is not TCP or nothing is up.
+_kz_tunnel_rtt() {
+	KZ_TRTT=0 KZ_TRTT_SRC="no backhaul tunnel"
+	((${#BH_IDS[@]})) || return 0
+	local id addr host port vals="" out
+	local -a peers=()
+	have ss || {
+		KZ_TRTT_SRC="ss not installed"
+		return 0
+	}
+	for id in "${BH_IDS[@]}"; do
+		case "${BH[$id/mode]:-}" in
+		client)
+			addr=${BH[$id/cfg/remote_addr]:-}
+			port=${addr##*:}
+			host=${addr%:*}
+			host=${host#[}
+			host=${host%]}
+			[[ -n "$host" && "$port" =~ ^[0-9]+$ ]] || continue
+			if [[ ! "$host" =~ ^[0-9.]+$ && "$host" != *:* ]]; then
+				host=$(getent ahostsv4 "$host" 2>/dev/null | awk 'NR == 1 { print $1 }' || true)
+				[[ -n "$host" ]] || continue
+			fi
+			peers+=("$host")
+			[[ "$host" == *:* ]] && host="[$host]"
+			out=$(run_to 10 ss -tniH state established dst "$host:$port" 2>/dev/null || true)
+			;;
+		server)
+			addr=${BH[$id/cfg/bind_addr]:-}
+			port=${addr##*:}
+			[[ "$port" =~ ^[0-9]+$ ]] || continue
+			out=$(run_to 10 ss -tniH state established sport = ":$port" 2>/dev/null || true)
+			;;
+		*) continue ;;
+		esac
+		vals+=$(kz_rtt_values <<<"$out")$'\n'
+	done
+	local n p50 p90
+	read -r n p50 p90 < <(grep -v '^$' <<<"$vals" | kz_pct_stats)
+	if ((n > 0)); then
+		KZ_TRTT=$(fround "$p90")
+		((KZ_TRTT < 1)) && KZ_TRTT=1
+		KZ_TRTT_SRC="p90 of $n tunnel socket(s), p50 ${p50} ms"
+		return 0
+	fi
+	KZ_TRTT_SRC="no established tunnel socket"
+	((${#peers[@]})) && have ping || return 0
+	local h mx best=0
+	for h in "${peers[@]}"; do
+		mx=$(run_to 8 ping -n -q -c 5 -i 0.2 -W 1 "$h" 2>/dev/null | kz_ping_max || true)
+		is_num "$mx" && fcmp "$mx" ">" "$best" && best=$mx
+	done
+	if fcmp "$best" ">" 0; then
+		KZ_TRTT=$(fround "$best")
+		((KZ_TRTT < 1)) && KZ_TRTT=1
+		KZ_TRTT_SRC="max of 5 pings to ${peers[*]}"
+	fi
+	return 0
+}
+
+# RTT for the BDP: the larger of the measured user-side and tunnel RTTs
+# (a measurement always beats the 100 ms assumption), clamped to 20..400.
+_kz_bdp_rtt() {
+	if ((KZ_TRTT > 0)) && { ((!KZ_RTT_MEASURED)) || ((KZ_TRTT > KZ_RTT)); }; then
+		KZ_BDP_RTT=$KZ_TRTT KZ_BDP_RTT_SRC="tunnel peer"
+	else
+		KZ_BDP_RTT=$KZ_RTT KZ_BDP_RTT_SRC=$( ((KZ_RTT_MEASURED)) && echo "user side" || echo "assumed")
+	fi
+	((KZ_BDP_RTT < 20)) && KZ_BDP_RTT=20 KZ_BDP_RTT_SRC+=", floored to 20 ms"
+	((KZ_BDP_RTT > 400)) && KZ_BDP_RTT=400 KZ_BDP_RTT_SRC+=", capped at 400 ms"
 	return 0
 }
 
@@ -653,15 +822,87 @@ _kz_plan_tcp() {
 	_kz_want net.core.somaxconn "$(kz_max "$v" 65535)" "accept-queue headroom; listen overflows (window/boot): $(m_get sockets/listen_overflows_window)/$(m_get sockets/listen_overflows_boot)"
 	v=$(kz_live net.ipv4.tcp_max_syn_backlog || echo 0)
 	_kz_want net.ipv4.tcp_max_syn_backlog "$(kz_max "$v" "$( ((KZ_TIER == 1)) && echo 8192 || echo 65535)")" "SYN queue for connection bursts (RAM tier ${KZ_TIER_LABEL[KZ_TIER]})"
+	if [[ "$KZ_BBR" != none || "$(kz_live net.ipv4.tcp_congestion_control || true)" == bbr ]]; then
+		v=$(kz_live net.ipv4.tcp_notsent_lowat || echo 4294967295)
+		# only replace the kernel's "unlimited" default; an admin value is kept
+		if ! is_uint "$v" || ((v >= 4294967295)); then v=$KZ_NOTSENT_LOWAT; fi
+		_kz_want net.ipv4.tcp_notsent_lowat "$v" "BBR pairing: cap unsent data per socket at $(human_bytes "$v") (less bufferbloat, lower RAM per idle-reader socket)"
+	fi
+	return 0
+}
+
+# Listening ports (TCP+UDP) plus the inbound ports in xray's config.json, so
+# that a stopped inbound keeps its reservation too.
+_kz_listen_ports() {
+	{
+		run_to 10 ss -H -ltun 2>/dev/null | awk '{ n = split($5, a, ":"); if (a[n] ~ /^[0-9]+$/) print a[n] }' || true
+		if [[ -n "${XRAY_CONFIG:-}" && -r "$XRAY_CONFIG" ]] && have python3; then
+			python3 - "$XRAY_CONFIG" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    for ib in json.load(open(sys.argv[1])).get("inbounds") or []:
+        p = ib.get("port")
+        if isinstance(p, int) or (isinstance(p, str) and p.replace("-", "").isdigit()):
+            print(p)
+except Exception:
+    pass
+PY
+		fi
+	} | sort -u
+}
+
+# Ephemeral ports on a busy kharej exit: thousands of outbound connections
+# to the same CDN ip:443 tuples exhaust the default 28k range. Widen (never
+# narrow) and reserve every listener inside the new range first.
+_kz_plan_ports() {
+	local role est tw conc cur lo hi nlo nhi
+	((KZ_PORTS_FORCE >= 0)) || {
+		_kz_note "--no-port-range: ephemeral port range left alone"
+		return 0
+	}
+	role=$(m_get role/detected)
+	est=$(_kz_num sockets/tcp_estab)
+	tw=$(_kz_num sockets/tcp_timewait)
+	conc=$((est + tw))
+	if ((KZ_PORTS_FORCE == 0)); then
+		[[ "$role" == kharej-exit ]] || return 0
+		if ((conc < KZ_PORTS_MIN_CONC)); then
+			_kz_note "ephemeral port range left alone: $conc estab+timewait sockets (< $KZ_PORTS_MIN_CONC); --port-range forces it"
+			return 0
+		fi
+	fi
+	cur=$(kz_live net.ipv4.ip_local_port_range) || return 0
+	read -r lo hi <<<"$cur"
+	is_uint "${lo:-}" && is_uint "${hi:-}" || return 0
+	nlo=$lo nhi=65535
+	((nlo > KZ_PORTS_LO)) && nlo=$KZ_PORTS_LO
+	((hi > nhi)) && nhi=$hi
+
+	local p n=0 res existing
+	local -a inr=()
+	while IFS= read -r p; do
+		local pa=${p%-*} pb=${p#*-}
+		if ! is_uint "$pa" || ! is_uint "$pb"; then continue; fi
+		if ((pb >= nlo && pa <= nhi)); then
+			inr+=("$p")
+			n=$((n + 1))
+		fi
+	done < <(_kz_listen_ports)
+	existing=$(kz_live net.ipv4.ip_local_reserved_ports || true)
+	res=$(kz_ports_canon "$existing" "${inr[@]}")
+	if [[ -n "$res" ]]; then
+		_kz_want net.ipv4.ip_local_reserved_ports "$res" "never hand a listening port out as an ephemeral source port ($n listener(s)/inbound(s) in ${nlo}-${nhi}; existing reservations kept)"
+	fi
+	_kz_want net.ipv4.ip_local_port_range "$nlo $nhi" "${role:-?}: $conc estab+timewait sockets: $((nhi - nlo + 1)) ephemeral ports instead of $((hi - lo + 1))"
 	return 0
 }
 
 _kz_plan_buffers() {
 	local cap buf bdp why v cur
 	cap=${KZ_CAP[KZ_TIER]}
-	buf=$(kz_buf_target "$KZ_TIER" "$KZ_RTT" "$KZ_RATE")
-	bdp=$(kz_bdp_bytes "$KZ_RATE" "$KZ_RTT")
-	why="2 x BDP(${KZ_RATE} Mbit/s x ${KZ_RTT} ms = $(human_bytes "$bdp")) -> $(human_bytes "$buf"), cap $(human_bytes "$cap") for RAM ${KZ_TIER_LABEL[KZ_TIER]}"
+	buf=$(kz_buf_target "$KZ_TIER" "$KZ_BDP_RTT" "$KZ_RATE")
+	bdp=$(kz_bdp_bytes "$KZ_RATE" "$KZ_BDP_RTT")
+	why="2 x BDP(${KZ_RATE} Mbit/s x ${KZ_BDP_RTT} ms $KZ_BDP_RTT_SRC = $(human_bytes "$bdp")) -> $(human_bytes "$buf"), cap $(human_bytes "$cap") for RAM ${KZ_TIER_LABEL[KZ_TIER]}"
 
 	local k
 	for k in net.core.rmem_max net.core.wmem_max; do
@@ -912,6 +1153,8 @@ _kz_unit_nofile() {
 
 _kz_plan_limits() {
 	local u v pid nf soft hard
+	KZ_PAM_SOFT=$(kz_soft_target "$(kz_limits_soft_existing)")
+	KZ_SD_SOFT=$(kz_soft_target "$(kz_systemd_soft_existing)")
 	while IFS= read -r u; do
 		v=$(_kz_unit_nofile "$u")
 		KZ_UNIT_BEFORE[$u]=$v
@@ -963,7 +1206,8 @@ _kz_render_sysctl() {
 	local k s locked="" qd=""
 	{
 		_kz_hdr "Evidence: RAM $(human_bytes "$((KZ_MEM_KB * 1024))") (tier ${KZ_TIER_LABEL[KZ_TIER]}), $KZ_CPUS vCPU, virt=${KZ_VIRT:-?}," \
-			"RTT ${KZ_RTT} ms ($KZ_RTT_SRC), rate $KZ_RATE Mbit/s ($KZ_RATE_SRC)."
+			"RTT user ${KZ_RTT} ms ($KZ_RTT_SRC), tunnel ${KZ_TRTT} ms ($KZ_TRTT_SRC)," \
+			"BDP RTT ${KZ_BDP_RTT} ms ($KZ_BDP_RTT_SRC), rate $KZ_RATE Mbit/s ($KZ_RATE_SRC)."
 		for k in "${KZ_KEYS[@]}"; do
 			[[ "${KZ_STATE[$k]}" == locked ]] && locked+=" $k"
 		done
@@ -1066,14 +1310,16 @@ ACTION==\"add\", SUBSYSTEM==\"module\", KERNEL==\"nf_conntrack\", RUN+=\"$(kz_sy
 		_kz_set_file "$KZ_F_TXQ" "$(_kz_render_txq)"
 	fi
 	[[ "$KZ_RPS" == on ]] && _kz_set_file "$KZ_F_RPS" "$(_kz_render_rps)"
-	_kz_set_file "$KZ_F_LIMITS" "$(_kz_hdr "Open-file limits for PAM sessions (shells, cron, su)." "Services use systemd limits, see /etc/systemd/system.conf.d/99-qzop-nofile.conf.")
-*    soft nofile $KZ_NOFILE
+	_kz_set_file "$KZ_F_LIMITS" "$(_kz_hdr "Open-file limits for PAM sessions (shells, cron, su): soft stays low for select()-based tools," \
+		"hard allows raising it on demand. x-ui/backhaul get LimitNOFILE=$KZ_NOFILE in their own unit drop-ins.")
+*    soft nofile $KZ_PAM_SOFT
 *    hard nofile $KZ_NOFILE
-root soft nofile $KZ_NOFILE
+root soft nofile $KZ_PAM_SOFT
 root hard nofile $KZ_NOFILE"
-	_kz_set_file "$KZ_F_SYSTEMD" "$(_kz_hdr "Default open-file limit for systemd services (applies to units started later).")
+	_kz_set_file "$KZ_F_SYSTEMD" "$(_kz_hdr "Default open-file limit (soft:hard) for systemd services started later." \
+		"Only the tunnel units get soft=$KZ_NOFILE, via their 99-qzop.conf drop-ins.")
 [Manager]
-DefaultLimitNOFILE=$KZ_NOFILE"
+DefaultLimitNOFILE=$KZ_SD_SOFT:$KZ_NOFILE"
 	for u in "${KZ_UNITS[@]}"; do
 		_kz_set_file "$KZ_UNIT_DIR/$u.d/$KZ_DROPIN" "$(_kz_hdr "Open-file limit for $u (was: ${KZ_UNIT_BEFORE[$u]:-unset})." \
 			"Takes effect at the unit's next (re)start; qzop raised the running processes live with prlimit.")
@@ -1121,6 +1367,7 @@ kernel_plan() {
 	_kz_evidence
 	_kz_plan_cc
 	_kz_plan_tcp
+	_kz_plan_ports
 	_kz_plan_buffers
 	_kz_plan_queues
 	_kz_plan_conntrack
@@ -1158,7 +1405,9 @@ _kz_print_plan() {
 	printf '  %sEvidence%s RAM %s (tier %s), %s vCPU, virt %s%s\n' "$C_BOLD" "$C_RESET" \
 		"$(human_bytes "$((KZ_MEM_KB * 1024))")" "${KZ_TIER_LABEL[KZ_TIER]}" "$KZ_CPUS" "${KZ_VIRT:-?}" \
 		"$( ((KZ_CONTAINER)) && echo " ${C_YELLOW}(container: host-locked keys are skipped)${C_RESET}")"
-	printf '           RTT %s ms (%s), rate %s Mbit/s (%s)\n' "$KZ_RTT" "$KZ_RTT_SRC" "$KZ_RATE" "$KZ_RATE_SRC"
+	printf '           RTT user side %s ms (%s)\n' "$KZ_RTT" "$KZ_RTT_SRC"
+	printf '           RTT tunnel peer %s (%s)\n' "$( ((KZ_TRTT)) && echo "$KZ_TRTT ms" || echo "n/a")" "$KZ_TRTT_SRC"
+	printf '           BDP uses %s ms (%s), rate %s Mbit/s (%s)\n' "$KZ_BDP_RTT" "$KZ_BDP_RTT_SRC" "$KZ_RATE" "$KZ_RATE_SRC"
 	printf '           softnet drops/squeezes in window: %s/%s, conntrack %s, BBR %s, role %s\n' \
 		"$(m_get kernel/softnet_drop_window)" "$(m_get kernel/softnet_squeeze_window)" \
 		"$( ((KZ_CT)) && echo "$(m_get kernel/conntrack_pct)% full" || echo off)" "$KZ_BBR" "$(m_get role/detected)"
@@ -1633,14 +1882,16 @@ _kz_v_udev_syntax() {
 _kz_v_limits() {
 	local f u v p nf
 	f=$(kz_path "$KZ_F_LIMITS")
-	if [[ -f "$f" ]] && grep -q "nofile $KZ_NOFILE" "$f"; then
-		_kz_vrow "limits.d nofile (PAM)" "-" "$KZ_NOFILE" "file" OK
+	if [[ -f "$f" ]] && grep -Eq "^\*[[:space:]]+hard[[:space:]]+nofile[[:space:]]+$KZ_NOFILE\$" "$f"; then
+		_kz_vrow "limits.d nofile (PAM)" "-" "$(awk '$1 == "*" && $2 == "soft" { print $4 }' "$f"):$KZ_NOFILE" "file" OK
 	else
 		_kz_vrow "limits.d nofile (PAM)" "-" "missing" "-" FAIL
 	fi
 	if has_systemd && [[ -z "$QZOP_KZ_ROOT" ]]; then
+		# DefaultLimitNOFILE is the hard part; the soft part is ...Soft
 		v=$(run_to 5 systemctl show -p DefaultLimitNOFILE --value 2>/dev/null || true)
 		if kz_nofile_ok "$v"; then
+			v="$(run_to 5 systemctl show -p DefaultLimitNOFILESoft --value 2>/dev/null || echo "?"):$v"
 			_kz_vrow "systemd DefaultLimitNOFILE" "-" "$v" "file" OK
 		else
 			_kz_vrow "systemd DefaultLimitNOFILE" "-" "${v:-?}" "file" WARN "manager picks it up at daemon-reexec/reboot"

@@ -228,5 +228,39 @@ fi
 yes_ "meta change is a diff" _kz_file_differs /etc/sysctl.d/99-qzop-net.conf "$(printf '# qzop-qdisc: eth0 tun0\nnet.core.somaxconn = 65535\n')"
 yes_ "value change is a diff" _kz_file_differs /etc/sysctl.d/99-qzop-net.conf "$(printf '# qzop-qdisc: eth0\nnet.core.somaxconn = 4096\n')"
 
+# --- Phase 2 refinements: limits soft/hard, ports, tunnel RTT parsing ---------
+eq "ports canon merge" "$(kz_ports_canon "8080,10000-10005" 443 10006 8443 8080)" "443,8080,8443,10000-10006"
+eq "ports canon empty" "$(kz_ports_canon "")" ""
+eq "ports canon junk ignored" "$(kz_ports_canon "abc 70000-70001 22")" "22"
+eq "ports canon reversed range" "$(kz_ports_canon "20-18")" "18-20"
+eq "rtt values (minrtt excluded)" "$(printf ' cubic rto:204 rtt:12.5/3 minrtt:0.2\n bbr rtt:40.1/1\n' | kz_rtt_values | tr '\n' ' ')" "12.5 40.1 "
+eq "pct stats" "$(printf '%s\n' 5 1 9 3 7 2 8 4 6 10 | kz_pct_stats)" "10 5 9"
+eq "pct stats empty" "$(kz_pct_stats </dev/null)" "0 0 0"
+eq "ping max iputils" "$(printf '5 packets\nrtt min/avg/max/mdev = 61.2/63.0/70.9/3.1 ms\n' | kz_ping_max)" "70.9"
+eq "ping max busybox" "$(printf 'round-trip min/avg/max = 1.1/2.2/3.3 ms\n' | kz_ping_max)" "3.3"
+mkdir -p "$R/etc/security/limits.d" "$R/etc/systemd/system.conf.d"
+printf '# c\n*   soft  nofile  65535\n@grp soft nofile 999999\nroot - nofile 4096\n' >"$R/etc/security/limits.conf"
+printf '* soft nofile 1048576\n' >"$R/etc/security/limits.d/99-qzop-nofile.conf"
+eq "pam soft existing (qzop file ignored)" "$(kz_limits_soft_existing)" 65535
+eq "soft target keeps admin value" "$(kz_soft_target 65535)" 65535
+eq "soft target floor" "$(kz_soft_target "")" 1024
+eq "soft target capped" "$(kz_soft_target 99999999)" 1048576
+printf '[Manager]\nDefaultLimitNOFILE=4096:524288\n' >"$R/etc/systemd/system.conf"
+printf '[Manager]\nDefaultLimitNOFILE=8192\n' >"$R/etc/systemd/system.conf.d/50-admin.conf"
+printf '[Manager]\nDefaultLimitNOFILE=1048576:1048576\n' >"$R/etc/systemd/system.conf.d/99-qzop-nofile.conf"
+eq "systemd soft existing (last wins, qzop ignored)" "$(kz_systemd_soft_existing)" 8192
+KZ_TRTT=60 KZ_RTT=100 KZ_RTT_MEASURED=0
+_kz_bdp_rtt
+eq "bdp rtt: tunnel beats assumption" "$KZ_BDP_RTT/$KZ_BDP_RTT_SRC" "60/tunnel peer"
+KZ_TRTT=60 KZ_RTT=150 KZ_RTT_MEASURED=1
+_kz_bdp_rtt
+eq "bdp rtt: larger measured user side" "$KZ_BDP_RTT/$KZ_BDP_RTT_SRC" "150/user side"
+KZ_TRTT=3 KZ_RTT=100 KZ_RTT_MEASURED=0
+_kz_bdp_rtt
+eq "bdp rtt: floor" "$KZ_BDP_RTT" 20
+KZ_TRTT=0 KZ_RTT=100 KZ_RTT_MEASURED=0
+_kz_bdp_rtt
+eq "bdp rtt: assumed" "$KZ_BDP_RTT/$KZ_BDP_RTT_SRC" "100/assumed"
+
 printf '\nkernel unit tests: %d passed, %d failed\n' "$pass" "$fail"
 ((fail == 0))

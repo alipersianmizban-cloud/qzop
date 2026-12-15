@@ -14,7 +14,8 @@
 #   SHA256SUMS      checksums of every stored file (integrity check)
 #   files/<abs>     copies of files/symlinks (owner, mode, mtime preserved)
 #   sysctl/runtime.conf   live sysctl values (net.*, vm.*, fs.* whitelist)
-#   state/services.txt    active/enabled state of related units (info)
+#   state/services.txt    active/enabled state of related units; rollback
+#                         returns qzop-managed units (dnsmasq) to it
 #   state/netdev.tsv      runtime NIC state: txqueuelen, root qdisc, RPS masks
 #
 # Atomicity: the snapshot is assembled in a hidden ".staging-*" directory on
@@ -311,12 +312,18 @@ _bk_capture_netstate() {
 
 _bk_capture_services() {
 	mkdir -p -- "$_bk_staging/state"
-	has_systemd || {
-		echo "systemd not running" >"$_bk_staging/state/services.txt"
-		return 0
-	}
 	local u
 	local -a units=(x-ui.service dnsmasq.service systemd-resolved.service systemd-journald.service)
+	if ! has_systemd; then
+		# no systemd: the process is the state; boot enablement is not ours
+		{
+			echo "# init=none"
+			for u in "${units[@]}"; do
+				printf '%s\t%s\t-\n' "$u" "$(qz_svc_active "$u" && echo active || echo inactive)"
+			done
+		} >"$_bk_staging/state/services.txt"
+		return 0
+	fi
 	mapfile -t -O "${#units[@]}" units < <(awk -F'\t' '$8 ~ /\.service$/ {print $8}' "$_bk_staging/manifest.tsv" | sort -u)
 	{
 		for u in "${units[@]}"; do
@@ -582,6 +589,10 @@ RB_XUI_DB=0
 # from every snapshot. Restoring it is opt-in (--include-db), otherwise a
 # routine rollback would drop every user and erase traffic accounting.
 RB_INCLUDE_DB=0
+# Units whose run state a qzop module changes (Phase 3 installs/starts
+# dnsmasq): rollback returns them to the snapshot's active/enabled state.
+RB_STATE_UNITS="dnsmasq.service"
+declare -ga RB_UNIT=() # "unit|stop" "unit|start" "unit|disable" "unit|enable"
 
 _rb_add() { # act path src mode owner svc extra
 	RB_ACT+=("$1")
@@ -719,7 +730,48 @@ _rb_plan() {
 			;;
 		esac
 	done <"$dir/manifest.tsv"
+	_rb_plan_units "$dir/state/services.txt"
 	return 0
+}
+
+# Run state of qzop-managed units vs the snapshot (state/services.txt).
+_rb_plan_units() {
+	local file=$1 u act en
+	RB_UNIT=()
+	[[ -r "$file" ]] || return 0
+	while IFS=$'\t' read -r u act en; do
+		[[ -n "$u" && "$u" != \#* && -n "${act:-}" ]] || continue
+		[[ " $RB_STATE_UNITS " == *" $u "* ]] || continue
+		if [[ "$act" == active ]]; then
+			qz_svc_active "$u" || RB_UNIT+=("$u|start")
+		elif qz_svc_active "$u"; then
+			RB_UNIT+=("$u|stop")
+		fi
+		if has_systemd && [[ -n "${en:-}" && "$en" != "-" ]]; then
+			if [[ "$en" == enabled ]]; then
+				qz_svc_enabled "$u" || RB_UNIT+=("$u|enable")
+			elif qz_svc_enabled "$u"; then
+				RB_UNIT+=("$u|disable")
+			fi
+		fi
+	done <"$file"
+	return 0
+}
+
+_rb_restore_units() {
+	local e u act errors=0
+	for e in "${RB_UNIT[@]}"; do
+		IFS='|' read -r u act <<<"$e"
+		if qz_svc "$act" "$u"; then
+			log_ok "$u: $act (back to its snapshot state)"
+		else
+			log_error "$u: $act failed"
+			errors=$((errors + 1))
+		fi
+		# a unit we stopped or (re)started must not be try-restarted again
+		unset 'RB_RESTART[$u]'
+	done
+	return "$errors"
 }
 
 # Compare runtime NIC state with the snapshot (interfaces that still exist).
@@ -849,9 +901,14 @@ _rb_print_plan() {
 		IFS='|' read -r nk ni nv <<<"$e"
 		printf '  %s%-15s%s %s -> %s\n' "$C_YELLOW" "$nk" "$C_RESET" "$ni" "$nv"
 	done
+	for e in "${RB_UNIT[@]}"; do
+		changes=$((changes + 1))
+		printf '  %s%-15s%s %s\n' "$C_YELLOW" "${e#*|}" "$C_RESET" "${e%%|*}"
+	done
 	((RB_DAEMON_RELOAD)) && printf '  %s%-15s%s systemctl daemon-reload\n' "$C_YELLOW" "systemd" "$C_RESET"
 	local s
 	for s in "${!RB_RESTART[@]}"; do
+		[[ " ${RB_UNIT[*]} " == *" $s|"* ]] && continue # stopped/started above instead
 		printf '  %s%-15s%s %s (only if currently running)\n' "$C_YELLOW" "try-restart" "$C_RESET" "$s"
 	done
 	if ((changes == 0)); then
@@ -888,6 +945,11 @@ _rb_restore_file() {
 	parent=${path%/*}
 	[[ -n "$parent" ]] || parent=/
 	mkdir -p -- "$parent"
+	if [[ -f "$path" ]] && qz_is_mountpoint "$path"; then
+		# bind-mounted file (container resolv.conf): rewrite in place
+		cat -- "$src" >"$path"
+		return
+	fi
 	tmp="$parent/.qzop-restore.$$.${path##*/}"
 	cp -a -- "$src" "$tmp"
 	if [[ "$mode" != "-" ]]; then chmod "$mode" -- "$tmp" 2>/dev/null || true; fi
@@ -959,7 +1021,7 @@ rollback_main() {
 
 	local i real=0
 	for ((i = 0; i < ${#RB_ACT[@]}; i++)); do [[ "${RB_ACT[i]}" != keep ]] && real=$((real + 1)); done
-	real=$((real + ${#RB_SYSCTL_KEYS[@]} + ${#RB_NET[@]}))
+	real=$((real + ${#RB_SYSCTL_KEYS[@]} + ${#RB_NET[@]} + ${#RB_UNIT[@]}))
 	if ((real == 0)); then
 		log_ok "nothing to roll back"
 		return 0
@@ -1068,14 +1130,21 @@ rollback_main() {
 	fi
 
 	# Services
-	if has_systemd; then
-		if ((RB_DAEMON_RELOAD)); then
-			if run_to 60 systemctl daemon-reload; then
-				log_ok "systemd daemon-reload"
-			else
-				errors=$((errors + 1))
-			fi
+	if has_systemd && ((RB_DAEMON_RELOAD)); then
+		if run_to 60 systemctl daemon-reload; then
+			log_ok "systemd daemon-reload"
+		else
+			errors=$((errors + 1))
 		fi
+	fi
+	# qzop-managed units back to their snapshot run state (after the files,
+	# so e.g. dnsmasq never restarts on its package defaults)
+	if ((${#RB_UNIT[@]})); then
+		local uerr=0
+		_rb_restore_units || uerr=$?
+		errors=$((errors + uerr))
+	fi
+	if has_systemd; then
 		if ((xui_was_active)); then
 			if run_to 60 systemctl start x-ui; then
 				log_ok "x-ui started"
@@ -1101,7 +1170,24 @@ rollback_main() {
 			fi
 		done
 	elif ((${#RB_RESTART[@]})); then
-		log_warn "systemd not running: restart affected services manually: ${!RB_RESTART[*]}"
+		local s left_svc=""
+		for s in "${!RB_RESTART[@]}"; do
+			qz_svc_active "$s" || continue # nothing running to pick the change up
+			# qzop-managed units have init scripts we can drive without systemd
+			if [[ " $RB_STATE_UNITS " == *" $s "* ]] && ((!norestart)); then
+				if qz_svc restart "$s"; then
+					log_ok "restarted $s"
+				else
+					log_error "restart of $s failed"
+					errors=$((errors + 1))
+				fi
+			else
+				left_svc+=" $s"
+			fi
+		done
+		if [[ -n "$left_svc" ]]; then
+			log_warn "systemd not running: restart affected services manually:$left_svc"
+		fi
 	elif ((RB_DAEMON_RELOAD)); then
 		log_info "systemd not running: unit drop-in changes need no action now"
 	fi
@@ -1112,7 +1198,7 @@ rollback_main() {
 	for ((i = 0; i < ${#RB_ACT[@]}; i++)); do
 		[[ "${RB_ACT[i]}" == keep || "${RB_ACT[i]}" == rmdir-if-empty ]] || left=$((left + 1))
 	done
-	left=$((left + ${#RB_NET[@]}))
+	left=$((left + ${#RB_NET[@]} + ${#RB_UNIT[@]}))
 	printf '%s\t%s\trollback\terrors=%d remaining=%d safety=%s\n' "$(date -Is)" "$snap" "$errors" "$left" "$pre" \
 		>>"$QZOP_BACKUP_ROOT/history.log"
 	if ((errors == 0 && left == 0)); then

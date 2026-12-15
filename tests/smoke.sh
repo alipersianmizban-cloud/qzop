@@ -16,7 +16,7 @@ SYSCTL_PATH=/proc/sys/net/ipv4/tcp_fin_timeout
 QZFILE=/etc/sysctl.d/99-qzop-smoke.conf
 pass=0
 T0=$(mktemp /tmp/qzop-smoke.XXXXXX)
-trap 'rm -f -- "$T0" "$T0.out" "$T0.sysctl"' EXIT
+trap 'rm -f -- "$T0" "$T0.out" "$T0.sysctl" "$T0.rc" "$T0.bad"' EXIT
 
 ok() {
 	pass=$((pass + 1))
@@ -147,6 +147,122 @@ else
 	fi
 	# leave the host exactly as we found it
 	cat "$T0.sysctl" >/etc/sysctl.conf
+fi
+
+# ---------------------------------------------------------------------------
+# Phase 3: DNS cache + x-ui sync (dry-run -> auto-rollback incl. x-ui.db ->
+# apply -> verify -> idempotency -> drift heal -> rollback to the exact
+# original resolv.conf / resolved stub / dnsmasq state)
+# ---------------------------------------------------------------------------
+must() { # NAME cmd... : a failed check fails the run
+	local n=$1
+	shift
+	if "$@"; then ok "$n"; else bad "$n"; fi
+}
+DF=/etc/dnsmasq.d/99-qzop-dns.conf
+XDB=/etc/x-ui/x-ui.db
+rfp() { # resolv.conf fingerprint: symlink target or content hash
+	if [[ -L /etc/resolv.conf ]]; then echo "link:$(readlink /etc/resolv.conf)"; else sha256sum /etc/resolv.conf | awk '{print $1}'; fi
+}
+dnsmasq_up() { if pgrep -x dnsmasq >/dev/null 2>&1; then echo up; else echo down; fi; }
+tplsum() { python3 -c 'import sqlite3,sys,hashlib; v=sqlite3.connect(sys.argv[1]).execute("SELECT value FROM settings WHERE key=?", ("xrayTemplateConfig",)).fetchone()[0]; print(hashlib.sha256(v.encode()).hexdigest())' "$XDB"; }
+tplhas() { python3 -c 'import sqlite3,sys,json; t=json.loads(sqlite3.connect(sys.argv[1]).execute("SELECT value FROM settings WHERE key=?", ("xrayTemplateConfig",)).fetchone()[0]); d=t["dns"]; sys.exit(0 if d["servers"][0]["address"]=="127.0.0.1" and d["hosts"]["panel.example.com"]=="203.0.113.10" else 1)' "$XDB"; }
+resolves() { getent ahostsv4 cloudflare.com >/dev/null 2>&1; }
+dry_clean() {
+	grep -q "Phase 3 DNS plan" "$T0.out" && grep -q "Upstream benchmark" "$T0.out" && [[ ! -e "$DF" ]] &&
+		[[ -z "$(find /etc -newer "$T0" -name '*qzop*' 2>/dev/null)" ]]
+}
+lo_only() {
+	local all
+	all=$(ss -H -lntup 'sport = :53' 2>/dev/null | grep dnsmasq || true)
+	[[ -n "$all" ]] && ! grep -v '127.0.0.1:53' <<<"$all" | grep -q .
+}
+no_dns_files() {
+	[[ -z "$(find /etc/dnsmasq.d /etc/systemd/resolved.conf.d /etc/systemd/system/dnsmasq.service.d -name '*qzop*' 2>/dev/null)" ]]
+}
+
+if [[ -e "$DF" ]]; then
+	printf 'SKIP Phase 3 smoke: %s already exists (tuned host)\n' "$DF"
+elif ! command -v python3 >/dev/null; then
+	printf 'SKIP Phase 3 smoke: python3 not installed\n'
+elif ! resolves; then
+	printf 'SKIP Phase 3 smoke: this runner cannot resolve names to begin with\n'
+else
+	fake_xui=0
+	if [[ ! -e "$XDB" ]]; then
+		# a minimal 3x-ui database: the auto-rollback must restore it
+		fake_xui=1
+		mkdir -p /etc/x-ui
+		python3 - "$XDB" <<'PY'
+import json, sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("CREATE TABLE settings (id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT, value TEXT)")
+c.execute("CREATE TABLE inbounds (id INTEGER PRIMARY KEY, port INTEGER, tag TEXT)")
+tpl = {"outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],
+       "routing": {"rules": [{"type": "field", "domain": ["geosite:category-ads-all"], "outboundTag": "blocked"}]},
+       "dns": {"hosts": {"panel.example.com": "203.0.113.10"}, "servers": ["localhost"]}}
+c.execute("INSERT INTO settings (key, value) VALUES ('xrayTemplateConfig', ?)", (json.dumps(tpl),))
+c.commit()
+PY
+	fi
+	r0=$(rfp)
+	d0=$(dnsmasq_up)
+	t0=$(tplsum)
+	stub0=$(ss -H -lnu 'sport = :53' 2>/dev/null | grep -c '127.0.0.53' || true)
+
+	touch "$T0"
+	"$QZ" --tune-dns --dry-run --queries 3 >"$T0.out" 2>&1 || bad "dns dry-run failed: $(tail -5 "$T0.out")"
+	must "dns --dry-run benchmarks, plans and writes nothing" dry_clean
+	must "dry-run left resolv.conf alone" [ "$(rfp)" == "$r0" ]
+
+	rc=0
+	QZOP_TEST_FAIL_VERIFY=1 "$QZ" --tune-dns --yes --queries 3 >"$T0.out" 2>&1 || rc=$?
+	must "simulated verify failure returns non-zero" [ "$rc" -ne 0 ]
+	must "auto-rollback ran" grep -q 'rolling back' "$T0.out"
+	must "auto-rollback: no qzop DNS file left" [ ! -e "$DF" ]
+	must "auto-rollback: resolv.conf restored exactly" [ "$(rfp)" == "$r0" ]
+	must "auto-rollback: x-ui.db template restored" [ "$(tplsum)" == "$t0" ]
+	must "auto-rollback: dnsmasq back to '$d0'" [ "$(dnsmasq_up)" == "$d0" ]
+	must "auto-rollback: names still resolve" resolves
+
+	"$QZ" --tune-dns --yes --queries 3 >"$T0.out" 2>&1 || bad "dns apply failed: $(grep -E 'FAIL|ERROR' "$T0.out" | head -8)"
+	snap4=$(grep -o 'qzop --rollback [0-9-]*' "$T0.out" | tail -n1 | awk '{print $3}')
+	must "dns apply + closed-loop verify" grep -q 'DNS verify: cache, upstreams' "$T0.out"
+	must "cache hit proven by dnsmasq counters" grep -Eq '2nd query \(cache hit\).*OK' "$T0.out"
+	must "effective cache size matches the plan" grep -Eq 'cache size .* (10000|25000) .*OK' "$T0.out"
+	must "resolv.conf: 127.0.0.1 first" [ "$(awk '$1 == "nameserver" { print $2; exit }' /etc/resolv.conf)" == 127.0.0.1 ]
+	must "dnsmasq bound to loopback only (no open resolver)" lo_only
+	must "x-ui.db: 127.0.0.1 first, hosts preserved" tplhas
+	must "names resolve through the cache" resolves
+	if ((stub0 > 0)); then
+		must "systemd-resolved stub handed over" bash -c '! ss -H -lnu "sport = :53" | grep -q 127.0.0.53'
+	fi
+	"$QZ" --tune-dns --verify >"$T0.out" 2>&1 || bad "standalone dns verify failed: $(grep FAIL "$T0.out" | head -5)"
+	ok "standalone --tune-dns --verify"
+	"$QZ" --tune-dns --yes --queries 3 >"$T0.out" 2>&1 || bad "dns re-run failed"
+	must "dns re-run is idempotent" grep -q 'nothing to change' "$T0.out"
+
+	cp /etc/resolv.conf "$T0.rc"
+	printf 'nameserver 192.0.2.1\n' >"$T0.bad"
+	cat "$T0.bad" >/etc/resolv.conf
+	rc=0
+	"$QZ" --tune-dns --verify >"$T0.out" 2>&1 || rc=$?
+	must "drift detected (resolv.conf rewritten behind qzop's back)" [ "$rc" -eq 1 ]
+	cat "$T0.rc" >/etc/resolv.conf
+	"$QZ" --tune-dns --verify >/dev/null 2>&1 && ok "verify clean again after heal"
+
+	"$QZ" --rollback "$snap4" --include-db --yes >"$T0.out" 2>&1 || bad "dns rollback failed: $(tail -8 "$T0.out")"
+	must "rollback: resolv.conf is the original" [ "$(rfp)" == "$r0" ]
+	must "rollback: x-ui.db is the original" [ "$(tplsum)" == "$t0" ]
+	must "rollback: dnsmasq back to '$d0'" [ "$(dnsmasq_up)" == "$d0" ]
+	must "rollback: no qzop DNS files left" no_dns_files
+	if ((stub0 > 0)); then
+		for _ in 1 2 3 4 5; do ss -H -lnu 'sport = :53' | grep -q 127.0.0.53 && break; sleep 1; done
+		must "rollback: resolved stub listens again" bash -c 'ss -H -lnu "sport = :53" | grep -q 127.0.0.53'
+	fi
+	must "rollback: names resolve" resolves
+	if ((fake_xui)); then rm -rf /etc/x-ui; fi
+	rm -f "$T0.rc" "$T0.bad"
 fi
 
 printf '\nall %d checks passed\n' "$pass"

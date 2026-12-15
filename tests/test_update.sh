@@ -13,6 +13,7 @@
 set -euo pipefail
 
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+PH=$(sed -n 's/^QZOP_PHASE="\(.*\)"$/\1/p' "$REPO/lib/common.sh") # "(phase N)" in --version
 T=$(mktemp -d /tmp/qzop-update-test.XXXXXX)
 trap 'rm -rf -- "$T"' EXIT
 pass=0
@@ -89,7 +90,7 @@ mk_archive badrun mut_badrun >/dev/null
 
 # 1. good update
 out=$("$QZ" --update --from "$T/v2.tar.gz" 2>&1) || bad "update v2 failed: $out"
-[[ "$("$QZ" --version)" == "qzop 0.2.0-test2 (phase 2)" ]] && ok "update: new version installed"
+[[ "$("$QZ" --version)" == "qzop 0.2.0-test2 (phase $PH)" ]] && ok "update: new version installed"
 grep -q "^commit=$sha2$" "$PREFIX/INSTALL_INFO" && ok "update: commit read from the git-archive pax header"
 [[ "$(cat "$PREFIX/local/marker")" == keep ]] && ok "update: <prefix>/local preserved"
 [[ "$(cat "$QZOP_BACKUP_ROOT/marker")" == snap ]] && ok "update: snapshot dir untouched"
@@ -117,7 +118,7 @@ intact() {
 	"$@" >"$T/out" 2>&1 || rc=$?
 	((rc != 0)) || bad "$what: expected failure, got rc=0 ($(tail -n2 "$T/out"))"
 	[[ "$(fp)" == "$fp0" ]] || bad "$what: install changed!"
-	[[ "$("$QZ" --version)" == "qzop 0.2.0-test2 (phase 2)" ]] || bad "$what: version changed"
+	[[ "$("$QZ" --version)" == "qzop 0.2.0-test2 (phase $PH)" ]] || bad "$what: version changed"
 	compgen -G "$T/opt/.qzop-update.*" >/dev/null && bad "$what: staging left behind"
 	ok "$what -> refused, install intact ($(grep -m1 -E 'ERROR' "$T/out" | cut -c7-80))"
 }
@@ -146,9 +147,9 @@ intact "invalid ref" "$QZ" --update --ref '../../etc'
 "$QZ" --update --from "$T/v3.tar.gz" >/dev/null 2>&1 || bad "update v3 failed"
 grep -q "^commit=$sha3$" "$PREFIX/INSTALL_INFO" || bad "v3 commit"
 "$QZ" --update --revert >/dev/null 2>&1 || bad "revert failed"
-[[ "$("$QZ" --version)" == "qzop 0.2.0-test2 (phase 2)" ]] && ok "revert: previous version is live"
+[[ "$("$QZ" --version)" == "qzop 0.2.0-test2 (phase $PH)" ]] && ok "revert: previous version is live"
 "$QZ" --update --revert >/dev/null 2>&1 || bad "second revert failed"
-[[ "$("$QZ" --version)" == "qzop 0.2.0-test3 (phase 2)" ]] && ok "revert: revert of the revert"
+[[ "$("$QZ" --version)" == "qzop 0.2.0-test3 (phase $PH)" ]] && ok "revert: revert of the revert"
 [[ "$(cat "$PREFIX/local/marker")" == keep ]] && ok "revert: <prefix>/local preserved"
 
 # 11. a running qzop survives the swap (bash keeps its open script inode)

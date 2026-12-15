@@ -22,8 +22,8 @@ _QZOP_COMMON_LOADED=1
 # ---------------------------------------------------------------------------
 # Constants & tunables (all overridable through the environment)
 # ---------------------------------------------------------------------------
-QZOP_VERSION="0.2.0"
-QZOP_PHASE="2"
+QZOP_VERSION="0.3.0"
+QZOP_PHASE="3"
 : "${QZOP_CONFIG:=/etc/qzop/qzop.conf}"
 : "${QZOP_HOME:=/opt/qzop}"
 : "${QZOP_BACKUP_ROOT:=/var/backups/qzop}"
@@ -344,6 +344,48 @@ os_is_supported() {
 
 has_systemd() {
 	[[ -d /run/systemd/system ]] && have systemctl
+}
+
+# A bind-mounted single file (Docker/LXC mount /etc/resolv.conf, /etc/hosts):
+# rename(2) onto it fails with EBUSY, so it can only be rewritten in place.
+qz_is_mountpoint() {
+	awk -v p="$1" '$5 == p { f = 1 } END { exit !f }' /proc/self/mountinfo 2>/dev/null
+}
+
+# Service control that also works without systemd (LXC/OpenVZ guests and
+# containers ship sysvinit/OpenRC scripts): start|stop|restart|enable|disable.
+# enable/disable are boot-time settings and a no-op without systemd.
+qz_svc() {
+	local act=$1 name=${2%.service}
+	if has_systemd; then
+		case "$act" in
+		enable | disable) run_to 60 systemctl "$act" --quiet "$name.service" 2>/dev/null ;;
+		*) run_to 90 systemctl "$act" "$name.service" ;;
+		esac
+		return
+	fi
+	case "$act" in enable | disable) return 0 ;; esac
+	if have service; then
+		run_to 90 service "$name" "$act" >/dev/null 2>&1
+	elif [[ -x "/etc/init.d/$name" ]]; then
+		run_to 90 "/etc/init.d/$name" "$act" >/dev/null 2>&1
+	else
+		return 1
+	fi
+}
+
+# qz_svc_active NAME: systemd is-active, else "a process with that name runs"
+qz_svc_active() {
+	local name=${1%.service}
+	if has_systemd; then
+		run_to 10 systemctl is-active --quiet "$name.service" 2>/dev/null
+		return
+	fi
+	have pgrep && pgrep -x "$name" >/dev/null 2>&1
+}
+
+qz_svc_enabled() {
+	has_systemd && [[ "$(run_to 10 systemctl is-enabled "${1%.service}.service" 2>/dev/null || true)" == enabled ]]
 }
 
 # ---------------------------------------------------------------------------

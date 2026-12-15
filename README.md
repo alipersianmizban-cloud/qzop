@@ -8,11 +8,12 @@ qzop never applies static templates. Every finding and (from Phase 2 on) every
 change is derived from live measurements taken on the server itself. Every
 state-changing action is snapshotted first and can be rolled back.
 
-> **Status: Phase 2.** Phase 1 delivered the deep read-only profiler, live
-> status, atomic snapshots and rollback. Phase 2 adds the adaptive kernel /
+> **Status: Phase 3.** Phase 1 delivered the deep read-only profiler, live
+> status, atomic snapshots and rollback. Phase 2 added the adaptive kernel /
 > socket / conntrack / limits / NIC+TUN tuner (`--tune-kernel`) and an atomic
-> self-updater (`--update`). Phases 3–5 are registered as hooks but are not
-> active yet.
+> self-updater (`--update`). Phase 3 adds a measured local DNS cache with a
+> transactional 3x-ui sync (`--tune-dns`). Phases 4–5 are registered as hooks
+> but are not active yet.
 
 ## Install
 
@@ -74,6 +75,9 @@ keys are accepted, with safe characters only, and environment variables win:
 | `sudo qzop --tune-kernel --dry-run` | Phase 2: live evidence + the exact plan; changes nothing |
 | `sudo qzop --tune-kernel` | Plan → confirm → snapshot → apply → closed-loop verify (auto-rollback on failure) |
 | `sudo qzop --tune-kernel --verify` | Re-check that every persisted qzop setting is live and survives boot (rc 1 = drift) |
+| `sudo qzop --tune-dns --dry-run` | Phase 3: resolver benchmark + poisoning probe + the exact plan; changes nothing |
+| `sudo qzop --tune-dns` | dnsmasq cache + resolv.conf + x-ui.db, closed-loop verify, auto-rollback (x-ui.db included) |
+| `sudo qzop --tune-dns --verify` | Cache MISS→HIT, SIGUSR1 stats, resolv.conf, x-ui `config.json`; Before/After table (rc 1 = drift) |
 | `sudo qzop --update` | Atomic self-update (see above) |
 | `sudo qzop --doctor` | Dependency / environment check |
 | `--role iran\|kharej` | Global: override the role heuristic (e.g. x-ui on an Iran relay) |
@@ -127,7 +131,9 @@ Each run first measures the host with the same code as `--audit` (silently,
 | Evidence | Decision |
 |---|---|
 | RAM tier (≤1 / 1–2 / 2–4 / >4 GiB) | per-socket buffer cap 8/16/32/64 MiB, `tcp_mem` 8/10/12/15 % of RAM, backlog floors, conntrack budget |
-| RTT p90 of live sockets × link rate | `rmem_max`/`wmem_max`/`tcp_rmem`/`tcp_wmem` = 2×BDP rounded to a power of two, ≥4 MiB, ≤ tier cap (RTT assumed 100 ms and labelled "assumed" when fewer than 20 sockets are open) |
+| RTT p90 of live sockets (user side) and of the backhaul tunnel sockets (tunnel peer, measured separately; 5 pings to `remote_addr` when no TCP tunnel socket is up) × link rate | `rmem_max`/`wmem_max`/`tcp_rmem`/`tcp_wmem` = 2×BDP over the larger measured RTT, rounded to a power of two, ≥4 MiB, ≤ tier cap (100 ms, labelled "assumed", only when nothing could be measured) |
+| BBR target or live | `tcp_notsent_lowat=131072` (only replaces the kernel's "unlimited" default) |
+| kharej-exit role with ≥ 1000 established + TIME_WAIT sockets (`--port-range` / `--no-port-range`) | `ip_local_port_range` widened to `10240 65535` (never narrowed); every listening port and xray inbound port in the new range goes into `ip_local_reserved_ports` first (existing reservations kept) |
 | `tcp_available_congestion_control`, module tree | `bbr` + `fq`; `modprobe tcp_bbr` and `/etc/modules-load.d/99-qzop-bbr.conf` when BBR is a module; current algorithm kept when the kernel has no BBR |
 | softnet drops / `time_squeeze` in the window | `netdev_max_backlog` (doubled when dropping), `netdev_budget`/`_usecs` only when squeezed |
 | conntrack fill and drops | `nf_conntrack_max` ≈ 5 % of RAM (≥ 2× live count), buckets = max/4 (also as a module option), `tcp_timeout_established` 7200 only when ≥ 50 % full or dropping |
@@ -136,9 +142,11 @@ Each run first measures the host with the same code as `--audit` (silently,
 | `/proc/sys` writability, capabilities | host-locked keys (LXC/OpenVZ/Docker) are skipped and not persisted, so boot-time `sysctl --system` stays clean |
 
 Also: `tcp_slow_start_after_idle=0`, `tcp_mtu_probing=1`, `tcp_fastopen|=3`,
-`tcp_tw_reuse=1`, `tcp_fin_timeout=15`, `somaxconn=65535`, open files
-1048576 (PAM limits, systemd `DefaultLimitNOFILE`, and a `LimitNOFILE` drop-in
-for `x-ui` and every `backhaul*` unit).
+`tcp_tw_reuse=1`, `tcp_fin_timeout=15`, `somaxconn=65535`. Open files: the
+global soft limit stays low (`1024:1048576` in PAM limits and systemd
+`DefaultLimitNOFILE`, an admin's higher soft value is kept) so `select()`-based
+tools are safe; `x-ui` and every `backhaul*` unit get `LimitNOFILE=1048576` in
+their own drop-in.
 
 Safety properties:
 
@@ -164,6 +172,44 @@ Files it may create (all contain `qzop`, so rollback removes exactly these):
 `/etc/security/limits.d/99-qzop-nofile.conf`, `/etc/systemd/system.conf.d/99-qzop-nofile.conf`,
 `/etc/systemd/system/<unit>.service.d/99-qzop.conf`.
 
+## Phase 3: local DNS cache + 3x-ui sync (`--tune-dns`)
+
+| Evidence | Decision |
+|---|---|
+| 1.1.1.1, 1.0.0.1, 8.8.8.8, 8.8.4.4, 9.9.9.9, 94.140.14.14 and the current resolvers (behind a resolved stub too), N queries each (`--queries`, default 5): median, avg, jitter, timeouts, SERVFAIL, REFUSED | the 2–3 fastest **zero-error** upstreams; later runs keep the current set while it stays healthy and close to the best (no churn, no needless restart) |
+| poisoning probe (twitter/youtube/facebook answered with `10.10.34.x` or another bogon), UDP/53 timeouts (+ a TCP/53 probe) | a poisoned or blocked resolver is never used. On an Iran network (`--role iran`, detected relay, or `10.10.34.x` seen) only healthy datacenter resolvers are cached, or DNS is left alone with the reason. 1.1.1.1 is never forced |
+| RAM, dnsmasq version | `cache-size` 10000 (≤ 2 GiB or dnsmasq < 2.80) / 25000, `min-cache-ttl=60`, `neg-ttl=60`, `dns-forward-max=1024`, `no-resolv` |
+| port 53 owners, dnsmasq configs | binds `127.0.0.1` only (`bind-interfaces`; never an open resolver). Another resolver on 127.0.0.1/0.0.0.0:53, or a dnsmasq that also serves LAN/DHCP, means no change (`--takeover` overrides the latter). Overriding `cache-size`/`server=` lines in `/etc/dnsmasq.conf` are commented out, and `conf-dir` is added only when the distro does not already load `/etc/dnsmasq.d` |
+| resolv.conf type (file, resolved/resolvconf/NM symlink, container bind mount), systemd-resolved, NetworkManager, dhclient | `nameserver 127.0.0.1` + the fastest upstream as fallback (search/options kept, `rotate` dropped). The resolved stub is turned off (`DNSStubListener=no`, `DNS=127.0.0.1`), NM gets `rc-manager=unmanaged`, dhclient a no-op `make_resolv_conf` |
+| x-ui.db `xrayTemplateConfig`, IPv6 egress, role, domain-based routing rules | `dns.servers` = `127.0.0.1:53` first (split-DNS rules with `domains`/`expectIPs` and FakeDNS kept after it; `hosts` and every other key untouched), `queryStrategy`, `disableCache:false`; `direct`/freedom outbounds get the same `domainStrategy` when unset or `AsIs`. The strategy is `UseIP` with working IPv6 egress, else `UseIPv4` (`--query-strategy` overrides). An Iran relay's x-ui.db is not touched unless it routes by domain or `--force-xui-dns` is given |
+
+Order of operations (no DNS gap): dnsmasq is installed (the package's own
+auto-start is suppressed), configured, `dnsmasq --test`ed and started, and must
+answer on 127.0.0.1 **before** resolv.conf changes. resolv.conf is replaced with
+one `rename(2)` (written in place when bind-mounted); if the system path fails
+right after, the original goes back immediately. Only then is the resolved stub
+turned off. The x-ui.db change is one SQLite transaction with a read-back check;
+x-ui is restarted only if it runs and the template really changed, and
+`config.json` must be regenerated with `127.0.0.1` + the strategy.
+
+Verify (`--tune-dns --verify`, also the last apply step): the dnsmasq service, loopback-only
+listeners, a real answer through 127.0.0.1, a never-asked nonce name that must be
+**forwarded** once and then **answered from the cache** (proven with dnsmasq's
+own counters, not only latency), the effective `cache size` and per-upstream
+errors from a `SIGUSR1` dump (journal, or `/var/log/dnsmasq.qzop.log` without
+systemd), resolv.conf drift, NSS resolution, the resolved stub, the x-ui.db
+template and the generated `config.json`, and whether live xray traffic moves
+the counters. It prints a Before/After table; any FAIL triggers the automatic
+rollback (x-ui.db included). Rollback also returns dnsmasq to its snapshot
+state (stopped and disabled when qzop started it); the package stays installed.
+
+Files it may create: `/etc/dnsmasq.d/99-qzop-dns.conf`,
+`/etc/systemd/resolved.conf.d/99-qzop-dns.conf`,
+`/etc/systemd/system/dnsmasq.service.d/99-qzop.conf` (`Restart=on-failure`),
+`/etc/NetworkManager/conf.d/99-qzop-dns.conf`,
+`/etc/dhcp/dhclient-enter-hooks.d/99-qzop-dns`. Edited (snapshotted):
+`/etc/resolv.conf`, `/etc/dnsmasq.conf`, `/etc/x-ui/x-ui.db`.
+
 ## Snapshots and rollback
 
 ```
@@ -176,7 +222,7 @@ Files it may create (all contain `qzop`, so rollback removes exactly these):
 ├── files/<abs path>  copies (owner, mode, mtime, symlinks preserved)
 ├── sysctl/runtime.conf
 ├── state/netdev.tsv  txqueuelen, root qdisc (mq children too), RPS masks per interface
-└── state/services.txt
+└── state/services.txt active/enabled state of related units (dnsmasq is returned to it)
 ```
 
 Captured: `/etc/sysctl.conf` + `sysctl.d`, live sysctl values (net, vm, fs),
@@ -219,9 +265,11 @@ check). New files a module creates must contain `qzop` in their name.
 ```bash
 shellcheck -x -s bash qzop install.sh lib/*.sh modules/*.sh tests/*.sh
 sudo tests/unit_kernel.sh  # pure calculations, boot-order simulation, mocked /proc/sys, udev text
+tests/unit_dns.sh          # fake resolvers (Iran poisoning, SERVFAIL, dead), selection, dnsmasq stats, mocked x-ui.db
 sudo tests/test_update.sh  # updater: staging, corrupt/truncated archives, revert (QZOP_TEST_NETWORK=1 for GitHub)
-sudo tests/smoke.sh        # test VM / CI only: really applies and rolls back Phase 2
+sudo tests/smoke.sh        # test VM / CI only: really applies and rolls back Phases 2 and 3
 ```
 
-Requires bash ≥ 4.3 and Ubuntu 18.04+ or Debian 10+. Without systemd
-(containers, chroots), qzop reads unit files directly and skips service actions.
+Requires bash ≥ 4.3 and Ubuntu 18.04+ or Debian 10+ (`--tune-dns` also needs
+`python3`). Without systemd (containers, chroots), qzop reads unit files
+directly and drives services through their init scripts.

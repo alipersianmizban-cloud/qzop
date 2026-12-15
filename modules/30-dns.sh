@@ -1,0 +1,1584 @@
+#!/usr/bin/env bash
+# shellcheck shell=bash
+#
+# qzop :: modules/30-dns.sh  -  PHASE 3: smart local DNS cache + 3x-ui sync
+# ---------------------------------------------------------------------------
+# Evidence -> decision:
+#   live benchmark of public + current resolvers (N queries each: median,
+#   avg, jitter, timeouts, SERVFAIL/REFUSED) + a poisoning probe (Iran's
+#   10.10.34.x filter answers, other bogons) + UDP/53 reachability
+#       -> top 2-3 zero-error upstreams; on an Iran network never a blocked
+#          or poisoned public resolver (healthy datacenter resolvers instead,
+#          or no change at all)
+#   RAM                    -> cache-size 10000 (<=2 GiB) / 25000
+#   port 53 owners, resolv.conf type (file / resolved / resolvconf / NM link,
+#   bind mount), dhclient, NetworkManager
+#                          -> how resolv.conf is switched without a DNS gap
+#   x-ui.db xrayTemplateConfig, IPv6 egress, role
+#                          -> dns block + freedom domainStrategy, x-ui
+#                             restarted only when the template changed
+#
+# Safety: dnsmasq binds 127.0.0.1 only (bind-interfaces, never 0.0.0.0:53).
+# resolv.conf is switched only after 127.0.0.1 answers; if the system path
+# fails afterwards the original resolv.conf is put back at once, then the
+# runner rolls back everything (x-ui.db included).
+#
+# Files written (all qzop-named, removed by rollback):
+#   /etc/dnsmasq.d/99-qzop-dns.conf
+#   /etc/systemd/resolved.conf.d/99-qzop-dns.conf          (resolved active)
+#   /etc/systemd/system/dnsmasq.service.d/99-qzop.conf      (systemd)
+#   /etc/NetworkManager/conf.d/99-qzop-dns.conf             (NM active)
+#   /etc/dhcp/dhclient-enter-hooks.d/99-qzop-dns            (dhclient runs)
+# Edited (snapshotted, restored by rollback): /etc/resolv.conf,
+#   /etc/dnsmasq.conf (conflicting lines commented out), /etc/x-ui/x-ui.db
+# ---------------------------------------------------------------------------
+qz_module_register dns 3 --tune-dns ready "Smart local DNS cache (dnsmasq) + transactional 3x-ui DNS sync"
+
+# Test hook: a fake root for file paths (unit tests).
+: "${QZOP_DZ_ROOT:=}"
+# Overrides for tests / special networks (space-separated).
+: "${QZOP_DNS_CANDIDATES:=1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4 9.9.9.9 94.140.14.14}"
+: "${QZOP_DNS_BENCH_DOMAINS:=google.com cloudflare.com microsoft.com wikipedia.org github.com amazon.com}"
+: "${QZOP_DNS_POISON_DOMAINS:=twitter.com youtube.com facebook.com}"
+
+DZ_F_CONF=/etc/dnsmasq.d/99-qzop-dns.conf
+DZ_F_RESOLVED=/etc/systemd/resolved.conf.d/99-qzop-dns.conf
+DZ_F_UNIT=/etc/systemd/system/dnsmasq.service.d/99-qzop.conf
+DZ_F_NM=/etc/NetworkManager/conf.d/99-qzop-dns.conf
+DZ_F_DHCLIENT=/etc/dhcp/dhclient-enter-hooks.d/99-qzop-dns
+DZ_F_LOG=/var/log/dnsmasq.qzop.log
+DZ_RESOLV=/etc/resolv.conf
+DZ_MAIN=/etc/dnsmasq.conf
+DZ_DIR=/etc/dnsmasq.d
+DZ_DISABLED_MARK="# qzop-disabled (now in 99-qzop-dns.conf): "
+DZ_INCLUDE_LINE="conf-dir=/etc/dnsmasq.d/,*.conf"
+DZ_INCLUDE_MARK="# qzop: load /etc/dnsmasq.d (this dnsmasq.conf did not)"
+# keys whose second definition would silently override ours
+DZ_OVERRIDE_KEYS="cache-size min-cache-ttl neg-ttl no-negcache dns-forward-max resolv-file no-resolv strict-order all-servers"
+
+dz_path() { printf '%s%s\n' "$QZOP_DZ_ROOT" "$1"; }
+
+# ===========================================================================
+# Embedded Python (stdlib only): resolver benchmark / single query, and the
+# transactional x-ui.db patch. Kept here so the installer ships one file.
+# ===========================================================================
+_dz_py_dns() {
+	cat <<'PY'
+import ipaddress, random, socket, statistics, struct, sys, threading, time
+
+def build(name, qtype=1):
+    tid = random.randint(0, 65535)
+    q = b"".join(bytes([len(p)]) + p.encode() for p in name.rstrip(".").split(".")) + b"\0"
+    return tid, struct.pack(">HHHHHH", tid, 0x0100, 1, 0, 0, 0) + q + struct.pack(">HH", qtype, 1)
+
+def skip_name(buf, off):
+    while True:
+        n = buf[off]
+        if n == 0:
+            return off + 1
+        if n & 0xC0 == 0xC0:
+            return off + 2
+        off += 1 + n
+
+def parse(buf, tid):
+    rid, flags, qd, an, _ns, _ar = struct.unpack(">HHHHHH", buf[:12])
+    if rid != tid:
+        raise ValueError("id mismatch")
+    off = 12
+    for _ in range(qd):
+        off = skip_name(buf, off) + 4
+    ips = []
+    for _ in range(an):
+        off = skip_name(buf, off)
+        t, _c, _ttl, rdl = struct.unpack(">HHIH", buf[off:off + 10])
+        off += 10
+        if t == 1 and rdl == 4:
+            ips.append(socket.inet_ntoa(buf[off:off + 4]))
+        off += rdl
+    return flags & 0xF, ips
+
+def recv_exact(s, n):
+    b = b""
+    while len(b) < n:
+        c = s.recv(n - len(b))
+        if not c:
+            raise OSError("closed")
+        b += c
+    return b
+
+def split_spec(spec):
+    if spec.startswith("["):
+        h, _, p = spec[1:].partition("]")
+        return h, int(p.lstrip(":") or 53)
+    if spec.count(":") == 1:
+        h, p = spec.split(":")
+        return h, int(p)
+    return spec, 53
+
+def query(spec, name, timeout, tcp=False):
+    host, port = split_spec(spec)
+    tid, pkt = build(name)
+    fam = socket.AF_INET6 if ":" in host else socket.AF_INET
+    t0 = time.monotonic()
+    s = socket.socket(fam, socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM)
+    s.settimeout(timeout)
+    try:
+        if tcp:
+            s.connect((host, port))
+            s.sendall(struct.pack(">H", len(pkt)) + pkt)
+            data = recv_exact(s, struct.unpack(">H", recv_exact(s, 2))[0])
+        else:
+            s.sendto(pkt, (host, port))
+            while True:  # first answer with our id wins (as in a real stub)
+                data, _ = s.recvfrom(4096)
+                if len(data) >= 12 and struct.unpack(">H", data[:2])[0] == tid:
+                    break
+    finally:
+        s.close()
+    rcode, ips = parse(data, tid)
+    return (time.monotonic() - t0) * 1000.0, rcode, ips
+
+def classify(ip):
+    a = ipaddress.ip_address(ip)
+    if a in ipaddress.ip_network("10.10.34.0/24"):
+        return "iran-filter"
+    if not a.is_global:
+        return "bogon"
+    return ""
+
+def bench(spec, kind, n, domains, poison, timeout, out):
+    times, to, sf, rf, other = [], 0, 0, 0, 0
+    for i in range(n):
+        try:
+            ms, rc, ips = query(spec, domains[i % len(domains)], timeout)
+            if rc == 0 and ips:
+                times.append(ms)
+            elif rc == 2:
+                sf += 1
+            elif rc == 5:
+                rf += 1
+            else:
+                other += 1
+        except (socket.timeout, OSError):
+            to += 1
+            if i == 1 and not times:  # two dead probes: do not burn n x timeout
+                to += n - 2
+                break
+        except Exception:
+            other += 1
+        time.sleep(0.03)
+    pz, pip = "-", "-"
+    if times or sf or rf or other:
+        for d in poison:
+            try:
+                _ms, _rc, ips = query(spec, d, timeout)
+            except Exception:
+                continue
+            bad = [ip for ip in ips if classify(ip)]
+            if bad:
+                pz, pip = classify(bad[0]), bad[0]
+                break
+    tcp = "-"
+    if not times and to >= n:
+        try:
+            query(spec, domains[0], timeout, tcp=True)
+            tcp = "ok"
+        except Exception:
+            tcp = "fail"
+    med = statistics.median(times) if times else -1
+    avg = statistics.mean(times) if times else -1
+    jit = statistics.pstdev(times) if len(times) > 1 else 0
+    out.append("%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%.1f\t%.1f\t%.1f\t%s\t%s\t%s" % (
+        spec, kind, n, len(times), to, sf, rf, other, med, avg, jit, pz, pip, tcp))
+
+def main():
+    mode = sys.argv[1]
+    if mode == "q":  # q SERVER NAME TIMEOUT -> "rcode ms ip,ip" | "timeout"
+        try:
+            ms, rc, ips = query(sys.argv[2], sys.argv[3], float(sys.argv[4]))
+            print("%d %.1f %s" % (rc, ms, ",".join(ips) or "-"))
+        except Exception:
+            print("timeout")
+        return
+    # bench N TIMEOUT "domains" "poison" kind=spec ...
+    n, timeout = int(sys.argv[2]), float(sys.argv[3])
+    domains, poison = sys.argv[4].split(), sys.argv[5].split()
+    out, th = [], []
+    for item in sys.argv[6:]:
+        kind, spec = item.split("=", 1)
+        t = threading.Thread(target=bench, args=(spec, kind, n, domains, poison, timeout, out))
+        t.start()
+        th.append(t)
+    for t in th:
+        t.join()
+    for line in sorted(out):
+        print(line)
+
+main()
+PY
+}
+
+_dz_py_xui() {
+	cat <<'PY'
+# x-ui.db: patch the "dns" block and freedom outbounds of xrayTemplateConfig.
+# argv: DB MODE(check|apply) STRATEGY CONFIG_JSON
+# stdout: key=value lines. exit 0 ok, 2 unusable template, 3 db error.
+import copy, json, sqlite3, sys
+
+db, mode, strategy, cfgjson = sys.argv[1:5]
+LOCAL = {"address": "127.0.0.1", "port": 53}
+
+def canon(o):
+    return json.dumps(o, sort_keys=True, separators=(",", ":"))
+
+def is_local(s):
+    return isinstance(s, dict) and s.get("address") == "127.0.0.1" and int(s.get("port", 53)) == 53 \
+        and not s.get("domains") and not s.get("expectIPs") and not s.get("expectedIPs")
+
+def patch(tpl):
+    new = copy.deepcopy(tpl)
+    dns = new.get("dns")
+    if not isinstance(dns, dict):
+        dns = {}
+    old = dns.get("servers") or []
+    keep = []
+    for s in old:
+        # split-DNS rules and FakeDNS are user policy: kept after the cache
+        if isinstance(s, dict) and (s.get("domains") or s.get("expectIPs") or s.get("expectedIPs")):
+            if not is_local(s):
+                keep.append(s)
+        elif s == "fakedns" or (isinstance(s, dict) and s.get("address") == "fakedns"):
+            keep.append(s)
+    dns["servers"] = [dict(LOCAL)] + keep
+    dns["queryStrategy"] = strategy
+    dns["disableCache"] = False
+    new["dns"] = dns  # hosts, clientIp, tag ... are left untouched
+    for ob in new.get("outbounds") or []:
+        if not isinstance(ob, dict):
+            continue
+        if ob.get("tag") == "direct" or ob.get("protocol") == "freedom":
+            st = ob.get("settings")
+            if not isinstance(st, dict):
+                st = {}
+                ob["settings"] = st
+            if st.get("domainStrategy") in (None, "", "AsIs"):
+                st["domainStrategy"] = strategy
+    return new
+
+def summary(c):
+    d = c.get("dns") if isinstance(c.get("dns"), dict) else {}
+    srv = []
+    for s in d.get("servers") or []:
+        srv.append(s.get("address", "?") if isinstance(s, dict) else str(s))
+    fr = sorted({(ob.get("settings") or {}).get("domainStrategy") or "AsIs"
+                 for ob in c.get("outbounds") or []
+                 if isinstance(ob, dict) and (ob.get("tag") == "direct" or ob.get("protocol") == "freedom")})
+    return ",".join(srv) or "none", d.get("queryStrategy") or "-", ",".join(fr) or "-"
+
+def domain_rules(c):
+    rules = ((c.get("routing") or {}).get("rules")) or []
+    return sum(1 for r in rules if isinstance(r, dict) and (r.get("domain") or r.get("domains")))
+
+try:
+    con = sqlite3.connect(db, timeout=15)
+    con.execute("PRAGMA busy_timeout = 15000")
+    rows = con.execute("SELECT value FROM settings WHERE key = 'xrayTemplateConfig'").fetchall()
+except sqlite3.Error as e:
+    print("error=db: %s" % e)
+    sys.exit(3)
+
+source = "db"
+if rows and (rows[0][0] or "").strip():
+    try:
+        tpl = json.loads(rows[0][0])
+    except ValueError as e:
+        print("error=template is not valid JSON (%s)" % e)
+        sys.exit(2)
+else:
+    # No stored template: x-ui uses its built-in default. Rebuild it from the
+    # live config.json minus the inbounds x-ui adds from its inbounds table.
+    try:
+        cols = [r[1] for r in con.execute("PRAGMA table_info(inbounds)")]
+        if "tag" not in cols:
+            print("error=no stored template and the inbounds table has no tag column")
+            sys.exit(2)
+        tags = {r[0] for r in con.execute("SELECT tag FROM inbounds")}
+        tpl = json.load(open(cfgjson))
+    except (OSError, ValueError, sqlite3.Error) as e:
+        print("error=no stored template and config.json unusable (%s)" % e)
+        sys.exit(2)
+    tpl["inbounds"] = [ib for ib in tpl.get("inbounds") or [] if ib.get("tag") not in tags]
+    source = "rebuilt-from-config.json"
+
+if not isinstance(tpl, dict) or not isinstance(tpl.get("outbounds", []), list):
+    print("error=template has an unexpected shape")
+    sys.exit(2)
+
+new = patch(tpl)
+changed = source != "db" or canon(new) != canon(tpl)
+b = summary(tpl)
+a = summary(new)
+print("source=%s" % source)
+print("rows=%d" % len(rows))
+print("domain_rules=%d" % domain_rules(tpl))
+print("hosts=%d" % len(((tpl.get("dns") or {}).get("hosts")) or {}) if isinstance(tpl.get("dns"), dict) else "hosts=0")
+print("before=%s %s freedom:%s" % b)
+print("after=%s %s freedom:%s" % a)
+print("changed=%d" % (1 if changed else 0))
+if mode != "apply" or not changed:
+    sys.exit(0)
+
+text = json.dumps(new, indent=2, ensure_ascii=False)
+try:
+    con.isolation_level = None
+    con.execute("BEGIN IMMEDIATE")
+    if rows:
+        con.execute("UPDATE settings SET value = ? WHERE key = 'xrayTemplateConfig'", (text,))
+    else:
+        con.execute("INSERT INTO settings (key, value) VALUES ('xrayTemplateConfig', ?)", (text,))
+    con.execute("COMMIT")
+    back = con.execute("SELECT value FROM settings WHERE key = 'xrayTemplateConfig'").fetchall()
+    if not back or any(canon(json.loads(v[0])) != canon(new) for v in back):
+        print("error=read-back mismatch")
+        sys.exit(3)
+except sqlite3.Error as e:
+    try:
+        con.execute("ROLLBACK")
+    except sqlite3.Error:
+        pass
+    print("error=db write: %s" % e)
+    sys.exit(3)
+print("written=1")
+PY
+}
+
+_dz_py_cfgcheck() {
+	cat <<'PY'
+# config.json (generated by x-ui) -> "servers strategy freedom-strategies"
+import json, sys
+try:
+    c = json.load(open(sys.argv[1]))
+except Exception:
+    print("unreadable - -")
+    sys.exit(0)
+d = c.get("dns") if isinstance(c.get("dns"), dict) else {}
+srv = [s.get("address", "?") if isinstance(s, dict) else str(s) for s in d.get("servers") or []]
+fr = sorted({(ob.get("settings") or {}).get("domainStrategy") or "AsIs" for ob in c.get("outbounds") or []
+             if isinstance(ob, dict) and (ob.get("tag") == "direct" or ob.get("protocol") == "freedom")})
+print("%s %s %s" % (",".join(srv) or "none", d.get("queryStrategy") or "-", ",".join(fr) or "-"))
+PY
+}
+
+# dz_query SERVER NAME [TIMEOUT] -> "rcode ms ips" | "timeout"
+dz_query() {
+	run_to 10 python3 -I -c "$(_dz_py_dns)" q "$1" "$2" "${3:-2}" 2>/dev/null || echo timeout
+}
+
+# dz_bench N "kind=spec ..." -> benchmark TSV (see dz_select)
+dz_bench() {
+	local n=$1
+	shift
+	run_to 120 python3 -I -c "$(_dz_py_dns)" bench "$n" 2 "$QZOP_DNS_BENCH_DOMAINS" "$QZOP_DNS_POISON_DOMAINS" "$@" 2>/dev/null || true
+}
+
+# ===========================================================================
+# Pure decision functions (unit-tested)
+# ===========================================================================
+# dz_cache_size MEM_KB DNSMASQ_VERSION -> cache-size
+dz_cache_size() {
+	local kb=$1 ver=${2:-} size=25000
+	is_uint "$kb" && ((kb <= 2097152)) && size=10000
+	# dnsmasq before 2.80 clamped cache-size to 10000
+	if [[ "$ver" =~ ^([0-9]+)\.([0-9]+) ]]; then
+		local ma=${BASH_REMATCH[1]} mi=${BASH_REMATCH[2]}
+		if ((ma < 2 || (ma == 2 && mi < 80))); then size=10000; fi
+	fi
+	echo "$size"
+}
+
+# dz_select IRAN "EXISTING..." < bench TSV
+# TSV: spec kind sent ok timeout servfail refused other median avg jitter poison poison_ip tcp
+# Output lines:
+#   verdict <spec> <healthy|poisoned|blocked|errors|slow> <detail>
+#   pick <spec>                  (in order; 0-3 lines)
+#   mode <public|existing|keep|none>
+#   why <text>
+dz_select() {
+	local iran=$1 existing=${2:-}
+	awk -F'\t' -v iran="$iran" -v existing="$existing" '
+	function healthy(i) { return ok[i] == sent[i] && sent[i] > 0 }
+	# for KEEPING current upstreams: one lost UDP packet is not a reason to
+	# rewrite the config and restart the cache (idempotent re-runs)
+	function nearly(i) { return sent[i] > 0 && ok[i] >= sent[i] - 1 && sf[i] == 0 && rf[i] == 0 && (pz[i] == "-" || (iran == 1 && kind[i] == "current")) }
+	{
+		n++; spec[n] = $1; kind[n] = $2; sent[n] = $3 + 0; ok[n] = $4 + 0; to[n] = $5 + 0
+		sf[n] = $6 + 0; rf[n] = $7 + 0; oth[n] = $8 + 0; med[n] = $9 + 0; jit[n] = $11 + 0
+		pz[n] = $12; pip[n] = $13; tcp[n] = $14; idx[$1] = n
+	}
+	END {
+		# classify
+		for (i = 1; i <= n; i++) {
+			v = "healthy"; d = sprintf("%d/%d ok, median %.1f ms, jitter %.1f ms", ok[i], sent[i], med[i], jit[i])
+			if (to[i] >= sent[i] && sent[i] > 0) {
+				v = "blocked"; d = "no answer over UDP/53" (tcp[i] == "ok" ? " (TCP/53 works)" : "")
+			} else if (!healthy(i)) {
+				v = "errors"; d = sprintf("%d timeout, %d SERVFAIL, %d REFUSED, %d other of %d", to[i], sf[i], rf[i], oth[i], sent[i])
+			} else if (pz[i] != "-") {
+				v = "poisoned"; d = sprintf("%s answer %s for a blocked domain", pz[i], pip[i])
+			}
+			verdict[i] = v
+			printf "verdict\t%s\t%s\t%s\n", spec[i], v, d
+		}
+		# candidates: healthy and clean; on an Iran network the existing
+		# (datacenter) resolvers may be poisoned - the relay itself does not
+		# need uncensored answers, but a poisoned PUBLIC resolver is never used.
+		c = 0; cp = 0
+		for (i = 1; i <= n; i++) if (verdict[i] == "healthy") { cand[++c] = i; clean[i] = 1 }
+		for (i = 1; i <= n; i++) if (clean[i]) cp++
+		if (iran == 1 && cp < 2)
+			for (i = 1; i <= n; i++)
+				if (verdict[i] == "poisoned" && kind[i] == "current") cand[++c] = i
+		if (c == 0) {
+			print "mode\tnone"
+			if (iran == 1)
+				print "why\tno resolver answers reliably from this Iran network (public ones blocked/poisoned, datacenter ones failing): DNS left as is"
+			else
+				print "why\tno healthy, unpoisoned resolver: DNS left as is"
+			exit
+		}
+		# sort candidates: clean first, then median, then jitter
+		for (a = 1; a <= c; a++) for (b = a + 1; b <= c; b++) {
+			x = cand[a]; y = cand[b]
+			if ((clean[y] && !clean[x]) || (clean[y] == clean[x] && (med[y] < med[x] || (med[y] == med[x] && jit[y] < jit[x])))) {
+				cand[a] = y; cand[b] = x
+			}
+		}
+		best = med[cand[1]]
+		lim = best * 3; if (lim < best + 50) lim = best + 50
+		# hysteresis: keep the current qzop upstreams while they stay healthy
+		# and are not clearly slower than the best candidate (idempotent re-runs)
+		ne = split(existing, ex, " ")
+		keep = (ne > 0)
+		worst = 0
+		for (k = 1; k <= ne; k++) {
+			i = idx[ex[k]]
+			if (!i || !nearly(i)) { keep = 0; break }
+			if (med[i] > worst) worst = med[i]
+		}
+		if (keep && (worst <= best * 1.5 || worst - best <= 15)) {
+			for (k = 1; k <= ne; k++) printf "pick\t%s\n", ex[k]
+			print "mode\tkeep"
+			printf "why\tcurrent upstreams still healthy (worst median %.1f ms vs best %.1f ms)\n", worst, best
+			exit
+		}
+		np = 0; pub = 0
+		for (a = 1; a <= c && np < 3; a++) {
+			i = cand[a]
+			if (np > 0 && med[i] > lim) continue
+			printf "pick\t%s\n", spec[i]; np++
+			if (kind[i] == "public") pub++
+		}
+		print "mode\t" (pub ? "public" : "existing")
+		if (cp == 0)
+			print "why\tpublic resolvers are blocked or poisoned here: caching the healthy datacenter resolvers only"
+		else
+			printf "why\tfastest zero-error resolvers (best median %.1f ms)\n", best
+	}'
+}
+
+# dz_parse_stats < dnsmasq SIGUSR1 dump -> key=value lines (last dump wins)
+#   cache_size= insertions= reused= forwarded= local=
+#   server=<addr#port> sent=N retried=N failed=N
+dz_parse_stats() {
+	sed 's/^.*dnsmasq\[[0-9]*\]: //' | tr -d ',' | awk '
+	$1 == "cache" && $2 == "size" {
+		ns = 0; cs = $3
+		split($4, r, "/"); reused = r[1]; ins = r[2]
+		have = 1
+	}
+	$1 == "queries" && $2 == "forwarded" { fwd = $3; loc = $7 }
+	$1 == "server" && $3 == "queries" && $4 == "sent" {
+		ns++; sv[ns] = $2; sub(/:$/, "", sv[ns]); sent[ns] = $5; rt[ns] = 0; fl[ns] = 0
+		for (i = 6; i <= NF; i++) {
+			if ($i == "retried" && $(i + 1) == "or") { rt[ns] = $(i + 3); fl[ns] = $(i + 3) }
+			else if ($i == "retried") rt[ns] = $(i + 1)
+			else if ($i == "failed") fl[ns] = $(i + 1)
+		}
+	}
+	END {
+		if (!have) exit 1
+		printf "cache_size=%s\ninsertions=%s\nreused=%s\nforwarded=%s\nlocal=%s\n", cs, ins, reused, fwd + 0, loc + 0
+		for (i = 1; i <= ns; i++) printf "server=%s sent=%s retried=%s failed=%s\n", sv[i], sent[i], rt[i], fl[i]
+	}'
+}
+
+# Value of KEY from dz_parse_stats output
+dz_stat() { awk -F= -v k="$1" '$1 == k { print $2; exit }' <<<"$2"; }
+
+# Active lines of a dnsmasq config file: "lineno<TAB>key<TAB>value"
+_dz_active() {
+	awk '{ l = $0; sub(/#.*/, "", l); gsub(/^[ \t]+|[ \t]+$/, "", l); if (l == "") next
+		k = l; v = ""; p = index(l, "=")
+		if (p) { k = substr(l, 1, p - 1); v = substr(l, p + 1) }
+		gsub(/[ \t]/, "", k); printf "%d\t%s\t%s\n", NR, k, v }' "$1" 2>/dev/null || true
+}
+
+# Files dnsmasq reads besides ours: the main file + other dnsmasq.d/*.conf
+_dz_other_confs() {
+	local f
+	[[ -f "$(dz_path "$DZ_MAIN")" ]] && dz_path "$DZ_MAIN"
+	for f in "$(dz_path "$DZ_DIR")"/*; do
+		[[ -f "$f" && "${f##*/}" != *qzop* && "$f" != *.dpkg-* && "$f" != *~ && "$f" != *.rpm* && "$f" != */README ]] || continue
+		printf '%s\n' "$f"
+	done
+	return 0
+}
+
+# dz_admin_managed -> reasons (one per line) this dnsmasq serves other
+# purposes (LAN DNS/DHCP, other ports/interfaces); empty = plain cache
+dz_admin_managed() {
+	local f no k v
+	while IFS= read -r f; do
+		while IFS=$'\t' read -r no k v; do
+			case "$k" in
+			interface) [[ "$v" == lo ]] || printf '%s:%s %s=%s\n' "${f#"$QZOP_DZ_ROOT"}" "$no" "$k" "$v" ;;
+			listen-address) [[ "$v" == 127.0.0.1 ]] || printf '%s:%s %s=%s\n' "${f#"$QZOP_DZ_ROOT"}" "$no" "$k" "$v" ;;
+			port) [[ "$v" == 53 ]] || printf '%s:%s %s=%s\n' "${f#"$QZOP_DZ_ROOT"}" "$no" "$k" "$v" ;;
+			dhcp-range | bind-dynamic) printf '%s:%s %s\n' "${f#"$QZOP_DZ_ROOT"}" "$no" "$k" ;;
+			esac
+		done < <(_dz_active "$f")
+	done < <(_dz_other_confs)
+	return 0
+}
+
+# dz_conflicts -> "file<TAB>lineno<TAB>key" for lines that would override
+# our cache/upstream settings. Only /etc/dnsmasq.conf is edited; conflicts
+# in other packages' dnsmasq.d files are reported (and caught by verify).
+dz_conflicts() {
+	local f no k v
+	while IFS= read -r f; do
+		while IFS=$'\t' read -r no k v; do
+			if [[ " $DZ_OVERRIDE_KEYS " == *" $k "* ]] || { [[ "$k" == server ]] && [[ "$v" != /* ]]; }; then
+				printf '%s\t%s\t%s\n' "${f#"$QZOP_DZ_ROOT"}" "$no" "$k"
+			fi
+		done < <(_dz_active "$f")
+	done < <(_dz_other_confs)
+	return 0
+}
+
+# dz_confdir_loaded -> 0 if dnsmasq reads /etc/dnsmasq.d/*.conf already
+#   1. an active conf-dir= line in /etc/dnsmasq.conf
+#   2. Debian/Ubuntu: the init script / systemd helper passes
+#      "-7 $CONFIG_DIR"; the last CONFIG_DIR= in /etc/default/dnsmasq wins,
+#      else the helper's own default
+dz_confdir_loaded() {
+	local no k v f h uses=0 dflt=0 def
+	while IFS=$'\t' read -r no k v; do
+		[[ "$k" == conf-dir ]] || continue
+		v=${v%%,*}
+		[[ "${v%/}" == "$DZ_DIR" ]] && return 0
+	done < <(_dz_active "$(dz_path "$DZ_MAIN")")
+	for h in /etc/init.d/dnsmasq /usr/share/dnsmasq/init-system-common /usr/share/dnsmasq/systemd-helper \
+		/usr/libexec/dnsmasq/systemd-helper; do
+		f=$(dz_path "$h")
+		[[ -f "$f" ]] || continue
+		grep -q 'CONFIG_DIR' "$f" 2>/dev/null && uses=1
+		grep -q 'CONFIG_DIR=/etc/dnsmasq\.d' "$f" 2>/dev/null && dflt=1
+	done
+	((uses)) || return 1
+	def=$(awk -F= '/^[[:space:]]*CONFIG_DIR[[:space:]]*=/ { v = $2; f = 1 } END { if (f) print "set:" v }' \
+		"$(dz_path /etc/default/dnsmasq)" 2>/dev/null || true)
+	if [[ -n "$def" ]]; then
+		def=${def#set:}
+		def=${def//[\"\']/}
+		[[ "${def%%,*}" == "$DZ_DIR" || "${def%%,*}" == "$DZ_DIR/" ]]
+		return
+	fi
+	((dflt))
+}
+
+# dz_render_resolv FALLBACK < current resolv.conf -> new resolv.conf
+# Keeps search/domain/options (minus "rotate", which would bypass the cache).
+dz_render_resolv() {
+	local fb=$1 line opts="" o
+	local -a keep=()
+	while IFS= read -r line || [[ -n "$line" ]]; do
+		case "$line" in
+		search* | domain*) keep+=("$line") ;;
+		options*)
+			local -a ow=()
+			read -r -a ow <<<"${line#options}"
+			for o in "${ow[@]}"; do
+				[[ "$o" == rotate ]] || opts+=" $o"
+			done
+			;;
+		esac
+	done
+	printf '# Generated by qzop %s (Phase 3): local dnsmasq cache first, the fastest\n' "$QZOP_VERSION"
+	printf '# measured upstream as fallback. Undo: "qzop --rollback <snapshot>".\n'
+	printf 'nameserver 127.0.0.1\n'
+	[[ -n "$fb" ]] && printf 'nameserver %s\n' "$fb"
+	((${#keep[@]})) && printf '%s\n' "${keep[@]}"
+	[[ -n "$opts" ]] || opts=" timeout:2 attempts:2"
+	printf 'options%s\n' "$opts"
+}
+
+# First nameserver of a resolv.conf-format file
+dz_first_ns() { awk '$1 == "nameserver" { print $2; exit }' "$1" 2>/dev/null || true; }
+
+# Non-comment, non-blank lines (what dnsmasq / glibc actually read)
+_dz_sig() { grep -v '^[[:space:]]*#' | grep -v '^[[:space:]]*$' || true; }
+_dz_meta() { grep -E '^[^#]|^# qzop-(upstreams|cache|xui):' | grep -v '^[[:space:]]*$' || true; }
+
+# ===========================================================================
+# Live evidence helpers
+# ===========================================================================
+_dz_unloop() { [[ "$1" =~ ^127\. || "$1" == ::1 || "$1" == 0.0.0.0 ]]; }
+
+# Our currently configured upstreams (previous qzop run), in order
+_dz_our_upstreams() {
+	awk -F= '$1 == "server" { print $2 }' "$(dz_path "$DZ_F_CONF")" 2>/dev/null | tr '\n' ' ' | sed 's/ $//' || true
+}
+
+# Resolvers the system uses now (behind a local stub, if any), deduplicated
+_dz_current_ns() {
+	local -A seen=()
+	local s
+	local -a out=() ns=() more=()
+	mapfile -t ns < <(awk '$1 == "nameserver" { print $2 }' "$(dz_path "$DZ_RESOLV")" 2>/dev/null)
+	for s in "${ns[@]}"; do
+		more=()
+		if [[ "$s" == 127.0.0.53 ]]; then
+			# systemd-resolved stub: its real upstreams
+			mapfile -t more < <(awk '$1 == "nameserver" { print $2 }' "$(dz_path /run/systemd/resolve/resolv.conf)" 2>/dev/null)
+		elif [[ "$s" == 127.0.0.1 ]]; then
+			read -r -a more <<<"$(_dz_our_upstreams)"
+		else
+			more=("$s")
+		fi
+		out+=("${more[@]}")
+	done
+	for s in "${out[@]}"; do
+		_dz_unloop "$s" && continue
+		[[ -n "${seen[$s]:-}" ]] && continue
+		seen[$s]=1
+		printf '%s\n' "$s"
+	done
+	return 0
+}
+
+# "addr<TAB>process" for every :53 listener (TCP+UDP)
+_dz_port53() {
+	have ss || return 0
+	run_to 10 ss -H -lntup 'sport = :53' 2>/dev/null | awk '{
+		a = $5; sub(/:53$/, "", a); sub(/%.*/, "", a); gsub(/[][]/, "", a)
+		p = "?"; if (match($0, /users:\(\("[^"]+"/)) { p = substr($0, RSTART + 9, RLENGTH - 10) }
+		print a "\t" p }' | sort -u || true
+}
+
+_dz_dnsmasq_version() {
+	have dnsmasq || return 0
+	dnsmasq --version 2>/dev/null | awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == "version") { print $(i + 1); exit } }' || true
+}
+
+_dz_pkg_mgr() {
+	local m
+	for m in apt-get dnf yum apk zypper; do
+		have "$m" && {
+			echo "$m"
+			return 0
+		}
+	done
+	echo none
+}
+
+_dz_ipv6_egress() {
+	have ip || return 1
+	[[ -n "$(ip -6 route show default 2>/dev/null)" ]] &&
+		[[ -n "$(ip -6 addr show scope global 2>/dev/null | grep -v 'deprecated\|tentative' || true)" ]]
+}
+
+_dz_resolv_kind() { # -> file | symlink:<target> | missing
+	local p
+	p=$(dz_path "$DZ_RESOLV")
+	if [[ -L "$p" ]]; then
+		echo "symlink:$(readlink "$p")"
+	elif [[ -f "$p" ]]; then
+		echo file
+	else
+		echo missing
+	fi
+}
+
+_dz_resolv_mounted() { [[ -z "$QZOP_DZ_ROOT" ]] && qz_is_mountpoint "$DZ_RESOLV"; }
+
+_dz_resolved_active() { has_systemd && qz_svc_active systemd-resolved; }
+
+_dz_nm_active() { has_systemd && qz_svc_active NetworkManager; }
+
+_dz_dhclient_running() { have pgrep && pgrep -x 'dhclient' >/dev/null 2>&1; }
+
+# ===========================================================================
+# Plan
+# ===========================================================================
+declare -gA DZ_FILE=() DZ_VERDICT=() DZ_VDETAIL=()
+declare -ga DZ_FILE_ORDER=() DZ_PICKS=() DZ_CONFLICTS=() DZ_FOREIGN=() DZ_ADMIN=() DZ_NOTES=() DZ_ACTIONS_L=() DZ_BENCH_ORDER=()
+DZ_QUERIES=5 DZ_FORCE_XUI=0 DZ_NO_XUI=0 DZ_STRATEGY_OPT="" DZ_TAKEOVER=0
+DZ_PLANNED=0 DZ_MODE="" DZ_WHY="" DZ_IRAN=0 DZ_ROLE="" DZ_CACHE=10000 DZ_VER="" DZ_INSTALL=0 DZ_PKG=""
+DZ_INCLUDE=0 DZ_RESOLVED=0 DZ_NM=0 DZ_STRATEGY="UseIPv4" DZ_STRATEGY_WHY=""
+DZ_XUI="absent" DZ_XUI_WHY="" DZ_XUI_BEFORE="-" DZ_XUI_AFTER="-" DZ_XUI_SOURCE="" DZ_SKIP_ALL="" DZ_BEFORE_LINE=""
+DZ_SYS_MED="-" DZ_FALLBACK="" DZ_RESOLV_ORIG="" DZ_RESOLV_ORIG_KIND="" DZ_RESOLV_SWITCHED=0 DZ_BENCH=""
+
+dns_usage() {
+	cat <<EOF
+qzop --tune-dns [--dry-run | --verify] [--yes] [options]
+
+  --dry-run             benchmark + plan; change nothing
+  --verify              closed loop: dnsmasq cache MISS/HIT, SIGUSR1 stats
+                        (cache size, upstream errors), resolv.conf, x-ui
+                        config.json; prints a Before/After table
+  --yes                 do not ask for confirmation
+  --queries N           queries per resolver in the benchmark (3..20, default $DZ_QUERIES)
+  --query-strategy S    xray queryStrategy/domainStrategy: UseIP | UseIPv4 | UseIPv6
+                        (default: UseIP with working IPv6 egress, else UseIPv4)
+  --force-xui-dns       patch x-ui.db on an Iran relay too
+  --no-xui              never touch x-ui.db
+  --takeover            manage a dnsmasq that also serves LAN/DHCP/other ports
+
+Apply = lock -> benchmark -> plan -> confirm -> snapshot (x-ui.db included)
+-> dnsmasq -> resolv.conf -> x-ui -> verify, with automatic rollback
+(x-ui.db included) when anything fails.
+EOF
+}
+
+_dz_args() {
+	while (($#)); do
+		case "$1" in
+		--queries)
+			shift
+			{ is_uint "${1:-}" && (($1 >= 3 && $1 <= 20)); } || die "--queries needs 3..20"
+			DZ_QUERIES=$1
+			;;
+		--query-strategy)
+			shift
+			[[ "${1:-}" =~ ^(UseIP|UseIPv4|UseIPv6)$ ]] || die "--query-strategy needs UseIP, UseIPv4 or UseIPv6"
+			DZ_STRATEGY_OPT=$1
+			;;
+		--force-xui-dns) DZ_FORCE_XUI=1 ;;
+		--no-xui) DZ_NO_XUI=1 ;;
+		--takeover) DZ_TAKEOVER=1 ;;
+		-h | --help)
+			dns_usage
+			exit 0
+			;;
+		*) die "--tune-dns: unknown option $1 (see qzop --tune-dns --help)" 2 ;;
+		esac
+		shift
+	done
+	return 0
+}
+
+_dz_reset() {
+	DZ_FILE=() DZ_FILE_ORDER=() DZ_PICKS=() DZ_CONFLICTS=() DZ_FOREIGN=() DZ_ADMIN=() DZ_NOTES=() DZ_ACTIONS_L=()
+	DZ_VERDICT=() DZ_VDETAIL=() DZ_BENCH_ORDER=()
+	DZ_MODE="" DZ_WHY="" DZ_IRAN=0 DZ_INSTALL=0 DZ_INCLUDE=0 DZ_RESOLVED=0 DZ_NM=0
+	DZ_XUI="absent" DZ_XUI_WHY="" DZ_XUI_BEFORE="-" DZ_XUI_AFTER="-" DZ_XUI_SOURCE="" DZ_SKIP_ALL="" DZ_SYS_MED="-" DZ_FALLBACK=""
+	return 0
+}
+
+_dz_note() { DZ_NOTES+=("$*"); }
+_dz_action() { DZ_ACTIONS_L+=("$*"); }
+
+_dz_set_file() {
+	[[ -n "${DZ_FILE[$1]+x}" ]] || DZ_FILE_ORDER+=("$1")
+	DZ_FILE[$1]=$2
+}
+
+_dz_file_differs() { # PATH CONTENT [sig|meta]
+	local f
+	f=$(dz_path "$1")
+	[[ -f "$f" && ! -L "$f" ]] || return 0
+	if [[ "${3:-meta}" == sig ]]; then
+		[[ "$(_dz_sig <"$f")" != "$(_dz_sig <<<"$2")" ]]
+	else
+		[[ "$(_dz_meta <"$f")" != "$(_dz_meta <<<"$2")" ]]
+	fi
+}
+
+_dz_benchmark() {
+	local s
+	local -a specs=() cur=()
+	local -A seen=()
+	# current resolvers + qzop's own upstreams (hysteresis needs their numbers)
+	mapfile -t cur < <({
+		_dz_current_ns
+		for s in $(_dz_our_upstreams); do printf '%s\n' "$s"; done
+	})
+	for s in "${cur[@]}"; do
+		[[ -n "${seen[$s]:-}" ]] && continue
+		seen[$s]=1
+		specs+=("current=$s")
+	done
+	for s in $QZOP_DNS_CANDIDATES; do
+		[[ -n "${seen[$s]:-}" ]] && continue
+		seen[$s]=1
+		specs+=("public=$s")
+	done
+	log_info "benchmarking ${#specs[@]} resolvers ($DZ_QUERIES queries each + poisoning probe) ..."
+	DZ_BENCH=$(dz_bench "$DZ_QUERIES" "${specs[@]}")
+	local spec kind med pz
+	local -a f=()
+	while IFS=$'\t' read -r -a f; do
+		((${#f[@]} >= 14)) || continue
+		spec=${f[0]} kind=${f[1]} med=${f[8]} pz=${f[11]}
+		DZ_BENCH_ORDER+=("$spec")
+		[[ "$kind" == current ]] && [[ "$DZ_SYS_MED" == - ]] && [[ "$med" != -1.0 ]] && DZ_SYS_MED=$med
+		[[ "$pz" == iran-filter ]] && DZ_IRAN=1
+	done <<<"$DZ_BENCH"
+	return 0
+}
+
+_dz_plan_upstreams() {
+	local tag a b c
+	DZ_ROLE=$(m_get role/detected)
+	[[ "$DZ_ROLE" == iran-relay ]] && DZ_IRAN=1
+	while IFS=$'\t' read -r tag a b c; do
+		case "$tag" in
+		verdict)
+			DZ_VERDICT[$a]=$b
+			DZ_VDETAIL[$a]=$c
+			;;
+		pick) DZ_PICKS+=("$a") ;;
+		mode) DZ_MODE=$a ;;
+		why) DZ_WHY=$a ;;
+		esac
+	done < <(dz_select "$DZ_IRAN" "$(_dz_our_upstreams)" <<<"$DZ_BENCH")
+	if [[ "$DZ_MODE" == none ]]; then
+		DZ_SKIP_ALL=$DZ_WHY
+		return 0
+	fi
+	DZ_FALLBACK=${DZ_PICKS[0]}
+	return 0
+}
+
+_dz_plan_dnsmasq() {
+	DZ_VER=$(_dz_dnsmasq_version)
+	DZ_PKG=$(_dz_pkg_mgr)
+	if ! have dnsmasq; then
+		if [[ "$DZ_PKG" == none ]]; then
+			DZ_SKIP_ALL="dnsmasq is not installed and no supported package manager was found"
+			return 0
+		fi
+		DZ_INSTALL=1
+		_dz_action "install dnsmasq ($DZ_PKG; the package's own auto-start is suppressed)"
+	fi
+	local mem
+	mem=$(m_get mem/total_kb)
+	is_uint "$mem" || mem=$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)
+	DZ_CACHE=$(dz_cache_size "$mem" "$DZ_VER")
+
+	# Who owns port 53 now? Only loopback-specific owners are compatible.
+	local addr proc
+	while IFS=$'\t' read -r addr proc; do
+		[[ -n "$addr" ]] || continue
+		case "$proc" in
+		# other dnsmasq instances (libvirt/LXD bridges) bind their own
+		# addresses; the service's config is checked by dz_admin_managed
+		dnsmasq) : ;;
+		systemd-resolve*) : ;; # 127.0.0.53/54 stub: different address, handled below
+		*)
+			if [[ "$addr" == 127.0.0.1 || "$addr" == 0.0.0.0 || "$addr" == "*" || "$addr" == "::" ]]; then
+				DZ_SKIP_ALL="port 53 on $addr is owned by '$proc' (another local resolver): qzop will not fight it"
+				return 0
+			fi
+			;;
+		esac
+	done < <(_dz_port53)
+
+	local r
+	while IFS= read -r r; do [[ -n "$r" ]] && DZ_ADMIN+=("$r"); done < <(dz_admin_managed)
+	if ((${#DZ_ADMIN[@]})) && ((!DZ_TAKEOVER)); then
+		DZ_SKIP_ALL="this dnsmasq also serves other purposes (${DZ_ADMIN[0]}${DZ_ADMIN[1]:+, ...}); re-run with --takeover to manage it anyway"
+		return 0
+	fi
+
+	local f no k
+	while IFS=$'\t' read -r f no k; do
+		[[ -n "$f" ]] || continue
+		if [[ "$f" == "$DZ_MAIN" ]]; then
+			DZ_CONFLICTS+=("$f"$'\t'"$no"$'\t'"$k")
+		else
+			DZ_FOREIGN+=("$f:$no $k")
+		fi
+	done < <(dz_conflicts)
+	((${#DZ_CONFLICTS[@]})) && _dz_action "comment out ${#DZ_CONFLICTS[@]} overriding line(s) in $DZ_MAIN (${DZ_CONFLICTS[*]//$'\t'/:})"
+	((${#DZ_FOREIGN[@]})) && _dz_note "other dnsmasq.d files set overriding keys (${DZ_FOREIGN[*]}): left alone, verify checks the effective cache"
+	if have dnsmasq && ! dz_confdir_loaded; then
+		DZ_INCLUDE=1
+		_dz_action "add '$DZ_INCLUDE_LINE' to $DZ_MAIN (it does not load $DZ_DIR)"
+	fi
+	return 0
+}
+
+# x-ui state as recorded for verify: "managed <strategy>" or why not
+_dz_xui_meta() {
+	case "$DZ_XUI" in
+	patch | ok) echo "managed $DZ_STRATEGY" ;;
+	*) echo "$DZ_XUI" ;;
+	esac
+}
+
+_dz_render_conf() {
+	local s before
+	before=$(grep -m1 '^# qzop-before:' "$(dz_path "$DZ_F_CONF")" 2>/dev/null || true)
+	[[ -n "$before" ]] || before=$DZ_BEFORE_LINE
+	printf '# Generated by qzop %s (Phase 3: local DNS cache). Do not edit:\n' "$QZOP_VERSION"
+	printf '# re-run "qzop --tune-dns" instead. Undo: "qzop --rollback <snapshot>".\n'
+	printf '# Evidence: %s; RAM tier -> cache-size %s; %s\n' "$DZ_WHY" "$DZ_CACHE" "$([[ $DZ_IRAN == 1 ]] && echo "Iran network rules applied" || echo "role ${DZ_ROLE:-?}")"
+	for s in "${DZ_PICKS[@]}"; do
+		printf '#   %-16s %s\n' "$s" "${DZ_VDETAIL[$s]:-kept}"
+	done
+	printf '%s\n' "$before"
+	printf '# qzop-upstreams: %s\n' "${DZ_PICKS[*]}"
+	printf '# qzop-cache: %s\n' "$DZ_CACHE"
+	printf '# qzop-xui: %s\n' "$(_dz_xui_meta)"
+	printf '\n# loopback only: never an open resolver\n'
+	printf 'listen-address=127.0.0.1\nbind-interfaces\nport=53\n'
+	printf '\n# measured upstreams only (no /etc/resolv.conf feedback loop)\nno-resolv\n'
+	for s in "${DZ_PICKS[@]}"; do printf 'server=%s\n' "$s"; done
+	printf '\ncache-size=%s\nmin-cache-ttl=60\nneg-ttl=60\ndns-forward-max=1024\n' "$DZ_CACHE"
+	printf 'domain-needed\nbogus-priv\n'
+	# SIGUSR1 statistics: the journal under systemd, otherwise a small file
+	has_systemd || printf 'log-facility=%s\n' "$DZ_F_LOG"
+}
+
+_dz_plan_files() {
+	_dz_set_file "$DZ_F_CONF" "$(_dz_render_conf)"
+	if _dz_file_differs "$DZ_F_CONF" "${DZ_FILE[$DZ_F_CONF]}"; then
+		_dz_action "write $DZ_F_CONF (cache-size $DZ_CACHE, upstreams ${DZ_PICKS[*]})"
+	fi
+	if has_systemd; then
+		_dz_set_file "$DZ_F_UNIT" "# Generated by qzop (Phase 3): a crashed cache must come back on its own.
+[Service]
+Restart=on-failure
+RestartSec=2"
+		_dz_file_differs "$DZ_F_UNIT" "${DZ_FILE[$DZ_F_UNIT]}" sig && _dz_action "write $DZ_F_UNIT (Restart=on-failure)"
+	fi
+	if _dz_resolved_active; then
+		DZ_RESOLVED=1
+		_dz_set_file "$DZ_F_RESOLVED" "# Generated by qzop (Phase 3): dnsmasq owns local DNS on 127.0.0.1;
+# the resolved stub (127.0.0.53) is off and NSS lookups use the cache too.
+[Resolve]
+DNSStubListener=no
+DNS=127.0.0.1"
+		_dz_file_differs "$DZ_F_RESOLVED" "${DZ_FILE[$DZ_F_RESOLVED]}" sig &&
+			_dz_action "systemd-resolved: DNSStubListener=no + DNS=127.0.0.1 ($DZ_F_RESOLVED), after resolv.conf points at the cache"
+	fi
+	if _dz_nm_active; then
+		DZ_NM=1
+		_dz_set_file "$DZ_F_NM" "# Generated by qzop (Phase 3): keep NetworkManager from rewriting /etc/resolv.conf
+[main]
+rc-manager=unmanaged"
+		_dz_file_differs "$DZ_F_NM" "${DZ_FILE[$DZ_F_NM]}" sig && _dz_action "NetworkManager: rc-manager=unmanaged ($DZ_F_NM)"
+	fi
+	if _dz_dhclient_running && [[ -d "$(dz_path "${DZ_F_DHCLIENT%/*}")" ]]; then
+		_dz_set_file "$DZ_F_DHCLIENT" "# Generated by qzop (Phase 3): dhclient must not overwrite /etc/resolv.conf
+make_resolv_conf() { :; }"
+		_dz_file_differs "$DZ_F_DHCLIENT" "${DZ_FILE[$DZ_F_DHCLIENT]}" sig && _dz_action "dhclient: keep resolv.conf ($DZ_F_DHCLIENT)"
+	fi
+
+	# resolv.conf
+	local cur new kind
+	kind=$(_dz_resolv_kind)
+	cur=$(cat "$(dz_path "$DZ_RESOLV")" 2>/dev/null || true)
+	new=$(dz_render_resolv "$DZ_FALLBACK" <<<"$cur")
+	_dz_set_file "$DZ_RESOLV" "$new"
+	if [[ "$kind" != file ]] || [[ "$(_dz_sig <<<"$cur")" != "$(_dz_sig <<<"$new")" ]]; then
+		_dz_action "resolv.conf ($kind): nameserver 127.0.0.1 + $DZ_FALLBACK fallback, only after 127.0.0.1 answers"
+	fi
+	return 0
+}
+
+_dz_plan_xui() {
+	local db=${XUI_DB:-/etc/x-ui/x-ui.db}
+	DZ_STRATEGY=$DZ_STRATEGY_OPT
+	if [[ -z "$DZ_STRATEGY" ]]; then
+		if _dz_ipv6_egress; then
+			DZ_STRATEGY=UseIP DZ_STRATEGY_WHY="global IPv6 route present"
+		else
+			DZ_STRATEGY=UseIPv4 DZ_STRATEGY_WHY="no IPv6 egress: UseIP would hand freedom AAAA targets it cannot reach"
+		fi
+	else
+		DZ_STRATEGY_WHY="from --query-strategy"
+	fi
+	if [[ ! -f "$db" ]]; then
+		DZ_XUI=absent DZ_XUI_WHY="x-ui not installed"
+		return 0
+	fi
+	if ((DZ_NO_XUI)); then
+		DZ_XUI=skipped DZ_XUI_WHY="--no-xui"
+		return 0
+	fi
+	local out rc=0
+	out=$(run_to 30 python3 -I -c "$(_dz_py_xui)" "$db" check "$DZ_STRATEGY" "${XRAY_CONFIG:-$XUI_HOME/bin/config.json}" 2>&1) || rc=$?
+	DZ_XUI_BEFORE=$(awk -F= '$1 == "before" { print $2 }' <<<"$out")
+	DZ_XUI_AFTER=$(awk -F= '$1 == "after" { print $2 }' <<<"$out")
+	DZ_XUI_SOURCE=$(awk -F= '$1 == "source" { print $2 }' <<<"$out")
+	if ((rc != 0)); then
+		DZ_XUI=skipped DZ_XUI_WHY="x-ui.db unusable: $(awk -F= '$1 == "error" { print $2 }' <<<"$out")"
+		return 0
+	fi
+	local dr
+	dr=$(awk -F= '$1 == "domain_rules" { print $2 }' <<<"$out")
+	if ((DZ_IRAN)) && ((!DZ_FORCE_XUI)) && [[ "${dr:-0}" == 0 ]]; then
+		DZ_XUI=skipped-iran DZ_XUI_WHY="Iran relay without domain-based routing: xray only forwards to IPs here (--force-xui-dns overrides)"
+		return 0
+	fi
+	if [[ "$(awk -F= '$1 == "changed" { print $2 }' <<<"$out")" == 1 ]]; then
+		DZ_XUI="patch"
+		DZ_XUI_WHY="dns -> 127.0.0.1:53, $DZ_STRATEGY ($DZ_STRATEGY_WHY)"
+		[[ "$DZ_XUI_SOURCE" != db ]] && DZ_XUI_WHY+="; no stored template: rebuilt from config.json"
+		_dz_action "x-ui.db xrayTemplateConfig: $DZ_XUI_BEFORE -> $DZ_XUI_AFTER (transactional; x-ui restarted only if running)"
+	else
+		DZ_XUI=ok DZ_XUI_WHY="already 127.0.0.1 + $DZ_STRATEGY"
+	fi
+	return 0
+}
+
+dns_backup_roots() {
+	printf 'auto\t%s\t-\n' "$DZ_RESOLV" "$DZ_MAIN" /etc/default/dnsmasq \
+		/etc/systemd/resolved.conf.d "${DZ_F_UNIT%/*}" "$DZ_F_NM" "$DZ_F_DHCLIENT"
+	printf 'auto\t%s\tdnsmasq.service\n' "$DZ_DIR"
+	# x-ui.db is always captured (SQLite backup API) so the automatic
+	# rollback can put the template back
+	printf 'sqlite\t%s\tx-ui.service\n' "${XUI_DB:-/etc/x-ui/x-ui.db}"
+}
+
+dns_plan() {
+	_dz_args "$@"
+	have python3 || die "--tune-dns needs python3 (benchmark + x-ui.db patch): apt-get install python3-minimal" 2
+	audit_collect 1
+	_dz_reset
+	DZ_BEFORE_LINE="# qzop-before: dns_ms=? cache=none upstreams=$(_dz_current_ns | tr '\n' ',' | sed 's/,$//') xui=?"
+	_dz_benchmark
+	_dz_plan_upstreams
+	if [[ -z "$DZ_SKIP_ALL" ]]; then _dz_plan_dnsmasq; fi
+	if [[ -z "$DZ_SKIP_ALL" ]]; then
+		_dz_plan_xui
+		local dcache
+		dcache=$( [[ -f "$(dz_path "$DZ_F_CONF")" ]] && sed -n 's/^cache-size=//p' "$(dz_path "$DZ_F_CONF")" | head -n1)
+		DZ_BEFORE_LINE="# qzop-before: dns_ms=$DZ_SYS_MED cache=$(qz_svc_active dnsmasq && echo "${dcache:-150}" || echo none) upstreams=$(_dz_current_ns | tr '\n' ',' | sed 's/,$//') xui=${DZ_XUI_BEFORE// /_}"
+		_dz_plan_files
+		if have dnsmasq || ((DZ_INSTALL)); then
+			if ! qz_svc_active dnsmasq; then
+				_dz_action "start + enable dnsmasq on 127.0.0.1:53"
+			fi
+		fi
+	fi
+	DZ_PLANNED=1
+	_dz_print_plan
+	[[ -z "$DZ_SKIP_ALL" ]] && ((${#DZ_ACTIONS_L[@]})) && return 0
+	return 10
+}
+
+_dz_print_plan() {
+	local s v c
+	printf '\n%s%s qzop %s - Phase 3 DNS plan (%s)%s\n' "$C_BOLD" "$QZ_HR" "$QZOP_VERSION" "$QZ_MOD_MODE" "$C_RESET"
+	local p53
+	p53=$(_dz_port53 | awk -F'\t' '{ printf "%s%s(%s)", (NR > 1 ? ", " : ""), $1, $2 }' || true)
+	printf '  %sEvidence%s role %s%s, resolv.conf %s, port 53: %s\n' "$C_BOLD" "$C_RESET" "${DZ_ROLE:-?}" \
+		"$( ((DZ_IRAN)) && echo " ${C_YELLOW}(Iran network rules)${C_RESET}")" "$(_dz_resolv_kind)" "${p53:-free}"
+	printf '           dnsmasq %s, cache-size target %s, IPv6 egress %s\n' "${DZ_VER:-not installed}" "$DZ_CACHE" \
+		"$(_dz_ipv6_egress && echo yes || echo no)"
+	printf '\n  %sUpstream benchmark%s (%s queries each + poisoning probe on %s)\n' "$C_BOLD" "$C_RESET" "$DZ_QUERIES" "${QZOP_DNS_POISON_DOMAINS// /, }"
+	for s in "${DZ_BENCH_ORDER[@]}"; do
+		v=${DZ_VERDICT[$s]:-?}
+		case "$v" in healthy) c=$C_GREEN ;; poisoned | blocked) c=$C_RED ;; *) c=$C_YELLOW ;; esac
+		local mark=" "
+		[[ " ${DZ_PICKS[*]} " == *" $s "* ]] && mark="*"
+		printf '  %s %-16s %s%-9s%s %s\n' "$mark" "$s" "$c" "$v" "$C_RESET" "${DZ_VDETAIL[$s]:-}"
+	done
+	printf '  %s-> %s: %s%s\n' "$C_DIM" "${DZ_MODE:-none}" "$DZ_WHY" "$C_RESET"
+	if [[ -n "$DZ_SKIP_ALL" ]]; then
+		printf '\n  %sNo change:%s %s\n' "$C_YELLOW" "$C_RESET" "$DZ_SKIP_ALL"
+		return 0
+	fi
+	printf '\n  %s3x-ui%s %s: %s\n' "$C_BOLD" "$C_RESET" "$DZ_XUI" "$DZ_XUI_WHY"
+	printf '\n  %sActions%s\n' "$C_BOLD" "$C_RESET"
+	if ((${#DZ_ACTIONS_L[@]})); then
+		for s in "${DZ_ACTIONS_L[@]}"; do printf '  %s~%s %s\n' "$C_YELLOW" "$C_RESET" "$s"; done
+	else
+		printf '  %s= nothing: cache, upstreams, resolv.conf and x-ui already match%s\n' "$C_DIM" "$C_RESET"
+	fi
+	for s in "${DZ_NOTES[@]}"; do printf '  %s! %s%s\n' "$C_DIM" "$s" "$C_RESET"; done
+	return 0
+}
+
+# ===========================================================================
+# Apply
+# ===========================================================================
+_dz_write() { # PATH [MODE]
+	local p
+	p=$(dz_path "$1")
+	printf '%s\n' "${DZ_FILE[$1]}" | qz_write_file "$p" "${2:-0644}"
+}
+
+_dz_install() {
+	log_info "installing dnsmasq with $DZ_PKG ..."
+	local rc=0 guard=""
+	case "$DZ_PKG" in
+	apt-get)
+		# keep the package from starting dnsmasq on its defaults (0.0.0.0:53)
+		if [[ ! -e /usr/sbin/policy-rc.d ]]; then
+			guard=/usr/sbin/policy-rc.d
+			printf '#!/bin/sh\n# temporary, qzop --tune-dns\nexit 101\n' >"$guard"
+			chmod 0755 "$guard"
+		fi
+		DEBIAN_FRONTEND=noninteractive run_to 300 apt-get install -y -q -o Dpkg::Options::=--force-confdef \
+			-o Dpkg::Options::=--force-confold dnsmasq >/dev/null 2>&1 || {
+			run_to 300 apt-get update -q >/dev/null 2>&1 || true
+			DEBIAN_FRONTEND=noninteractive run_to 300 apt-get install -y -q -o Dpkg::Options::=--force-confdef \
+				-o Dpkg::Options::=--force-confold dnsmasq >/dev/null 2>&1
+		} || rc=$?
+		[[ -n "$guard" ]] && rm -f -- "$guard"
+		;;
+	dnf | yum) run_to 300 "$DZ_PKG" -y -q install dnsmasq >/dev/null 2>&1 || rc=$? ;;
+	apk) run_to 300 apk add -q dnsmasq >/dev/null 2>&1 || rc=$? ;;
+	zypper) run_to 300 zypper -q -n install dnsmasq >/dev/null 2>&1 || rc=$? ;;
+	*) rc=1 ;;
+	esac
+	if ((rc != 0)) || ! have dnsmasq; then
+		log_error "dnsmasq installation failed ($DZ_PKG rc=$rc): nothing else was changed"
+		return 1
+	fi
+	DZ_VER=$(_dz_dnsmasq_version)
+	log_ok "dnsmasq $DZ_VER installed"
+	# a package that started anyway must not keep a wildcard :53 socket
+	qz_svc stop dnsmasq >/dev/null 2>&1 || true
+	# re-evaluate what the freshly installed package ships
+	DZ_CACHE=$(dz_cache_size "$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)" "$DZ_VER")
+	DZ_CONFLICTS=()
+	local f no k
+	while IFS=$'\t' read -r f no k; do
+		[[ "$f" == "$DZ_MAIN" ]] && DZ_CONFLICTS+=("$f"$'\t'"$no"$'\t'"$k")
+	done < <(dz_conflicts)
+	dz_confdir_loaded || DZ_INCLUDE=1
+	_dz_set_file "$DZ_F_CONF" "$(_dz_render_conf)"
+	return 0
+}
+
+# Comment out overriding lines in /etc/dnsmasq.conf, add the conf-dir include
+_dz_fix_main() {
+	local p lines="" c
+	p=$(dz_path "$DZ_MAIN")
+	[[ -f "$p" ]] || return 0
+	for c in "${DZ_CONFLICTS[@]}"; do
+		lines+=" $(cut -f2 <<<"$c")"
+	done
+	if [[ -n "$lines" ]] || ((DZ_INCLUDE)); then
+		[[ -n "$lines" ]] && log_info "$DZ_MAIN: commenting out overriding line(s)$lines"
+		((DZ_INCLUDE)) && log_info "$DZ_MAIN: adding $DZ_INCLUDE_LINE"
+		awk -v lines="$lines" -v mark="$DZ_DISABLED_MARK" -v inc="$DZ_INCLUDE" -v incl="$DZ_INCLUDE_LINE" -v im="$DZ_INCLUDE_MARK" '
+			BEGIN { n = split(lines, a, " "); for (i = 1; i <= n; i++) hit[a[i]] = 1 }
+			{ if (NR in hit) print mark $0; else print }
+			END { if (inc == 1) { print im; print incl } }' "$p" | qz_write_file "$p" "$(stat -c '%a' "$p")"
+	fi
+	return 0
+}
+
+_dz_wait_local() { # -> 0 once 127.0.0.1 answers the test domain
+	local i r
+	for i in 1 2 3 4 5 6 7 8; do
+		r=$(dz_query 127.0.0.1 "$QZOP_DNS_TEST_DOMAIN" 2)
+		[[ "$r" == "0 "* ]] && return 0
+		sleep 0.5
+		: "$i"
+	done
+	return 1
+}
+
+_dz_emergency_resolv() {
+	((DZ_RESOLV_SWITCHED)) || return 0
+	local p
+	p=$(dz_path "$DZ_RESOLV")
+	log_warn "fail-safe: restoring the original /etc/resolv.conf now"
+	if [[ "$DZ_RESOLV_ORIG_KIND" == symlink:* ]]; then
+		ln -sfn -- "${DZ_RESOLV_ORIG_KIND#symlink:}" "$p.qzop-tmp" && mv -fT -- "$p.qzop-tmp" "$p"
+	elif _dz_resolv_mounted; then
+		printf '%s\n' "$DZ_RESOLV_ORIG" >"$p"
+	else
+		printf '%s\n' "$DZ_RESOLV_ORIG" | qz_write_file "$p" 0644
+	fi
+	DZ_RESOLV_SWITCHED=0
+	return 0
+}
+
+_dz_switch_resolv() {
+	local p new
+	p=$(dz_path "$DZ_RESOLV")
+	new=${DZ_FILE[$DZ_RESOLV]}
+	DZ_RESOLV_ORIG_KIND=$(_dz_resolv_kind)
+	DZ_RESOLV_ORIG=$(cat "$p" 2>/dev/null || true)
+	if [[ "$DZ_RESOLV_ORIG_KIND" == file && "$(_dz_sig <<<"$DZ_RESOLV_ORIG")" == "$(_dz_sig <<<"$new")" ]]; then
+		return 0
+	fi
+	DZ_RESOLV_SWITCHED=1
+	if _dz_resolv_mounted; then
+		# bind-mounted by the container runtime: rename(2) would fail
+		printf '%s\n' "$new" >"$p"
+	else
+		# rename(2) replaces a symlink itself, atomically: no window without a file
+		printf '%s\n' "$new" | qz_write_file "$p" 0644
+	fi
+	log_ok "resolv.conf: nameserver 127.0.0.1 (fallback $DZ_FALLBACK)$([[ $DZ_RESOLV_ORIG_KIND == symlink:* ]] && echo ", was ${DZ_RESOLV_ORIG_KIND}")"
+	# the system path must work right now, or the old file goes back
+	local r
+	r=$(dz_query "$(dz_first_ns "$p")" "$QZOP_DNS_TEST_DOMAIN" 3)
+	if [[ "$r" != "0 "* ]] || ! run_to 10 getent ahostsv4 "$QZOP_DNS_TEST_DOMAIN" >/dev/null 2>&1; then
+		log_error "system resolution failed after the switch (query: $r)"
+		_dz_emergency_resolv
+		return 1
+	fi
+	return 0
+}
+
+_dz_apply_xui() {
+	[[ "$DZ_XUI" == patch ]] || return 0
+	local db=${XUI_DB:-/etc/x-ui/x-ui.db} out rc=0 cfg=${XRAY_CONFIG:-$XUI_HOME/bin/config.json}
+	out=$(run_to 60 python3 -I -c "$(_dz_py_xui)" "$db" apply "$DZ_STRATEGY" "$cfg" 2>&1) || rc=$?
+	if ((rc != 0)) || [[ "$out" != *written=1* ]]; then
+		log_error "x-ui.db patch failed: $(awk -F= '$1 == "error" { print $2 }' <<<"$out")"
+		return 1
+	fi
+	log_ok "x-ui.db: xrayTemplateConfig dns -> 127.0.0.1:53 + $DZ_STRATEGY (one transaction)"
+	if ! qz_svc_active x-ui; then
+		log_info "x-ui is not running: config.json is regenerated at its next start"
+		return 0
+	fi
+	local t0 i now
+	t0=$(stat -c %Y "$cfg" 2>/dev/null || echo 0)
+	log_info "restarting x-ui so xray regenerates config.json ..."
+	qz_svc restart x-ui || {
+		log_error "x-ui restart failed"
+		return 1
+	}
+	for i in $(seq 1 30); do
+		now=$(stat -c %Y "$cfg" 2>/dev/null || echo 0)
+		if ((now > t0)) || [[ "$(_dz_cfg_state "$cfg")" == "127.0.0.1"*" $DZ_STRATEGY "* ]]; then
+			break
+		fi
+		sleep 1
+		: "$i"
+	done
+	return 0
+}
+
+_dz_cfg_state() { run_to 10 python3 -I -c "$(_dz_py_cfgcheck)" "$1" 2>/dev/null || echo "unreadable - -"; }
+
+dns_apply() {
+	((DZ_PLANNED)) || dns_plan "$@" || true
+	[[ -z "$DZ_SKIP_ALL" ]] || return 0
+	if ((DZ_INSTALL)); then
+		_dz_install || return 1
+	fi
+	_dz_fix_main
+	local conf_changed=0
+	if _dz_file_differs "$DZ_F_CONF" "${DZ_FILE[$DZ_F_CONF]}" sig; then conf_changed=1; fi
+	_dz_write "$DZ_F_CONF"
+	if [[ -n "${DZ_FILE[$DZ_F_UNIT]+x}" ]] && _dz_file_differs "$DZ_F_UNIT" "${DZ_FILE[$DZ_F_UNIT]}" sig; then
+		_dz_write "$DZ_F_UNIT"
+		run_to 60 systemctl daemon-reload || true
+	fi
+	if ! run_to 20 dnsmasq --test >/dev/null 2>&1; then
+		log_error "dnsmasq --test rejects the configuration: $(dnsmasq --test 2>&1 | head -n1)"
+		return 1
+	fi
+
+	# 1) the cache, while the system still resolves through the old path
+	if ! qz_svc_active dnsmasq; then
+		qz_svc start dnsmasq || {
+			log_error "dnsmasq failed to start (resolv.conf untouched)"
+			return 1
+		}
+		log_ok "dnsmasq started"
+	elif ((conf_changed)) || ((${#DZ_CONFLICTS[@]})) || ((DZ_INCLUDE)); then
+		qz_svc restart dnsmasq || {
+			log_error "dnsmasq failed to restart (resolv.conf untouched)"
+			return 1
+		}
+		log_ok "dnsmasq restarted with the new configuration"
+	fi
+	qz_svc enable dnsmasq || true
+	if ! _dz_wait_local; then
+		log_error "dnsmasq does not answer on 127.0.0.1:53 (resolv.conf untouched)"
+		return 1
+	fi
+	log_ok "127.0.0.1:53 answers $QZOP_DNS_TEST_DOMAIN"
+
+	# 2) resolv.conf, then the stub / managers that would undo it
+	_dz_switch_resolv || return 1
+	local f
+	for f in "$DZ_F_NM" "$DZ_F_DHCLIENT"; do
+		[[ -n "${DZ_FILE[$f]+x}" ]] || continue
+		if _dz_file_differs "$f" "${DZ_FILE[$f]}" sig; then
+			_dz_write "$f"
+			log_ok "wrote $f"
+		fi
+	done
+	((DZ_NM)) && { run_to 30 systemctl reload NetworkManager >/dev/null 2>&1 || true; }
+	if ((DZ_RESOLVED)) && _dz_file_differs "$DZ_F_RESOLVED" "${DZ_FILE[$DZ_F_RESOLVED]}" sig; then
+		_dz_write "$DZ_F_RESOLVED"
+		if ! qz_svc restart systemd-resolved; then
+			log_error "systemd-resolved restart failed"
+			_dz_emergency_resolv
+			return 1
+		fi
+		log_ok "systemd-resolved: stub listener off, forwards to 127.0.0.1"
+		if ! run_to 10 getent ahostsv4 "$QZOP_DNS_TEST_DOMAIN" >/dev/null 2>&1; then
+			log_error "NSS resolution failed after the resolved change"
+			_dz_emergency_resolv
+			return 1
+		fi
+	fi
+
+	# 3) x-ui (transactional; the runner's rollback restores x-ui.db on failure)
+	_dz_apply_xui || return 1
+	return 0
+}
+
+# ===========================================================================
+# Verify (closed loop) + Before/After table
+# ===========================================================================
+_DZ_FAIL=0 _DZ_WARN=0
+_dz_vrow() { # CHECK BEFORE AFTER STATUS [detail]
+	local c=$C_GREEN
+	case "$4" in
+	FAIL)
+		c=$C_RED
+		_DZ_FAIL=$((_DZ_FAIL + 1))
+		;;
+	WARN)
+		c=$C_YELLOW
+		_DZ_WARN=$((_DZ_WARN + 1))
+		;;
+	SKIP | INFO) c=$C_DIM ;;
+	esac
+	printf '  %-24s %-26s %-30s %s%-4s%s %s\n' "$1" "${2:0:26}" "${3:0:30}" "$c" "$4" "$C_RESET" "${5:-}"
+}
+
+_dz_dnsmasq_pid() {
+	local p
+	p=$(cat /run/dnsmasq/dnsmasq.pid /var/run/dnsmasq.pid 2>/dev/null | head -n1 || true)
+	if [[ -z "$p" ]] && has_systemd; then
+		p=$(run_to 5 systemctl show -p MainPID --value dnsmasq 2>/dev/null || true)
+	fi
+	if ! is_uint "$p" || ((p == 0)) || [[ ! -d /proc/$p ]]; then
+		p=$(pgrep -o -x dnsmasq 2>/dev/null || true)
+	fi
+	echo "${p:-}"
+}
+
+# SIGUSR1 -> parsed statistics (journal under systemd, log file otherwise)
+_dz_stats() {
+	local pid since off=0 raw
+	pid=$(_dz_dnsmasq_pid)
+	[[ -n "$pid" ]] || return 1
+	since=$(date +%s)
+	[[ -f "$DZ_F_LOG" ]] && off=$(stat -c %s "$DZ_F_LOG" 2>/dev/null || echo 0)
+	kill -USR1 "$pid" 2>/dev/null || return 1
+	sleep 1
+	if has_systemd; then
+		raw=$(run_to 10 journalctl -q -u dnsmasq --since "@$((since - 1))" -o cat 2>/dev/null || true)
+	fi
+	if [[ -z "${raw:-}" && -f "$DZ_F_LOG" ]]; then
+		raw=$(tail -c "+$((off + 1))" "$DZ_F_LOG" 2>/dev/null || true)
+	fi
+	dz_parse_stats <<<"${raw:-}"
+}
+
+dns_verify() {
+	_dz_args "$@"
+	_DZ_FAIL=0 _DZ_WARN=0
+	local conf
+	conf=$(dz_path "$DZ_F_CONF")
+	printf '\n%s%s qzop %s - Phase 3 DNS verify (closed loop)%s\n' "$C_BOLD" "$QZ_HR" "$QZOP_VERSION" "$C_RESET"
+	if [[ ! -f "$conf" ]]; then
+		log_info "qzop has not configured a DNS cache here (no $DZ_F_CONF)"
+		return 0
+	fi
+	have python3 || die "--tune-dns --verify needs python3" 2
+	local before ups cache xui b_ms b_cache b_ups b_xui
+	before=$(sed -n 's/^# qzop-before: //p' "$conf" | head -n1)
+	ups=$(sed -n 's/^# qzop-upstreams: //p' "$conf" | head -n1)
+	cache=$(sed -n 's/^# qzop-cache: //p' "$conf" | head -n1)
+	xui=$(sed -n 's/^# qzop-xui: //p' "$conf" | head -n1)
+	b_ms=$(sed -n 's/.*dns_ms=\([^ ]*\).*/\1/p' <<<"$before")
+	b_cache=$(sed -n 's/.*cache=\([^ ]*\).*/\1/p' <<<"$before")
+	b_ups=$(sed -n 's/.*upstreams=\([^ ]*\).*/\1/p' <<<"$before")
+	b_xui=$(sed -n 's/.*xui=\([^ ]*\).*/\1/p' <<<"$before")
+	printf '  %-24s %-26s %-30s %s\n' "Check" "Before (qzop-before)" "After (live)" "State"
+
+	# service + listeners
+	if qz_svc_active dnsmasq; then
+		_dz_vrow "dnsmasq service" "-" "running (pid $(_dz_dnsmasq_pid))" OK
+	else
+		_dz_vrow "dnsmasq service" "-" "not running" FAIL
+	fi
+	local addr proc lst="" open=""
+	while IFS=$'\t' read -r addr proc; do
+		[[ "$proc" == dnsmasq ]] || continue
+		lst+="$addr "
+		[[ "$addr" == 127.0.0.1 ]] || open+="$addr "
+	done < <(_dz_port53)
+	if [[ -n "$open" ]]; then
+		_dz_vrow "dnsmasq listens" "-" "$lst" FAIL "not loopback-only: $open"
+	elif [[ -n "$lst" ]]; then
+		_dz_vrow "dnsmasq listens" "-" "127.0.0.1:53 only" OK
+	else
+		_dz_vrow "dnsmasq listens" "-" "not on :53" FAIL
+	fi
+
+	# A real answer for the test domain, then MISS -> HIT on a name nobody
+	# asked before (a nonce under the test domain: NOERROR or NXDOMAIN both
+	# prove the forward path, and the repeat must come from the cache).
+	local s0 s1 s2 r0 r1 r2 ms0 ms1 ms2 rc1 rc2 f0 f1 f2 l1 l2 nonce
+	nonce="qzop-$(date +%s)-$RANDOM.$QZOP_DNS_TEST_DOMAIN"
+	r0=$(dz_query 127.0.0.1 "$QZOP_DNS_TEST_DOMAIN" 3)
+	read -r _ ms0 _ <<<"$r0"
+	if [[ "$r0" == "0 "* && "$r0" != *" -" ]]; then
+		_dz_vrow "resolve $QZOP_DNS_TEST_DOMAIN" "${b_ms:-?} ms (system ns)" "${ms0} ms via 127.0.0.1" OK
+	else
+		_dz_vrow "resolve $QZOP_DNS_TEST_DOMAIN" "${b_ms:-?} ms (system ns)" "$r0" FAIL "127.0.0.1 gives no A record"
+	fi
+	s0=$(_dz_stats || true)
+	r1=$(dz_query 127.0.0.1 "$nonce" 3)
+	s1=$(_dz_stats || true)
+	r2=$(dz_query 127.0.0.1 "$nonce" 3)
+	s2=$(_dz_stats || true)
+	read -r rc1 ms1 _ <<<"$r1"
+	read -r rc2 ms2 _ <<<"$r2"
+	f0=$(dz_stat forwarded "$s0")
+	f1=$(dz_stat forwarded "$s1")
+	f2=$(dz_stat forwarded "$s2")
+	l1=$(dz_stat local "$s1")
+	l2=$(dz_stat local "$s2")
+	if [[ "$rc1" == 0 || "$rc1" == 3 ]]; then
+		_dz_vrow "1st query (cache miss)" "-" "${ms1} ms, forwarded" OK "$( is_uint "$f0" && is_uint "$f1" && echo "forwarded +$((f1 - f0))")"
+	else
+		_dz_vrow "1st query (cache miss)" "-" "$r1" FAIL "upstream path broken (timeout/SERVFAIL)"
+	fi
+	if [[ "$rc2" == "$rc1" ]] && is_uint "$l1" && is_uint "$l2" && is_uint "$f2" && ((l2 > l1 && f2 == f1)) && fcmp "$ms2" "<=" 3; then
+		_dz_vrow "2nd query (cache hit)" "-" "${ms2} ms, from cache" OK "answered locally +$((l2 - l1)), forwarded +0"
+	elif [[ "$rc2" == "$rc1" && -z "$s2" ]] && is_num "$ms2" && fcmp "$ms2" "<=" 2; then
+		_dz_vrow "2nd query (cache hit)" "-" "${ms2} ms" OK "no stats available: judged by latency"
+	else
+		_dz_vrow "2nd query (cache hit)" "-" "${ms2:-$r2} ms" FAIL "the repeat was not answered from the cache"
+	fi
+
+	# effective cache size and upstream health from SIGUSR1
+	local cs
+	cs=$(dz_stat cache_size "$s2")
+	if [[ -z "$s2" ]]; then
+		_dz_vrow "cache size" "${b_cache:-?}" "unknown" FAIL "no SIGUSR1 statistics (log/journal unreadable)"
+	elif [[ "$cs" == "$cache" ]]; then
+		_dz_vrow "cache size" "${b_cache:-?}" "$cs" OK
+	else
+		_dz_vrow "cache size" "${b_cache:-?}" "$cs (want $cache)" FAIL "another config overrides cache-size or $DZ_DIR is not loaded"
+	fi
+	local line srv sent fl live_ups="" bad=0 extra="" tot_sent=0 tot_fail=0
+	while IFS= read -r line; do
+		[[ "$line" == server=* ]] || continue
+		local -a w=()
+		read -r -a w <<<"$line"
+		srv=${w[0]#server=} sent=${w[1]#sent=} fl=${w[3]#failed=}
+		is_uint "$sent" || sent=0
+		is_uint "$fl" || fl=0
+		live_ups+="${srv%#53},"
+		[[ " $ups " == *" ${srv%#53} "* ]] || extra+=" ${srv%#53}"
+		tot_sent=$((tot_sent + sent))
+		tot_fail=$((tot_fail + fl))
+		if ((sent > 0 && fl >= sent)); then bad=$((bad + 1)); fi
+	done <<<"$s2"
+	if [[ -z "$live_ups" ]]; then
+		_dz_vrow "active upstreams" "${b_ups:-?}" "none in stats" FAIL
+	elif ((bad > 0)); then
+		_dz_vrow "active upstreams" "${b_ups:-?}" "${live_ups%,}" FAIL "$bad upstream(s) failing every query"
+	elif [[ -n "$extra" ]]; then
+		_dz_vrow "active upstreams" "${b_ups:-?}" "${live_ups%,}" WARN "not chosen by qzop:$extra"
+	elif ((tot_sent > 20 && tot_fail * 20 > tot_sent)); then
+		_dz_vrow "active upstreams" "${b_ups:-?}" "${live_ups%,}" WARN "$tot_fail of $tot_sent forwarded queries retried/failed"
+	else
+		_dz_vrow "active upstreams" "${b_ups:-?}" "${live_ups%,}" OK "$tot_fail/$tot_sent retried/failed"
+	fi
+
+	# the system path
+	local first
+	first=$(dz_first_ns "$(dz_path "$DZ_RESOLV")")
+	if [[ "$first" == 127.0.0.1 ]]; then
+		_dz_vrow "resolv.conf" "-" "127.0.0.1 first ($(_dz_resolv_kind))" OK
+	else
+		_dz_vrow "resolv.conf" "-" "first ns ${first:-none}" FAIL "drifted (rewritten by DHCP/NM/cloud-init?): re-run qzop --tune-dns"
+	fi
+	if run_to 10 getent ahostsv4 "$QZOP_DNS_TEST_DOMAIN" >/dev/null 2>&1; then
+		_dz_vrow "system resolver (NSS)" "-" "resolves" OK
+	else
+		_dz_vrow "system resolver (NSS)" "-" "fails" FAIL
+	fi
+	if [[ -f "$(dz_path "$DZ_F_RESOLVED")" ]]; then
+		if _dz_port53 | grep -q '^127\.0\.0\.53'; then
+			_dz_vrow "resolved stub" "127.0.0.53" "still listening" WARN "restart systemd-resolved"
+		else
+			_dz_vrow "resolved stub" "127.0.0.53" "off" OK
+		fi
+	fi
+
+	# 3x-ui: the generated config.json must carry the template change
+	local db=${XUI_DB:-/etc/x-ui/x-ui.db} cfg=${XRAY_CONFIG:-${XUI_HOME:-/usr/local/x-ui}/bin/config.json} st strat
+	strat=${xui#managed }
+	case "${xui%% *}" in
+	managed)
+		local out
+		out=$(run_to 30 python3 -I -c "$(_dz_py_xui)" "$db" check "$strat" "$cfg" 2>/dev/null || true)
+		if [[ "$out" != *changed=0* ]]; then
+			_dz_vrow "x-ui.db template" "${b_xui//_/ }" "$(awk -F= '$1 == "before" { print $2 }' <<<"$out")" FAIL "template no longer points at 127.0.0.1"
+		else
+			_dz_vrow "x-ui.db template" "${b_xui//_/ }" "127.0.0.1 $strat" OK
+		fi
+		st=$(_dz_cfg_state "$cfg")
+		if ! qz_svc_active x-ui; then
+			_dz_vrow "xray config.json" "-" "$st" WARN "x-ui not running: applied at its next start"
+		elif [[ "$st" == "127.0.0.1"*" $strat "* ]]; then
+			_dz_vrow "xray config.json" "-" "$st" OK "x-ui active, regenerated"
+		else
+			_dz_vrow "xray config.json" "-" "$st" FAIL "x-ui did not regenerate config.json with 127.0.0.1 + $strat"
+		fi
+		;;
+	*) _dz_vrow "3x-ui DNS" "${b_xui//_/ }" "${xui:-?}" SKIP ;;
+	esac
+
+	# live traffic must move the counters (xray keeps its own cache: WARN only)
+	local xe=0
+	if have ss; then
+		xe=$(run_to 10 ss -H -tnp state established 2>/dev/null | grep -c '"xray' || true)
+	fi
+	if is_uint "$xe" && ((xe > 0)) && [[ -n "$s2" ]]; then
+		local s3 q1 q2
+		sleep 4
+		s3=$(_dz_stats || true)
+		q1=$(($(dz_stat forwarded "$s2") + $(dz_stat local "$s2")))
+		q2=$(($(dz_stat forwarded "$s3") + $(dz_stat local "$s3")))
+		if ((q2 > q1)); then
+			_dz_vrow "live DNS traffic" "-" "+$((q2 - q1)) queries / 5 s" OK "$xe xray connections"
+		else
+			_dz_vrow "live DNS traffic" "-" "no new queries / 5 s" WARN "$xe xray connections, answers still in xray's cache"
+		fi
+	fi
+
+	printf '\n'
+	if ((_DZ_FAIL)); then
+		log_error "DNS verify: $_DZ_FAIL check(s) failed"
+		return 1
+	fi
+	log_ok "DNS verify: cache, upstreams, resolv.conf and x-ui in effect ($_DZ_WARN warning(s))"
+	return 0
+}

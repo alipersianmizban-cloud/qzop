@@ -1,0 +1,376 @@
+#!/usr/bin/env bash
+#
+# Unit tests for modules/30-dns.sh. No real resolver, no system file:
+#   * the Python benchmark against fake DNS servers on 127.0.0.1 (healthy,
+#     Iran-style poisoning 10.10.34.x, SERVFAIL, REFUSED, dead, slow)
+#   * upstream selection: kharej / Iran rules, hysteresis, nothing healthy
+#   * dnsmasq SIGUSR1 statistics (old and new formats)
+#   * dnsmasq.conf conflicts, admin-managed detection, conf-dir detection
+#   * resolv.conf rendering
+#   * the transactional x-ui.db patch on a mocked database
+#     (hosts/rules/split DNS preserved, idempotent, rebuilt template,
+#     corrupt template refused, Iran relay skip / --force-xui-dns)
+# Needs python3. Touches nothing outside a temp dir.
+#
+# shellcheck disable=SC2034  # globals below are read by the sourced module
+set -euo pipefail
+
+REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+T=$(mktemp -d /tmp/qzop-unit-dns.XXXXXX)
+FAKE_PID=""
+cleanup() {
+	[[ -n "$FAKE_PID" ]] && kill "$FAKE_PID" 2>/dev/null
+	rm -rf -- "$T"
+}
+trap cleanup EXIT
+pass=0 fail=0
+
+ok() { pass=$((pass + 1)); }
+eq() { # NAME GOT WANT
+	if [[ "$2" == "$3" ]]; then
+		ok
+	else
+		fail=$((fail + 1))
+		printf 'FAIL %s: got [%s] want [%s]\n' "$1" "$2" "$3" >&2
+	fi
+}
+yes_() { # NAME cmd...
+	local n=$1
+	shift
+	if "$@"; then ok; else
+		fail=$((fail + 1))
+		printf 'FAIL %s\n' "$n" >&2
+	fi
+}
+no_() { # NAME cmd...
+	local n=$1
+	shift
+	if "$@"; then
+		fail=$((fail + 1))
+		printf 'FAIL (expected false) %s\n' "$n" >&2
+	else ok; fi
+}
+
+command -v python3 >/dev/null || {
+	echo "SKIP: python3 not installed"
+	exit 0
+}
+
+export QZOP_HOME=$REPO NO_COLOR=1
+# shellcheck source=lib/common.sh
+source "$REPO/lib/common.sh"
+# shellcheck source=lib/metrics.sh
+source "$REPO/lib/metrics.sh"
+# shellcheck source=lib/profiler.sh
+source "$REPO/lib/profiler.sh"
+# shellcheck source=lib/backup.sh
+source "$REPO/lib/backup.sh"
+# shellcheck source=lib/modules.sh
+source "$REPO/lib/modules.sh"
+# shellcheck source=modules/30-dns.sh
+source "$REPO/modules/30-dns.sh"
+qz_init_colors
+
+# ---------------------------------------------------------------------------
+# Fake resolvers: one UDP+TCP server per behaviour on 127.0.0.1
+# ---------------------------------------------------------------------------
+cat >"$T/fakedns.py" <<'PY'
+import socket, struct, sys, threading, time
+BLOCKED = {"twitter.com", "youtube.com", "facebook.com"}
+def qname(b):
+    off, parts = 12, []
+    while b[off]:
+        n = b[off]; parts.append(b[off + 1:off + 1 + n].decode()); off += 1 + n
+    return ".".join(parts), off + 5
+def answer(q, rcode, ip):
+    tid = q[:2]
+    name, end = qname(q)
+    an = 1 if (rcode == 0 and ip) else 0
+    h = tid + struct.pack(">HHHHH", 0x8180 | rcode, 1, an, 0, 0)
+    body = q[12:end]
+    if an:
+        body += b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4) + socket.inet_aton(ip)
+    return h + body
+def behave(kind, q):
+    name, _ = qname(q)
+    if kind == "good": return 0, "93.184.216.34", 0
+    if kind == "slow": return 0, "93.184.216.34", 0.03
+    if kind == "poison": return 0, ("10.10.34.35" if name in BLOCKED else "93.184.216.34"), 0
+    if kind == "bogon": return 0, ("127.0.0.2" if name in BLOCKED else "93.184.216.34"), 0
+    if kind == "servfail": return 2, None, 0
+    if kind == "refused": return 5, None, 0
+def udp(port, kind):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", port))
+    while True:
+        q, a = s.recvfrom(512)
+        rc, ip, d = behave(kind, q)
+        if d: time.sleep(d)
+        s.sendto(answer(q, rc, ip), a)
+ports = {"good": 25301, "slow": 25302, "poison": 25303, "bogon": 25304, "servfail": 25305, "refused": 25306}
+for k, p in ports.items():
+    threading.Thread(target=udp, args=(p, k), daemon=True).start()
+print("ready", flush=True)
+time.sleep(600)
+PY
+python3 -I "$T/fakedns.py" >"$T/fake.out" 2>&1 &
+FAKE_PID=$!
+for _ in $(seq 1 50); do
+	grep -q ready "$T/fake.out" 2>/dev/null && break
+	sleep 0.1
+done
+L=127.0.0.1
+
+# single query helper
+r=$(dz_query "$L:25301" example.com 2)
+eq "query good rcode" "${r%% *}" 0
+eq "query good ip" "${r##* }" "93.184.216.34"
+eq "query servfail" "$(dz_query "$L:25305" example.com 2 | awk '{print $1}')" 2
+eq "query dead -> timeout" "$(dz_query "$L:25399" example.com 1)" timeout
+
+# benchmark: 5 queries each, poisoning probe, dead server = blocked
+QZOP_DNS_BENCH_DOMAINS="a.example b.example" QZOP_DNS_POISON_DOMAINS="twitter.com youtube.com"
+bench=$(dz_bench 5 "public=$L:25301" "public=$L:25302" "current=$L:25303" "public=$L:25304" \
+	"public=$L:25305" "public=$L:25306" "public=$L:25399")
+col() { awk -F'\t' -v s="$1" -v c="$2" '$1 == s { print $c }' <<<"$bench"; }
+eq "bench rows" "$(wc -l <<<"$bench")" 7
+eq "good: 5/5 ok" "$(col "$L:25301" 4)" 5
+eq "good: clean" "$(col "$L:25301" 12)" "-"
+yes_ "slow: median >= 25 ms" fcmp "$(col "$L:25302" 9)" ">=" 25
+eq "poison: iran filter seen" "$(col "$L:25303" 12)" iran-filter
+eq "poison: answer ip" "$(col "$L:25303" 13)" 10.10.34.35
+eq "bogon detected" "$(col "$L:25304" 12)" bogon
+eq "servfail counted" "$(col "$L:25305" 6)" 5
+eq "refused counted" "$(col "$L:25306" 7)" 5
+eq "dead: all timeouts" "$(col "$L:25399" 5)" 5
+eq "dead: tcp probe also fails" "$(col "$L:25399" 14)" fail
+
+# selection on the measured data
+so=$(dz_select 0 "" <<<"$bench")
+eq "kharej picks: only clean+healthy, fastest first" "$(awk -F'\t' '$1 == "pick" { printf "%s ", $2 }' <<<"$so")" "$L:25301 $L:25302 "
+eq "kharej mode" "$(awk -F'\t' '$1 == "mode" { print $2 }' <<<"$so")" public
+eq "verdict poisoned" "$(awk -F'\t' -v s="$L:25303" '$1 == "verdict" && $2 == s { print $3 }' <<<"$so")" poisoned
+eq "verdict blocked" "$(awk -F'\t' -v s="$L:25399" '$1 == "verdict" && $2 == s { print $3 }' <<<"$so")" blocked
+eq "verdict errors" "$(awk -F'\t' -v s="$L:25305" '$1 == "verdict" && $2 == s { print $3 }' <<<"$so")" errors
+
+# --- Iran poisoning simulation: public resolvers blocked or poisoned, the
+# datacenter resolver poisons blocked domains but answers reliably --------
+iran=$(dz_bench 5 "current=$L:25303" "public=$L:25304" "public=$L:25399" "public=$L:25305")
+so=$(dz_select 1 "" <<<"$iran")
+eq "iran: datacenter resolver kept" "$(awk -F'\t' '$1 == "pick" { printf "%s ", $2 }' <<<"$so")" "$L:25303 "
+eq "iran: mode existing" "$(awk -F'\t' '$1 == "mode" { print $2 }' <<<"$so")" existing
+yes_ "iran: explains public resolvers are blocked" grep -q 'blocked or poisoned' <<<"$so"
+so=$(dz_select 0 "" <<<"$iran")
+eq "same data, not Iran: nothing usable -> no change" "$(awk -F'\t' '$1 == "mode" { print $2 }' <<<"$so")" none
+iran2=$(dz_bench 3 "current=$L:25305" "public=$L:25303" "public=$L:25399")
+so=$(dz_select 1 "" <<<"$iran2")
+eq "iran: never a poisoned PUBLIC resolver; DNS left alone" "$(awk -F'\t' '$1 == "mode" { print $2 }' <<<"$so")" none
+yes_ "iran: none explained" grep -q 'DNS left as is' <<<"$so"
+kill "$FAKE_PID" 2>/dev/null || true
+FAKE_PID=""
+
+# --- selection rules on synthetic rows -----------------------------------
+row() { printf '%s\t%s\t5\t%s\t%s\t0\t0\t0\t%s\t%s\t%s\t%s\t-\t-\n' "$@"; } # spec kind ok to med avg jit pz
+syn=$(
+	row 1.1.1.1 public 5 0 12.0 12.0 1.0 -
+	row 8.8.8.8 public 5 0 20.0 20.0 1.0 -
+	row 9.9.9.9 public 5 0 25.0 25.0 2.0 -
+	row 9.9.9.10 public 5 0 300.0 300.0 2.0 -
+	row 10.0.0.2 current 4 1 8.0 8.0 1.0 -
+)
+so=$(dz_select 0 "" <<<"$syn")
+eq "top 3 zero-error, flaky current excluded" "$(awk -F'\t' '$1 == "pick" { printf "%s ", $2 }' <<<"$so")" "1.1.1.1 8.8.8.8 9.9.9.9 "
+so=$(dz_select 0 "8.8.8.8 9.9.9.9" <<<"$syn")
+eq "hysteresis: keep current set when close" "$(awk -F'\t' '$1 == "mode" { print $2 }' <<<"$so")" keep
+eq "hysteresis: order kept" "$(awk -F'\t' '$1 == "pick" { printf "%s ", $2 }' <<<"$so")" "8.8.8.8 9.9.9.9 "
+so=$(dz_select 0 "10.0.0.2" <<<"$syn")
+eq "hysteresis tolerates one lost packet" "$(awk -F'\t' '$1 == "mode" { print $2 }' <<<"$so")" keep
+so=$(dz_select 0 "9.9.9.10 1.1.1.1" <<<"$syn")
+eq "hysteresis: much slower current set is replaced" "$(awk -F'\t' '$1 == "mode" { print $2 }' <<<"$so")" public
+so=$(dz_select 0 "1.1.1.1 7.7.7.7" <<<"$syn")
+eq "hysteresis: unmeasured member -> re-pick" "$(awk -F'\t' '$1 == "mode" { print $2 }' <<<"$so")" public
+syn2=$(
+	row 1.1.1.1 public 5 0 10.0 10.0 1.0 -
+	row 8.8.8.8 public 5 0 200.0 200.0 1.0 -
+)
+so=$(dz_select 0 "" <<<"$syn2")
+eq "too slow (>3x best and >best+50ms) not picked" "$(awk -F'\t' '$1 == "pick" { printf "%s ", $2 }' <<<"$so")" "1.1.1.1 "
+
+# --- cache size -----------------------------------------------------------
+eq "cache 1 GiB" "$(dz_cache_size 1000000 2.90)" 10000
+eq "cache 2 GiB plan" "$(dz_cache_size 2097152 2.90)" 10000
+eq "cache 4 GiB" "$(dz_cache_size 4000000 2.90)" 25000
+eq "cache old dnsmasq clamps 10000" "$(dz_cache_size 8000000 2.79)" 10000
+eq "cache unknown version" "$(dz_cache_size 8000000 "")" 25000
+
+# --- SIGUSR1 statistics -----------------------------------------------------
+new='Dec 15 05:31:24 dnsmasq[1]: time 1797312684
+Dec 15 05:31:24 dnsmasq[1]: cache size 150, 0/5 cache insertions re-used unexpired cache entries.
+Dec 15 05:31:24 dnsmasq[1]: queries forwarded 1, queries answered locally 1
+Dec 15 05:31:25 dnsmasq[1]: time 1797312685
+Dec 15 05:31:25 dnsmasq[1]: cache size 25000, 3/52 cache insertions re-used unexpired cache entries.
+Dec 15 05:31:25 dnsmasq[1]: queries forwarded 30, queries answered locally 20
+Dec 15 05:31:25 dnsmasq[1]: pool memory in use 192, max 288, allocated 2400
+Dec 15 05:31:25 dnsmasq[1]: server 9.9.9.9#53: queries sent 20, retried 1, failed 2, nxdomain replies 0, avg. latency 15ms
+Dec 15 05:31:25 dnsmasq[1]: server 1.1.1.1#53: queries sent 10, retried 0, failed 0, nxdomain replies 3, avg. latency 9ms'
+st=$(dz_parse_stats <<<"$new")
+eq "stats: last dump wins (cache size)" "$(dz_stat cache_size "$st")" 25000
+eq "stats: insertions" "$(dz_stat insertions "$st")" 52
+eq "stats: forwarded" "$(dz_stat forwarded "$st")" 30
+eq "stats: local" "$(dz_stat local "$st")" 20
+eq "stats: servers (new format)" "$(grep -c '^server=' <<<"$st")" 2
+eq "stats: server line" "$(grep '^server=9.9.9.9' <<<"$st")" "server=9.9.9.9#53 sent=20 retried=1 failed=2"
+old='dnsmasq[7]: cache size 10000, 0/12 cache insertions re-used unexpired cache entries.
+dnsmasq[7]: queries forwarded 12, queries answered locally 4
+dnsmasq[7]: server 8.8.8.8#53: queries sent 12, retried or failed 1'
+st=$(dz_parse_stats <<<"$old")
+eq "stats: old format server" "$(grep '^server=' <<<"$st")" "server=8.8.8.8#53 sent=12 retried=1 failed=1"
+eq "stats: journal -o cat lines" "$(dz_parse_stats <<<'cache size 10000, 0/1 cache insertions re-used unexpired cache entries.' | head -n1)" "cache_size=10000"
+no_ "stats: nothing parsable -> rc 1" dz_parse_stats <<<"random text"
+
+# --- dnsmasq config inspection on a fixture root -----------------------------
+R=$T/root
+QZOP_DZ_ROOT=$R
+mkdir -p "$R/etc/dnsmasq.d" "$R/etc/default" "$R/etc/init.d" "$R/usr/share/dnsmasq"
+printf '# Ubuntu default\n#cache-size=150\ncache-size=150\nserver=8.8.8.8\nserver=/corp.example/10.0.0.1\nno-resolv # inline comment\n' >"$R/etc/dnsmasq.conf"
+printf 'cache-size=500\n' >"$R/etc/dnsmasq.d/other.conf"
+printf 'server=9.9.9.9\n' >"$R/etc/dnsmasq.d/99-qzop-dns.conf"
+c=$(dz_conflicts)
+eq "conflicts in dnsmasq.conf" "$(awk -F'\t' '$1 == "/etc/dnsmasq.conf" { printf "%s:%s ", $2, $3 }' <<<"$c")" "3:cache-size 4:server 6:no-resolv "
+no_ "split-DNS server=/domain/ is not a conflict" grep -q corp <<<"$c"
+eq "foreign dnsmasq.d conflict reported" "$(awk -F'\t' '$1 == "/etc/dnsmasq.d/other.conf" { print $3 }' <<<"$c")" cache-size
+no_ "qzop's own file is never a conflict" grep -q qzop <<<"$c"
+eq "plain cache: not admin-managed" "$(dz_admin_managed)" ""
+printf 'interface=eth1\ndhcp-range=10.0.0.10,10.0.0.99,12h\n' >"$R/etc/dnsmasq.d/lan.conf"
+eq "LAN/DHCP dnsmasq is admin-managed" "$(dz_admin_managed | wc -l)" 2
+printf 'interface=lo\nlisten-address=127.0.0.1\n' >"$R/etc/dnsmasq.d/lan.conf"
+eq "loopback-only interface lines are fine" "$(dz_admin_managed)" ""
+rm -f "$R/etc/dnsmasq.d/lan.conf"
+
+# conf-dir detection
+no_ "no conf-dir anywhere" dz_confdir_loaded
+printf 'conf-dir=/etc/dnsmasq.d/,*.conf\n' >>"$R/etc/dnsmasq.conf"
+yes_ "conf-dir line in dnsmasq.conf" dz_confdir_loaded
+sed -i '$d' "$R/etc/dnsmasq.conf"
+# shellcheck disable=SC2016  # literal shell text for the fixture
+printf 'DNSMASQ_OPTS="${CONFIG_DIR:+ -7 ${CONFIG_DIR}}"\n' >"$R/usr/share/dnsmasq/init-system-common"
+printf 'CONFIG_DIR=/etc/dnsmasq.d,.dpkg-dist,.dpkg-old,.dpkg-new\n' >"$R/etc/default/dnsmasq"
+yes_ "Debian: -7 \$CONFIG_DIR from /etc/default" dz_confdir_loaded
+printf 'CONFIG_DIR=/etc/dnsmasq.d\nCONFIG_DIR=""\n' >"$R/etc/default/dnsmasq"
+no_ "Debian: CONFIG_DIR emptied (last wins)" dz_confdir_loaded
+printf '#CONFIG_DIR=/x\n' >"$R/etc/default/dnsmasq"
+printf 'CONFIG_DIR=/etc/dnsmasq.d,.dpkg-dist\n' >"$R/etc/init.d/dnsmasq"
+yes_ "Debian: helper default when /etc/default is silent" dz_confdir_loaded
+
+# --- resolv.conf ----------------------------------------------------------
+out=$(dz_render_resolv 9.9.9.9 <<<$'nameserver 127.0.0.53\noptions edns0 trust-ad rotate\nsearch corp.example')
+eq "resolv: cache first" "$(grep -m1 nameserver <<<"$out")" "nameserver 127.0.0.1"
+eq "resolv: measured fallback second" "$(grep nameserver <<<"$out" | sed -n 2p)" "nameserver 9.9.9.9"
+eq "resolv: search kept" "$(grep '^search' <<<"$out")" "search corp.example"
+eq "resolv: rotate dropped" "$(grep '^options' <<<"$out")" "options edns0 trust-ad"
+eq "resolv: default options" "$(dz_render_resolv 1.1.1.1 <<<'nameserver 8.8.8.8' | grep '^options')" "options timeout:2 attempts:2"
+printf 'nameserver 127.0.0.53\n' >"$R/etc/resolv.conf"
+mkdir -p "$R/run/systemd/resolve"
+printf 'nameserver 168.63.129.16\nnameserver 127.0.0.1\n' >"$R/run/systemd/resolve/resolv.conf"
+eq "current ns behind the resolved stub" "$(_dz_current_ns | tr '\n' ' ')" "168.63.129.16 "
+printf 'nameserver 127.0.0.1\nnameserver 1.1.1.1\n' >"$R/etc/resolv.conf"
+eq "current ns behind our own cache" "$(_dz_current_ns | tr '\n' ' ')" "9.9.9.9 1.1.1.1 "
+QZOP_DZ_ROOT=""
+
+# --- x-ui.db: transactional template patch ------------------------------------
+DB=$T/x-ui.db
+CFG=$T/config.json
+python3 -I - "$DB" "$CFG" <<'PY'
+import json, sqlite3, sys
+db, cfg = sys.argv[1:3]
+tpl = {
+  "log": {"loglevel": "warning"},
+  "inbounds": [{"tag": "api", "port": 62789, "protocol": "dokodemo-door"}],
+  "outbounds": [
+    {"tag": "direct", "protocol": "freedom", "settings": {"domainStrategy": "AsIs", "noises": []}},
+    {"tag": "warp-v6", "protocol": "freedom", "settings": {"domainStrategy": "UseIPv6"}},
+    {"tag": "blocked", "protocol": "blackhole", "settings": {}}],
+  "routing": {"domainStrategy": "AsIs", "rules": [
+    {"type": "field", "inboundTag": ["api"], "outboundTag": "api"},
+    {"type": "field", "outboundTag": "blocked", "ip": ["geoip:private"]}]},
+  "dns": {"hosts": {"panel.example.com": "203.0.113.10", "geosite:category-ads-all": "127.0.0.1"},
+          "servers": ["localhost", {"address": "8.8.8.8", "domains": ["geosite:google"]}, "fakedns"],
+          "queryStrategy": "UseIP", "tag": "dns-in"}}
+c = sqlite3.connect(db)
+c.execute("CREATE TABLE settings (id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT, value TEXT)")
+c.execute("CREATE TABLE inbounds (id INTEGER PRIMARY KEY, port INTEGER, tag TEXT)")
+c.execute("INSERT INTO inbounds (port, tag) VALUES (443, 'inbound-443')")
+c.execute("INSERT INTO settings (key, value) VALUES ('webPort', '2053')")
+c.execute("INSERT INTO settings (key, value) VALUES ('xrayTemplateConfig', ?)", (json.dumps(tpl, indent=2),))
+c.commit()
+live = dict(tpl)
+live["inbounds"] = tpl["inbounds"] + [{"tag": "inbound-443", "port": 443, "protocol": "vless"}]
+json.dump(live, open(cfg, "w"))
+PY
+xui() { python3 -I -c "$(_dz_py_xui)" "$@"; }
+tplget() { # JSON-PATH expression on the stored template
+	python3 -I - "$DB" "$1" <<'PY'
+import json, sqlite3, sys
+v = sqlite3.connect(sys.argv[1]).execute("SELECT value FROM settings WHERE key = 'xrayTemplateConfig'").fetchone()[0]
+t = json.loads(v)
+print(json.dumps(eval(sys.argv[2], {"t": t}), sort_keys=True))
+PY
+}
+rules0=$(tplget 't["routing"]')
+out=$(xui "$DB" check UseIPv4 "$CFG")
+eq "xui check: change needed" "$(awk -F= '$1 == "changed" { print $2 }' <<<"$out")" 1
+eq "xui check: no domain rules" "$(awk -F= '$1 == "domain_rules" { print $2 }' <<<"$out")" 0
+eq "xui check: hosts counted" "$(awk -F= '$1 == "hosts" { print $2 }' <<<"$out")" 2
+out=$(xui "$DB" apply UseIPv4 "$CFG")
+yes_ "xui apply writes" grep -q 'written=1' <<<"$out"
+eq "dns: cache server first" "$(tplget 't["dns"]["servers"][0]')" '{"address": "127.0.0.1", "port": 53}'
+eq "dns: split-DNS rule + fakedns kept, 'localhost' replaced" "$(tplget 'len(t["dns"]["servers"])')" 3
+eq "dns: split-DNS rule preserved" "$(tplget 't["dns"]["servers"][1]["domains"]')" '["geosite:google"]'
+eq "dns: queryStrategy" "$(tplget 't["dns"]["queryStrategy"]')" '"UseIPv4"'
+eq "dns: disableCache false" "$(tplget 't["dns"]["disableCache"]')" false
+eq "dns: hosts preserved" "$(tplget 't["dns"]["hosts"]["panel.example.com"]')" '"203.0.113.10"'
+eq "dns: other keys preserved (tag)" "$(tplget 't["dns"]["tag"]')" '"dns-in"'
+eq "routing untouched" "$(tplget 't["routing"]')" "$rules0"
+eq "freedom AsIs -> UseIPv4" "$(tplget 't["outbounds"][0]["settings"]["domainStrategy"]')" '"UseIPv4"'
+eq "freedom other settings kept" "$(tplget 't["outbounds"][0]["settings"]["noises"]')" '[]'
+eq "explicit UseIPv6 freedom left alone" "$(tplget 't["outbounds"][1]["settings"]["domainStrategy"]')" '"UseIPv6"'
+eq "blackhole untouched" "$(tplget 't["outbounds"][2]["settings"]')" '{}'
+eq "other settings rows untouched" "$(python3 -I -c 'import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute("SELECT value FROM settings WHERE key=?", ("webPort",)).fetchone()[0])' "$DB")" 2053
+sum1=$(sha256sum "$DB" | awk '{print $1}')
+out=$(xui "$DB" apply UseIPv4 "$CFG")
+eq "idempotent: second run changes nothing" "$(awk -F= '$1 == "changed" { print $2 }' <<<"$out")" 0
+eq "idempotent: database file untouched" "$(sha256sum "$DB" | awk '{print $1}')" "$sum1"
+
+# missing template -> rebuilt from config.json minus the DB's own inbounds
+python3 -I -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute("DELETE FROM settings WHERE key=?", ("xrayTemplateConfig",)); c.commit()' "$DB"
+out=$(xui "$DB" apply UseIP "$CFG")
+eq "rebuilt template: source" "$(awk -F= '$1 == "source" { print $2 }' <<<"$out")" rebuilt-from-config.json
+eq "rebuilt template: x-ui inbounds stripped" "$(tplget '[i["tag"] for i in t["inbounds"]]')" '["api"]'
+eq "rebuilt template: UseIP" "$(tplget 't["dns"]["queryStrategy"]')" '"UseIP"'
+# corrupt template -> refused, nothing written
+python3 -I -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute("UPDATE settings SET value=? WHERE key=?", ("{not json", "xrayTemplateConfig")); c.commit()' "$DB"
+rc=0
+out=$(xui "$DB" apply UseIPv4 "$CFG") || rc=$?
+eq "corrupt template: rc 2" "$rc" 2
+eq "corrupt template: left as is" "$(python3 -I -c 'import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute("SELECT value FROM settings WHERE key=?", ("xrayTemplateConfig",)).fetchone()[0])' "$DB")" "{not json"
+
+# --- x-ui decision on an Iran relay ------------------------------------------
+python3 -I -c 'import sqlite3,sys,json; c=sqlite3.connect(sys.argv[1]); c.execute("UPDATE settings SET value=? WHERE key=?", (json.dumps({"outbounds":[{"tag":"direct","protocol":"freedom"}],"routing":{"rules":[]}}), "xrayTemplateConfig")); c.commit()' "$DB"
+XUI_DB=$DB XRAY_CONFIG=$CFG DZ_STRATEGY_OPT=UseIPv4 DZ_NO_XUI=0
+DZ_IRAN=1 DZ_FORCE_XUI=0
+_dz_plan_xui
+eq "iran relay, no domain routing: x-ui.db untouched" "$DZ_XUI" skipped-iran
+DZ_FORCE_XUI=1
+_dz_plan_xui
+eq "iran relay + --force-xui-dns: patched" "$DZ_XUI" patch
+DZ_FORCE_XUI=0
+python3 -I -c 'import sqlite3,sys,json; c=sqlite3.connect(sys.argv[1]); c.execute("UPDATE settings SET value=? WHERE key=?", (json.dumps({"outbounds":[],"routing":{"rules":[{"type":"field","domain":["geosite:ir"],"outboundTag":"direct"}]}}), "xrayTemplateConfig")); c.commit()' "$DB"
+_dz_plan_xui
+eq "iran relay with domain-based routing: patched" "$DZ_XUI" patch
+DZ_IRAN=0 DZ_NO_XUI=1
+_dz_plan_xui
+eq "--no-xui" "$DZ_XUI" skipped
+eq "x-ui meta for verify" "$(DZ_XUI=patch DZ_STRATEGY=UseIPv4 _dz_xui_meta)" "managed UseIPv4"
+
+printf '\ndns unit tests: %d passed, %d failed\n' "$pass" "$fail"
+((fail == 0))
