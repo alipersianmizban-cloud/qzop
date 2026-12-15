@@ -232,6 +232,20 @@ mx_netdev_snapshot() {
 	}' /proc/net/dev 2>/dev/null || true
 }
 
+# /proc/net/softnet_stat summed over CPUs: "dropped time_squeeze".
+#   dropped      = packets lost because the per-CPU backlog (netdev_max_backlog) was full
+#   time_squeeze = NAPI ran out of budget (netdev_budget / budget_usecs) with work left
+mx_softnet_snapshot() {
+	local line drop=0 squeeze=0
+	local -a f
+	while read -r line; do
+		read -r -a f <<<"$line"
+		drop=$((drop + 16#${f[1]:-0}))
+		squeeze=$((squeeze + 16#${f[2]:-0}))
+	done </proc/net/softnet_stat 2>/dev/null || true
+	printf '%s %s\n' "$drop" "$squeeze"
+}
+
 # Per-CPU NET_RX softirq counters (space-separated).
 mx_softirq_netrx() {
 	awk '$1 == "NET_RX:" { $1 = ""; sub(/^ /, ""); print; exit }' /proc/softirqs 2>/dev/null || true
@@ -249,6 +263,7 @@ W_CPU_US=0 W_CPU_SY=0 W_CPU_WA=0 W_CPU_HI=0 W_CPU_SI=0 W_CPU_ST=0 W_CPU_ID=0
 W_TCP_OUTSEGS=0 W_TCP_RETRANS=0 W_TCP_RETRANS_PCT=0
 W_LISTEN_OVF=0 W_LISTEN_DROPS=0
 W_NETRX_TOTAL=0 W_NETRX_MAXSHARE=0 W_NETRX_MAXCPU=""
+W_SOFTNET_DROP=0 W_SOFTNET_SQUEEZE=0
 
 mx_window_sample() {
 	local secs=${1:-2}
@@ -263,6 +278,8 @@ mx_window_sample() {
 	cpu0=$(read_first_line /proc/stat)
 	net0=$(mx_netdev_snapshot)
 	sirq0=$(mx_softirq_netrx)
+	local sn0 sn1
+	sn0=$(mx_softnet_snapshot)
 	out0=$(mx_snmp_get /proc/net/snmp Tcp OutSegs)
 	ret0=$(mx_snmp_get /proc/net/snmp Tcp RetransSegs)
 	ovf0=$(mx_snmp_get /proc/net/netstat TcpExt ListenOverflows)
@@ -279,6 +296,7 @@ mx_window_sample() {
 	cpu1=$(read_first_line /proc/stat)
 	net1=$(mx_netdev_snapshot)
 	sirq1=$(mx_softirq_netrx)
+	sn1=$(mx_softnet_snapshot)
 	out1=$(mx_snmp_get /proc/net/snmp Tcp OutSegs)
 	ret1=$(mx_snmp_get /proc/net/snmp Tcp RetransSegs)
 	ovf1=$(mx_snmp_get /proc/net/netstat TcpExt ListenOverflows)
@@ -351,4 +369,11 @@ mx_window_sample() {
 		printf "%d %.1f %s\n", t, share, (maxi >= 0 ? "cpu" maxi : "-")
 	}')
 	read -r W_NETRX_TOTAL W_NETRX_MAXSHARE W_NETRX_MAXCPU <<<"$dist"
+
+	# --- softnet backlog drops / budget squeezes ----------------------------
+	local d0 s0 d1 s1
+	read -r d0 s0 <<<"$sn0"
+	read -r d1 s1 <<<"$sn1"
+	W_SOFTNET_DROP=$((d1 - d0))
+	W_SOFTNET_SQUEEZE=$((s1 - s0))
 }

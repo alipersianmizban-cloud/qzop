@@ -22,8 +22,9 @@ _QZOP_COMMON_LOADED=1
 # ---------------------------------------------------------------------------
 # Constants & tunables (all overridable through the environment)
 # ---------------------------------------------------------------------------
-QZOP_VERSION="0.1.0"
-QZOP_PHASE="1"
+QZOP_VERSION="0.2.0"
+QZOP_PHASE="2"
+: "${QZOP_CONFIG:=/etc/qzop/qzop.conf}"
 : "${QZOP_HOME:=/opt/qzop}"
 : "${QZOP_BACKUP_ROOT:=/var/backups/qzop}"
 : "${QZOP_LOCK_FILE:=/run/qzop.lock}"
@@ -111,6 +112,59 @@ qz_enable_file_log() {
 		touch "$QZOP_LOG_FILE" 2>/dev/null || QZOP_LOG_FILE=""
 	fi
 	return 0
+}
+
+# ---------------------------------------------------------------------------
+# Persistent configuration (/etc/qzop/qzop.conf)
+# ---------------------------------------------------------------------------
+# Never `source`d: only KEY=VALUE lines for whitelisted keys are accepted, and
+# a variable already set in the environment always wins over the file.
+_QZ_CONFIG_KEYS=" QZOP_ROLE QZOP_BACKUP_KEEP QZOP_DNS_TEST_DOMAIN QZOP_LIVE_BPS QZOP_IDLE_BURN_CPU QZOP_REPO QZOP_UPDATE_REF QZOP_TXQUEUELEN "
+
+qz_load_config() {
+	local f=${1:-$QZOP_CONFIG} line key val
+	[[ -r "$f" ]] || return 0
+	while IFS= read -r line || [[ -n "$line" ]]; do
+		[[ "$line" =~ ^[[:space:]]*([A-Z_]+)[[:space:]]*=[[:space:]]*(.*)$ ]] || continue
+		key=${BASH_REMATCH[1]}
+		val=${BASH_REMATCH[2]}
+		val=${val%%[[:space:]]#*}
+		val=$(trim "$val")
+		val=${val#\"}
+		val=${val%\"}
+		val=${val#\'}
+		val=${val%\'}
+		[[ "$_QZ_CONFIG_KEYS" == *" $key "* ]] || {
+			log_warn "$f: ignoring unknown key $key"
+			continue
+		}
+		[[ "$val" =~ ^[A-Za-z0-9._/:-]*$ ]] || {
+			log_warn "$f: ignoring $key (unsafe characters)"
+			continue
+		}
+		[[ -n "${!key+x}" ]] && continue
+		printf -v "$key" '%s' "$val"
+	done <"$f"
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# Atomic file write: content from stdin -> temp file in the same directory ->
+# fsync -> rename over the target. Readers never see a half-written file.
+# qz_write_file PATH [MODE=0644]
+# ---------------------------------------------------------------------------
+qz_write_file() {
+	local path=$1 mode=${2:-0644} dir tmp
+	dir=$(dirname -- "$path")
+	mkdir -p -- "$dir"
+	tmp=$(mktemp "$dir/.qzop-tmp.XXXXXX") || return 1
+	if ! cat >"$tmp"; then
+		rm -f -- "$tmp"
+		return 1
+	fi
+	chmod "$mode" -- "$tmp"
+	sync -f "$tmp" 2>/dev/null || true
+	mv -fT -- "$tmp" "$path"
 }
 
 # ---------------------------------------------------------------------------

@@ -16,6 +16,16 @@ jobs:
       - name: bash -n
         run: for f in qzop install.sh lib/*.sh modules/*.sh tests/*.sh; do bash -n "$f"; done
 
+  unit:
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: kernel tuner unit tests (calculations, boot order, mocked /proc/sys, udev text)
+        run: sudo tests/unit_kernel.sh
+      - name: self-updater tests (staging, corrupt archives, revert) + real GitHub download
+        run: sudo QZOP_TEST_NETWORK=1 QZOP_TEST_REF=${{ github.sha }} tests/test_update.sh
+
   smoke-ubuntu:
     needs: lint
     strategy:
@@ -26,6 +36,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: sudo ./install.sh
       - run: sudo qzop --audit --no-color
+      - run: sudo qzop --tune-kernel --dry-run --no-color
       - run: sudo QZ=/usr/local/bin/qzop tests/smoke.sh
 
   smoke-debian-container:

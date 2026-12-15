@@ -80,7 +80,9 @@ _qz_init_glyphs() {
 	return 0
 }
 
-_text() { [[ "$AUDIT_JSON" == "0" ]]; }
+# AUDIT_SILENT=1: modules collect evidence without printing the report.
+AUDIT_SILENT=0
+_text() { [[ "$AUDIT_JSON" == "0" && "$AUDIT_SILENT" == "0" ]]; }
 
 _tag() {
 	case "$1" in
@@ -967,6 +969,15 @@ section_role() {
 		else conf="low"
 		fi
 	fi
+	m_set role/heuristic "$role"
+	# Explicit operator override (--role / QZOP_ROLE): edge cases such as an
+	# Iran relay that also runs x-ui must not be mis-tuned by the heuristic.
+	case "${QZOP_ROLE:-}" in
+	iran) role="iran-relay" conf="override" ;;
+	kharej) role="kharej-exit" conf="override" ;;
+	"") : ;;
+	*) log_warn "ignoring invalid QZOP_ROLE='${QZOP_ROLE}' (expected iran|kharej)" ;;
+	esac
 	m_set role/detected "$role"
 	m_set role/confidence "$conf"
 	m_set role/score_iran "$iran"
@@ -1059,7 +1070,15 @@ section_kernel() {
 	rpt_kv "tcp_rmem" "$rmem"
 	rpt_kv "tcp_wmem" "$wmem"
 	rpt_kv "somaxconn / syn_backlog" "$(m_get kernel/somaxconn) / $(m_get kernel/tcp_max_syn_backlog)"
-	rpt_kv "netdev_max_backlog" "$(m_get kernel/netdev_max_backlog)"
+	m_set kernel/softnet_drop_window "$W_SOFTNET_DROP"
+	m_set kernel/softnet_squeeze_window "$W_SOFTNET_SQUEEZE"
+	st=OK
+	if ((W_SOFTNET_DROP > 0)); then
+		st=WARN
+		finding kernel 3 WARN "Per-CPU backlog dropped $W_SOFTNET_DROP packet(s) in ${W_ELAPSED}s" \
+			"netdev_max_backlog too small for the packet rate - Phase 2" "2"
+	fi
+	rpt_kv "netdev_max_backlog" "$(m_get kernel/netdev_max_backlog)  (window: backlog drops $W_SOFTNET_DROP, budget squeezes $W_SOFTNET_SQUEEZE)" "$st"
 
 	section_rtt_bdp "$rmem"
 	section_conntrack
@@ -2085,19 +2104,55 @@ print(json.dumps(root, indent=2))'
 # ---------------------------------------------------------------------------
 audit_usage() {
 	cat <<EOF
-Usage: qzop --audit [--json] [--quick] [--window SECONDS] [--no-pmtu]
+Usage: qzop --audit [--json] [--quick] [--window SECONDS] [--no-pmtu] [--role iran|kharej]
 
   --json          machine-readable JSON on stdout (nothing else on stdout)
   --quick         skip DNS latency and PMTU probes (no network traffic)
   --window N      measurement window in seconds (default 2, 1..30)
   --no-pmtu       skip DF-ping path MTU probes
+  --role R        override the role heuristic (also: QZOP_ROLE=R in /etc/qzop/qzop.conf)
 EOF
+}
+
+# Silent evidence collection for modules: same measurements as --audit (no
+# DNS/PMTU probes), results in M[] / FINDINGS[] / BH[] / TUN_IFACES.
+audit_collect() {
+	local window=${1:-$AUDIT_WINDOW}
+	local saved_silent=$AUDIT_SILENT
+	AUDIT_SILENT=1 AUDIT_QUICK=1 AUDIT_PMTU=0
+	_qz_init_glyphs
+	detect_os
+	discover_processes
+	discover_xui
+	discover_backhaul
+	local -a sample_pids=("${XRAY_PIDS[@]}" "${KSOFT_PIDS[@]}")
+	local id
+	for id in "${BH_IDS[@]}"; do
+		[[ -n "${BH[$id/pid]:-}" ]] && sample_pids+=("${BH[$id/pid]}")
+	done
+	log_info "collecting live evidence (${window}s measurement window) ..."
+	mx_window_sample "$window" "${sample_pids[@]}"
+	section_hardware
+	section_role
+	section_kernel
+	section_nic
+	section_dns
+	section_xui
+	section_backhaul
+	compute_score
+	AUDIT_SILENT=$saved_silent
+	return 0
 }
 
 audit_main() {
 	while (($#)); do
 		case "$1" in
 		--json) AUDIT_JSON=1 ;;
+		--role)
+			shift
+			[[ "${1:-}" =~ ^(iran|kharej)$ ]] || die "--role needs iran or kharej"
+			QZOP_ROLE=$1
+			;;
 		--quick) AUDIT_QUICK=1 AUDIT_PMTU=0 ;;
 		--no-pmtu) AUDIT_PMTU=0 ;;
 		--window)

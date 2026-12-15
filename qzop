@@ -4,6 +4,7 @@
 #        (Iran relays and Kharej exits running 3x-ui/xray and Backhaul)
 #
 # Phase 1: deep read-only audit, live status, atomic snapshots and rollback.
+# Phase 2: adaptive kernel/socket/conntrack/limits/NIC tuner, atomic self-update.
 # https://github.com/alipersianmizban-cloud/qzop    License: MIT
 #
 set -euo pipefail
@@ -25,6 +26,8 @@ source "$QZOP_HOME/lib/backup.sh"
 source "$QZOP_HOME/lib/status.sh"
 # shellcheck source=lib/modules.sh
 source "$QZOP_HOME/lib/modules.sh"
+# shellcheck source=lib/update.sh
+source "$QZOP_HOME/lib/update.sh"
 
 require_bash
 
@@ -76,10 +79,12 @@ ${C_BOLD}USAGE${C_RESET}
   qzop --list-backups           list snapshots
   qzop --rollback [latest|undo|ID] [--dry-run] [--diff] [--yes] [--no-restart] [--include-db]
                                 restore a snapshot (a safety snapshot is taken first)
+  qzop --update [--ref REF] [--from FILE] [--check] [--force] [--revert]
+                                atomic self-update from GitHub (snapshots/config kept)
   qzop --doctor                 check dependencies and environment
   qzop --version | --help
 
-${C_BOLD}UPCOMING (modular hooks, not active in Phase 1)${C_RESET}
+${C_BOLD}TUNING MODULES${C_RESET}  (each: --dry-run = plan only, --verify = closed-loop check, --yes)
 EOF
 	local id
 	for id in "${QZ_MOD_ORDER[@]}"; do
@@ -87,15 +92,19 @@ EOF
 			"${QZ_MOD_TITLE[$id]}" "${QZ_MOD_STATUS[$id]}"
 	done
 	cat <<EOF
+  Apply = lock -> live evidence -> plan -> confirm -> snapshot -> apply -> verify,
+  with automatic rollback (x-ui.db included) when verify fails.
 
 ${C_BOLD}GLOBAL OPTIONS${C_RESET}
-  --no-color   disable colours (NO_COLOR=1 is honoured too)
-  --debug      verbose debug logging
-  --yes        assume "yes" for confirmations (rollback)
+  --role iran|kharej   override the role heuristic (also QZOP_ROLE in $QZOP_CONFIG)
+  --no-color           disable colours (NO_COLOR=1 is honoured too)
+  --debug              verbose debug logging
+  --yes                assume "yes" for confirmations
 
 ${C_BOLD}SAFETY${C_RESET}
-  --audit and --status never modify the system. --backup/--rollback take
-  ${QZOP_LOCK_FILE} and never touch sshd, firewall rules or interfaces.
+  --audit, --status and --dry-run/--verify never modify the system. State
+  changes take ${QZOP_LOCK_FILE}, snapshot first, never restart x-ui/xray/backhaul,
+  and never touch sshd or firewall rules.
 EOF
 }
 
@@ -144,7 +153,7 @@ menu() {
 	# A no-op handler (not "ignore", which children would inherit) achieves that.
 	trap ':' INT
 	while :; do
-		printf '\n%s%sqzop %s%s  -  Phase 1\n' "$C_BOLD" "$C_MAGENTA" "$QZOP_VERSION" "$C_RESET"
+		printf '\n%s%sqzop %s%s  -  Phase %s\n' "$C_BOLD" "$C_MAGENTA" "$QZOP_VERSION" "$C_RESET" "$QZOP_PHASE"
 		printf '  1) Deep audit (read-only)\n'
 		printf '  2) Deep audit as JSON\n'
 		printf '  3) Live status (Ctrl-C to return)\n'
@@ -152,10 +161,15 @@ menu() {
 		printf '  5) List snapshots\n'
 		printf '  6) Rollback (plan shown first)\n'
 		printf '  7) Doctor (dependency check)\n'
-		printf '  %s-- upcoming modules --%s\n' "$C_DIM" "$C_RESET"
+		printf '  u) Update qzop (atomic; snapshots and config are kept)\n'
+		printf '  %s-- tuning modules --%s\n' "$C_DIM" "$C_RESET"
 		n=8
 		for id in "${mods[@]}"; do
-			printf '  %s%d) [Phase %s] %s (%s)%s\n' "$C_DIM" "$n" "${QZ_MOD_PHASE[$id]}" "${QZ_MOD_TITLE[$id]}" "${QZ_MOD_STATUS[$id]}" "$C_RESET"
+			if [[ "${QZ_MOD_STATUS[$id]}" == ready ]]; then
+				printf '  %d) [Phase %s] %s  (plan shown first)\n' "$n" "${QZ_MOD_PHASE[$id]}" "${QZ_MOD_TITLE[$id]}"
+			else
+				printf '  %s%d) [Phase %s] %s (%s)%s\n' "$C_DIM" "$n" "${QZ_MOD_PHASE[$id]}" "${QZ_MOD_TITLE[$id]}" "${QZ_MOD_STATUS[$id]}" "$C_RESET"
+			fi
 			n=$((n + 1))
 		done
 		printf '  q) Quit\n'
@@ -174,6 +188,16 @@ menu() {
 			(qz_install_traps; rollback_main "${spec:-latest}") || true
 			;;
 		7) (qz_install_traps; doctor) || true ;;
+		u | U)
+			local urc=0
+			(qz_install_traps; update_main --check) || urc=$?
+			if ((urc == 10)) && qz_confirm "Install this update now?"; then
+				if (qz_install_traps; update_main); then
+					log_info "updated: start qzop again to use the new version"
+					return 0
+				fi
+			fi
+			;;
 		q | Q | "") return 0 ;;
 		*)
 			if is_uint "$choice" && ((choice >= 8 && choice < 8 + ${#mods[@]})); then
@@ -193,15 +217,28 @@ main() {
 	local -a args=()
 	local a
 	# Global flags may appear anywhere.
-	for a in "$@"; do
+	while (($#)); do
+		a=$1
 		case "$a" in
 		--no-color) QZOP_NO_COLOR=1 ;;
 		--debug) QZOP_DEBUG=1 ;;
 		--yes | -y) QZOP_ASSUME_YES=1 ;;
+		--role)
+			shift
+			[[ "${1:-}" =~ ^(iran|kharej)$ ]] || die "--role needs iran or kharej" 2
+			QZOP_ROLE=$1
+			;;
+		--role=*)
+			[[ "${a#--role=}" =~ ^(iran|kharej)$ ]] || die "--role needs iran or kharej" 2
+			QZOP_ROLE=${a#--role=}
+			;;
 		*) args+=("$a") ;;
 		esac
+		shift
 	done
 	qz_init_colors
+	# /etc/qzop/qzop.conf: whitelisted KEY=VALUE only; environment/flags win.
+	qz_load_config "$QZOP_CONFIG"
 
 	if ((${#args[@]} == 0)); then
 		if [[ -t 0 && -t 1 ]]; then
@@ -223,6 +260,7 @@ main() {
 	--list-backups | --backups | --list) backup_list ;;
 	--rollback) rollback_main "${rest[@]}" ;;
 	--doctor) doctor ;;
+	--update | --self-update) update_main "${rest[@]}" ;;
 	--version | -V) printf 'qzop %s (phase %s)\n' "$QZOP_VERSION" "$QZOP_PHASE" ;;
 	--help | -h) usage ;;
 	*)

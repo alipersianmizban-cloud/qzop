@@ -59,6 +59,16 @@ qz_module_by_flag() {
 	return 1
 }
 
+# Runner mode, visible to modules: apply | dry-run | verify
+QZ_MOD_MODE=apply
+
+# qz_module_run <id> [--dry-run|--plan] [--verify] [--yes] [module options...]
+#   apply   (default) root -> lock -> plan -> confirm -> snapshot -> apply ->
+#           verify -> auto-rollback (incl. x-ui.db) when apply or verify fails
+#   dry-run read-only: evidence + plan, nothing is written, no snapshot
+#   verify  read-only: closed-loop check of what qzop persisted against the
+#           live kernel/service state; rc 0 = in effect, 1 = drift
+# shellcheck disable=SC2034  # QZOP_ASSUME_YES is consumed in lib/common.sh
 qz_module_run() {
 	local id=$1
 	shift
@@ -68,12 +78,42 @@ qz_module_run() {
 		log_info "Run 'qzop --audit' to see the evidence this module will act on."
 		return 3
 	fi
+	local -a margs=()
+	QZ_MOD_MODE=apply
+	while (($#)); do
+		case "$1" in
+		--dry-run | --plan) QZ_MOD_MODE=dry-run ;;
+		--verify | --check) QZ_MOD_MODE=verify ;;
+		--yes | -y) QZOP_ASSUME_YES=1 ;; # read by qz_confirm (lib/common.sh)
+		*) margs+=("$1") ;;
+		esac
+		shift
+	done
+
+	local rc=0
+	case "$QZ_MOD_MODE" in
+	verify)
+		is_root || log_warn "not root: some live values may be unreadable"
+		"${id}_verify" "${margs[@]}" || rc=$?
+		return "$rc"
+		;;
+	dry-run)
+		is_root || log_warn "not root: evidence will be partial (process maps, fd limits)"
+		"${id}_plan" "${margs[@]}" || rc=$?
+		case "$rc" in
+		0) log_info "dry run: nothing was changed. Apply with: qzop ${QZ_MOD_FLAG[$id]} --yes" ;;
+		10) log_ok "$id: nothing to change (evidence says current settings are fine)" ;;
+		*) return "$rc" ;;
+		esac
+		return 0
+		;;
+	esac
+
 	require_root "${QZ_MOD_FLAG[$id]}"
 	qz_enable_file_log
 	qz_lock_acquire
 
-	local rc=0
-	"${id}_plan" "$@" || rc=$?
+	"${id}_plan" "${margs[@]}" || rc=$?
 	if ((rc == 10)); then
 		log_ok "$id: nothing to change (evidence says current settings are fine)"
 		return 0
@@ -92,14 +132,28 @@ qz_module_run() {
 	} >"$roots"
 	backup_create "phase${QZ_MOD_PHASE[$id]}:$id" "$roots" >/dev/null
 	local snap=$QZOP_LAST_SNAPSHOT
+	log_info "pre-change snapshot: $snap"
 
-	if ! "${id}_apply" "$@" || ! "${id}_verify" "$@"; then
+	rc=0
+	"${id}_apply" "${margs[@]}" || rc=$?
+	if ((rc == 0)); then
+		"${id}_verify" "${margs[@]}" || rc=$?
+		# Test hook (tests/smoke.sh): prove that a failed verify rolls back.
+		if ((rc == 0)) && [[ "${QZOP_TEST_FAIL_VERIFY:-0}" == 1 ]]; then
+			log_warn "QZOP_TEST_FAIL_VERIFY=1: simulating a verify failure"
+			rc=1
+		fi
+	else
+		log_error "$id: apply step failed (rc=$rc)"
+	fi
+	if ((rc != 0)); then
 		log_error "$id: apply/verify failed; rolling back to $snap automatically"
 		# --include-db: a failed module may have patched x-ui.db (Phase 3)
 		QZOP_ASSUME_YES=1 rollback_main "$snap" --include-db || true
 		return 1
 	fi
-	log_ok "$id applied. Undo any time with: qzop --rollback $snap"
+	log_ok "$id applied and verified. Undo any time with: qzop --rollback $snap"
+	return 0
 }
 
 _QZ_ROOTS_TMP=""

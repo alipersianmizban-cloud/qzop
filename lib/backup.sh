@@ -15,6 +15,7 @@
 #   files/<abs>     copies of files/symlinks (owner, mode, mtime preserved)
 #   sysctl/runtime.conf   live sysctl values (net.*, vm.*, fs.* whitelist)
 #   state/services.txt    active/enabled state of related units (info)
+#   state/netdev.tsv      runtime NIC state: txqueuelen, root qdisc, RPS masks
 #
 # Atomicity: the snapshot is assembled in a hidden ".staging-*" directory on
 # the same filesystem and published with a single rename(2). A crash leaves
@@ -60,6 +61,8 @@ QZOP_BACKUP_DEFAULT_PATHS=(
 	/etc/modules-load.d
 	/etc/logrotate.d
 	/etc/fstab
+	/etc/udev/rules.d
+	/etc/modprobe.d
 )
 
 # sysctl runtime capture: prefixes kept / keys never restored.
@@ -250,6 +253,52 @@ _bk_capture_sysctl() {
 	_bk_entry sysctl "(runtime)" sysctl/runtime.conf "$(_bk_sha "$_bk_staging/sysctl/runtime.conf")" - - 0 - "keys=$n"
 }
 
+# Root qdisc of an interface as "kind", or "mq:<child-kind>" for multiqueue
+# roots (the per-queue children are what default_qdisc actually changes).
+bk_root_qdisc() {
+	local out
+	out=$(run_to 5 tc qdisc show dev "$1" 2>/dev/null || true)
+	awk '
+		$1 == "qdisc" && $4 == "root" { kind = $2; h = $3 }
+		$1 == "qdisc" && $4 == "parent" { child[++n] = $2; par[n] = $5 }
+		END {
+			if (kind == "") { print "-"; exit }
+			if (kind == "mq") {
+				c = "-"
+				for (i = 1; i <= n; i++) if (index(par[i], h) == 1) { c = child[i]; break }
+				print "mq:" c; exit
+			}
+			print kind
+		}' <<<"$out"
+}
+
+# Runtime per-interface state that lives only in the kernel (not in files):
+# "iface<TAB>txqueuelen<TAB>root-qdisc (kind | mq:child)<TAB>rps masks (rx-0=..;rx-1=..)"
+bk_netdev_state() {
+	local d i txq qd rps q
+	for d in /sys/class/net/*; do
+		i=${d##*/}
+		[[ "$i" == lo ]] && continue
+		txq=$(read_first_line "$d/tx_queue_len" 2>/dev/null || echo -)
+		qd="-"
+		have tc && qd=$(bk_root_qdisc "$i")
+		rps=""
+		for q in "$d"/queues/rx-*; do
+			[[ -r "$q/rps_cpus" ]] || continue
+			rps+="${q##*/}=$(read_first_line "$q/rps_cpus" 2>/dev/null || echo 0);"
+		done
+		printf '%s\t%s\t%s\t%s\n' "$i" "$txq" "$qd" "${rps:--}"
+	done
+	return 0
+}
+
+_bk_capture_netstate() {
+	mkdir -p -- "$_bk_staging/state"
+	bk_netdev_state >"$_bk_staging/state/netdev.tsv"
+	_bk_entry netdev "(runtime)" state/netdev.tsv "$(_bk_sha "$_bk_staging/state/netdev.tsv")" - - 0 - \
+		"ifaces=$(wc -l <"$_bk_staging/state/netdev.tsv")"
+}
+
 _bk_capture_services() {
 	mkdir -p -- "$_bk_staging/state"
 	has_systemd || {
@@ -338,8 +387,18 @@ backup_create() {
 	else
 		roots=$(bk_collect_roots)
 	fi
-	# de-duplicate roots, keep first occurrence
-	roots=$(awk -F'\t' '!seen[$2]++' <<<"$roots")
+	# De-duplicate roots (first occurrence wins) and drop service-less roots
+	# that live inside another root directory: they are captured with it.
+	roots=$(awk -F'\t' '!seen[$2]++ { k[++n] = $1; p[n] = $2; s[n] = $3 }
+		END {
+			for (i = 1; i <= n; i++) {
+				cov = 0
+				if (s[i] == "-" || s[i] == "")
+					for (j = 1; j <= n; j++)
+						if (j != i && index(p[i], p[j] "/") == 1) { cov = 1; break }
+				if (!cov) printf "%s\t%s\t%s\n", k[i], p[i], s[i]
+			}
+		}' <<<"$roots")
 	printf '%s\n' "$roots" >"$_bk_staging/roots.tsv"
 
 	local -a rootpaths=()
@@ -365,11 +424,12 @@ backup_create() {
 		fi
 	done <<<"$roots"
 	_bk_capture_sysctl
+	_bk_capture_netstate
 	_bk_capture_services
 	_bk_write_json "$id"
 
 	# Integrity list over all stored payloads.
-	(cd -- "$_bk_staging" && { find files sysctl -type f -print0 2>/dev/null || true; } | sort -z | xargs -0 -r sha256sum --) >"$_bk_staging/SHA256SUMS" ||
+	(cd -- "$_bk_staging" && { find files sysctl state/netdev.tsv -type f -print0 2>/dev/null || true; } | sort -z | xargs -0 -r sha256sum --) >"$_bk_staging/SHA256SUMS" ||
 		die "failed to checksum snapshot payload"
 
 	local entries
@@ -503,8 +563,10 @@ bk_resolve() {
 # ---------------------------------------------------------------------------
 declare -ga RB_ACT=() RB_PATH=() RB_SRC=() RB_MODE=() RB_OWNER=() RB_SVC=() RB_EXTRA=()
 declare -ga RB_SYSCTL_KEYS=() RB_SYSCTL_VALS=()
+declare -ga RB_NET=()   # "txqlen|iface|value" "qdisc|iface|kind" "rps|iface|rx-0=..;
 declare -gA RB_RESTART=()
 RB_DAEMON_RELOAD=0
+RB_UDEV_RELOAD=0
 RB_XUI_DB=0
 # x-ui writes live traffic counters into x-ui.db all the time, so it differs
 # from every snapshot. Restoring it is opt-in (--include-db), otherwise a
@@ -535,8 +597,19 @@ _rb_implied_service() {
 
 _rb_note_change() { # path svc
 	local p=$1 svc=$2 imp
+	# Unit drop-ins (e.g. LimitNOFILE raised by Phase 2): a daemon-reload is
+	# enough; restarting the unit would drop every user on a live tunnel.
+	if [[ "$p" == */systemd/system/*.service.d* ]]; then
+		RB_DAEMON_RELOAD=1
+		return 0
+	fi
 	case "$p" in
 	/etc/systemd/system/* | /lib/systemd/system/* | /usr/lib/systemd/system/* | *.service) RB_DAEMON_RELOAD=1 ;;
+	/etc/systemd/system.conf | /etc/systemd/system.conf.d*) RB_DAEMON_RELOAD=1 ;;
+	/etc/udev/rules.d/*)
+		RB_UDEV_RELOAD=1
+		return 0
+		;;
 	esac
 	[[ -n "$svc" && "$svc" != "-" ]] && RB_RESTART[$svc]=1
 	imp=$(_rb_implied_service "$p")
@@ -556,7 +629,7 @@ _rb_plan() {
 	local kind path stored sha mode owner size svc extra cur_sha cur_mode cur_owner _sz
 	local -A in_manifest=()
 	RB_ACT=() RB_PATH=() RB_SRC=() RB_MODE=() RB_OWNER=() RB_SVC=() RB_EXTRA=()
-	RB_RESTART=() RB_DAEMON_RELOAD=0 RB_XUI_DB=0
+	RB_RESTART=() RB_DAEMON_RELOAD=0 RB_UDEV_RELOAD=0 RB_XUI_DB=0
 
 	while IFS=$'\t' read -r kind path stored sha mode owner size svc extra; do
 		in_manifest[$path]=1
@@ -631,9 +704,81 @@ _rb_plan() {
 		sysctl)
 			_rb_plan_sysctl "$dir/$stored"
 			;;
+		netdev)
+			_rb_plan_netdev "$dir/$stored"
+			;;
 		esac
 	done <"$dir/manifest.tsv"
 	return 0
+}
+
+# Compare runtime NIC state with the snapshot (interfaces that still exist).
+_rb_plan_netdev() {
+	local file=$1 i txq qd rps nq
+	RB_NET=()
+	[[ -r "$file" ]] || return 0
+	local -A now_txq=() now_qd=() now_rps=()
+	while IFS=$'\t' read -r i txq qd rps; do
+		now_txq[$i]=$txq now_qd[$i]=$qd now_rps[$i]=$rps
+	done < <(bk_netdev_state)
+	while IFS=$'\t' read -r i txq qd rps; do
+		[[ -n "${now_txq[$i]+x}" ]] || continue
+		[[ "$txq" != "-" && "${now_txq[$i]}" != "$txq" ]] && RB_NET+=("txqlen|$i|$txq")
+		nq=${now_qd[$i]}
+		[[ "$qd" == *:* ]] || nq=${nq%%:*} # pre-0.2 snapshots recorded the root kind only
+		[[ "$qd" != "-" && "$nq" != "-" && "$nq" != "$qd" ]] && RB_NET+=("qdisc|$i|$qd")
+		[[ "$rps" != "-" && "${now_rps[$i]}" != "$rps" ]] && RB_NET+=("rps|$i|$rps")
+	done <"$file"
+	return 0
+}
+
+_rb_restore_netdev() {
+	local e kind i val q m errors=0 cur
+	for e in "${RB_NET[@]}"; do
+		IFS='|' read -r kind i val <<<"$e"
+		case "$kind" in
+		txqlen)
+			if printf '%s\n' "$val" >"/sys/class/net/$i/tx_queue_len" 2>/dev/null; then
+				log_ok "txqueuelen $i -> $val"
+			else
+				log_warn "could not restore txqueuelen on $i"
+				errors=$((errors + 1))
+			fi
+			;;
+		qdisc)
+			# Dropping the root qdisc re-attaches the kernel default, which follows
+			# the (already restored) net.core.default_qdisc; force simple kinds.
+			run_to 10 tc qdisc del dev "$i" root 2>/dev/null || true
+			cur=$(bk_root_qdisc "$i")
+			if [[ "$cur" != "$val" ]]; then
+				if [[ "$val" == mq:* ]]; then
+					# a fresh mq root takes its children from default_qdisc
+					run_to 10 tc qdisc replace dev "$i" root handle 1: mq 2>/dev/null || true
+				elif [[ "$val" =~ ^(pfifo_fast|fq_codel|fq|pfifo|sfq|cake)$ ]]; then
+					run_to 10 tc qdisc replace dev "$i" root "$val" 2>/dev/null || true
+				fi
+				cur=$(bk_root_qdisc "$i")
+			fi
+			if [[ "$cur" == "$val" ]]; then
+				log_ok "qdisc $i -> $val"
+			else
+				log_warn "qdisc on $i is '$cur' (snapshot: '$val')"
+				errors=$((errors + 1))
+			fi
+			;;
+		rps)
+			local -a parts
+			IFS=';' read -r -a parts <<<"$val"
+			for m in "${parts[@]}"; do
+				[[ -n "$m" ]] || continue
+				q=${m%%=*}
+				printf '%s\n' "${m#*=}" >"/sys/class/net/$i/queues/$q/rps_cpus" 2>/dev/null || errors=$((errors + 1))
+			done
+			log_ok "RPS masks restored on $i"
+			;;
+		esac
+	done
+	return "$errors"
 }
 
 _rb_plan_sysctl() {
@@ -686,6 +831,12 @@ _rb_print_plan() {
 		done
 		((${#RB_SYSCTL_KEYS[@]} > 15)) && printf '      ... and %d more\n' "$((${#RB_SYSCTL_KEYS[@]} - 15))"
 	fi
+	local e nk ni nv
+	for e in "${RB_NET[@]}"; do
+		changes=$((changes + 1))
+		IFS='|' read -r nk ni nv <<<"$e"
+		printf '  %s%-15s%s %s -> %s\n' "$C_YELLOW" "$nk" "$C_RESET" "$ni" "$nv"
+	done
 	((RB_DAEMON_RELOAD)) && printf '  %s%-15s%s systemctl daemon-reload\n' "$C_YELLOW" "systemd" "$C_RESET"
 	local s
 	for s in "${!RB_RESTART[@]}"; do
@@ -796,7 +947,7 @@ rollback_main() {
 
 	local i real=0
 	for ((i = 0; i < ${#RB_ACT[@]}; i++)); do [[ "${RB_ACT[i]}" != keep ]] && real=$((real + 1)); done
-	real=$((real + ${#RB_SYSCTL_KEYS[@]}))
+	real=$((real + ${#RB_SYSCTL_KEYS[@]} + ${#RB_NET[@]}))
 	if ((real == 0)); then
 		log_ok "nothing to roll back"
 		return 0
@@ -871,6 +1022,16 @@ rollback_main() {
 		esac
 	done
 
+	# udev rules (e.g. persistent txqueuelen/RPS): reload the rule cache so the
+	# removed/restored rules apply to the next device event. No re-trigger.
+	if ((RB_UDEV_RELOAD)) && have udevadm && [[ -d /run/udev ]]; then
+		if run_to 30 udevadm control --reload 2>/dev/null; then
+			log_ok "udev rules reloaded"
+		else
+			log_warn "udevadm control --reload failed"
+		fi
+	fi
+
 	# Runtime sysctl
 	local k v okc=0 failc=0
 	for ((i = 0; i < ${#RB_SYSCTL_KEYS[@]}; i++)); do
@@ -886,6 +1047,13 @@ rollback_main() {
 	done
 	((${#RB_SYSCTL_KEYS[@]})) && log_ok "sysctl: $okc key(s) restored, $failc failed"
 	((failc)) && errors=$((errors + failc))
+
+	# Runtime NIC state (after sysctl, so default_qdisc is already the old one)
+	if ((${#RB_NET[@]})); then
+		local nerr=0
+		_rb_restore_netdev || nerr=$?
+		errors=$((errors + nerr))
+	fi
 
 	# Services
 	if has_systemd; then
@@ -920,8 +1088,10 @@ rollback_main() {
 				fi
 			fi
 		done
-	elif ((${#RB_RESTART[@]} || RB_DAEMON_RELOAD)); then
+	elif ((${#RB_RESTART[@]})); then
 		log_warn "systemd not running: restart affected services manually: ${!RB_RESTART[*]}"
+	elif ((RB_DAEMON_RELOAD)); then
+		log_info "systemd not running: unit drop-in changes need no action now"
 	fi
 
 	# Verify
@@ -930,6 +1100,7 @@ rollback_main() {
 	for ((i = 0; i < ${#RB_ACT[@]}; i++)); do
 		[[ "${RB_ACT[i]}" == keep || "${RB_ACT[i]}" == rmdir-if-empty ]] || left=$((left + 1))
 	done
+	left=$((left + ${#RB_NET[@]}))
 	printf '%s\t%s\trollback\terrors=%d remaining=%d safety=%s\n' "$(date -Is)" "$snap" "$errors" "$left" "$pre" \
 		>>"$QZOP_BACKUP_ROOT/history.log"
 	if ((errors == 0 && left == 0)); then

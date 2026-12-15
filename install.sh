@@ -10,7 +10,10 @@
 #   --no-deps        do not install missing diagnostic packages
 #   --uninstall      remove /opt/qzop and the qzop command (backups are kept)
 #
-# Environment: QZOP_REPO (owner/name), QZOP_REF, QZOP_PREFIX (default /opt/qzop)
+# Environment: QZOP_REPO (owner/name), QZOP_REF, QZOP_PREFIX (default /opt/qzop),
+#              QZOP_BIN (default /usr/local/bin/qzop)
+#
+# Later updates: `qzop --update` (atomic swap, keeps snapshots and config).
 #
 # The whole script is wrapped in main() and only invoked on the last line, so
 # a truncated download can never execute a partial installer.
@@ -20,8 +23,10 @@ set -euo pipefail
 QZOP_REPO=${QZOP_REPO:-alipersianmizban-cloud/qzop}
 QZOP_REF=${QZOP_REF:-main}
 QZOP_PREFIX=${QZOP_PREFIX:-/opt/qzop}
-QZOP_BIN=/usr/local/bin/qzop
-REQUIRED_FILES=(qzop lib/common.sh lib/metrics.sh lib/profiler.sh lib/backup.sh lib/status.sh lib/modules.sh)
+QZOP_BIN=${QZOP_BIN:-/usr/local/bin/qzop}
+REQUIRED_FILES=(qzop lib/common.sh lib/metrics.sh lib/profiler.sh lib/backup.sh lib/status.sh lib/modules.sh lib/update.sh)
+SRC_COMMIT=""
+SRC_KIND=""
 
 _c() {
 	if [[ -t 2 && -z "${NO_COLOR:-}" ]]; then printf '\e[%sm' "$1"; fi
@@ -107,8 +112,12 @@ fetch_source() {
 	else
 		fail "need curl or wget"
 	fi
+	gzip -t "$TMP/src.tar.gz" 2>/dev/null || fail "download is truncated or corrupt: $url"
+	# git-archive tarballs (GitHub's included) record the commit in a pax header
+	SRC_COMMIT=$(gzip -dc "$TMP/src.tar.gz" 2>/dev/null | head -c 4096 | tr -d '\000' |
+		grep -ao 'comment=[0-9a-f]\{40\}' | head -n1 | cut -d= -f2 || true)
 	mkdir -p "$dest"
-	tar -xzf "$TMP/src.tar.gz" -C "$dest" --strip-components=1 || fail "corrupt archive"
+	tar -xzf "$TMP/src.tar.gz" -C "$dest" --strip-components=1 --no-same-owner || fail "corrupt archive"
 }
 
 validate_source() {
@@ -141,8 +150,13 @@ install_tree() {
 		[[ -f "$src/$f" ]] && install -m 0644 "$src/$f" "$stage/$f"
 	done
 	chmod 0755 "$stage/install.sh" 2>/dev/null || true
+	# operator add-ons in <prefix>/local survive re-installs
+	[[ -d "$QZOP_PREFIX/local" ]] && cp -a -- "$QZOP_PREFIX/local" "$stage/local"
+	local ver
+	ver=$(sed -n 's/^QZOP_VERSION="\(.*\)"$/\1/p' "$src/lib/common.sh" | head -n1)
 	{
-		printf 'repo=%s\nref=%s\ninstalled_at=%s\n' "$QZOP_REPO" "$QZOP_REF" "$(date -Is)"
+		printf 'repo=%s\nref=%s\ncommit=%s\nversion=%s\ninstalled_at=%s\nsource=%s\n' \
+			"$QZOP_REPO" "$QZOP_REF" "${SRC_COMMIT:-unknown}" "${ver:-unknown}" "$(date -Is)" "${SRC_KIND:-download}"
 	} >"$stage/INSTALL_INFO"
 
 	if [[ -e "$QZOP_PREFIX" ]]; then
@@ -153,6 +167,7 @@ install_tree() {
 		fail "could not install into $QZOP_PREFIX (previous version restored)"
 	fi
 	rm -rf -- "$old"
+	mkdir -p -- "$(dirname -- "$QZOP_BIN")"
 	ln -sfn -- "$QZOP_PREFIX/qzop" "$QZOP_BIN"
 	ok "installed to $QZOP_PREFIX, command: $QZOP_BIN"
 }
@@ -216,6 +231,14 @@ main() {
 	if [[ -n "$local_dir" ]]; then
 		src=$(cd -- "$local_dir" && pwd)
 		info "installing from local checkout $src"
+		SRC_KIND="local $src"
+		if have git && git -C "$src" rev-parse --verify -q HEAD >/dev/null 2>&1; then
+			SRC_COMMIT=$(git -C "$src" rev-parse HEAD)
+			git -C "$src" diff --quiet HEAD 2>/dev/null || SRC_COMMIT="${SRC_COMMIT}-dirty"
+			local br
+			br=$(git -C "$src" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+			[[ -n "$br" && "$br" != HEAD ]] && QZOP_REF=$br
+		fi
 	else
 		src="$TMP/src"
 		fetch_source "$src"
