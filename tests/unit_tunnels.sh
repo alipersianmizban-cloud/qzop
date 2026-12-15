@@ -7,7 +7,7 @@
 # per-tunnel planning gates with live probes stubbed. Touches only a temp dir.
 #
 # shellcheck disable=SC2034  # globals below are read by the sourced module
-# shellcheck disable=SC2317  # stub functions are called by the sourced module
+# shellcheck disable=SC2317,SC2329  # stub functions are called by the sourced module
 set -euo pipefail
 
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)

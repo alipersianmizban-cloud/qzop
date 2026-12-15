@@ -404,7 +404,7 @@ eq "iran relay with domain-based routing: patched" "$DZ_XUI" patch
 DZ_IRAN=0 DZ_NO_XUI=1
 _dz_plan_xui
 eq "--no-xui" "$DZ_XUI" skipped
-eq "x-ui meta for verify" "$(DZ_XUI=patch DZ_STRATEGY=UseIPv4 DZ_FREEDOM=UseIPv4 _dz_xui_meta)" "managed UseIPv4 - UseIPv4 -"
+eq "x-ui meta for verify" "$(DZ_XUI=patch DZ_STRATEGY=UseIPv4 DZ_FREEDOM=UseIPv4 DZ_FREEDOM_ORIG="" _dz_xui_meta)" "managed UseIPv4 - UseIPv4 -"
 
 # --- v1.0.2: freedom outbounds are never forced to UseIP --------------------
 # (NET01: v1.0.1's AsIs -> UseIP made xray resolve A+AAAA before every dial
@@ -491,6 +491,21 @@ eq "plan, IPv4-only: queryStrategy UseIPv4" "$DZ_STRATEGY" UseIPv4
 eq "plan, IPv4-only: freedom UseIPv4" "$DZ_FREEDOM" UseIPv4
 eq "x-ui meta v1.0.2: strategy fallback freedom orig" "$(DZ_XUI=patch DZ_STRATEGY=UseIP DZ_XUI_FB=1.1.1.1 DZ_FREEDOM=AsIs DZ_FREEDOM_ORIG=AsIs _dz_xui_meta)" "managed UseIP 1.1.1.1 AsIs AsIs"
 eq "x-ui meta v1.0.2: empty fields are '-'" "$(DZ_XUI=ok DZ_STRATEGY=UseIPv4 DZ_XUI_FB="" DZ_FREEDOM=UseIPv4 DZ_FREEDOM_ORIG="" _dz_xui_meta)" "managed UseIPv4 - UseIPv4 -"
+# idempotence: a first run (no conf) records the same ORIG a re-run reads
+rm -f "$DZR$DZ_F_CONF"
+mkfdb AsIs
+_dz_ipv6_egress() { return 0; }
+_dz_plan_xui
+eq "first run: ORIG from the template as it is now" "$DZ_FREEDOM_ORIG" AsIs
+meta1=$(_dz_xui_meta)
+printf '# qzop-before: dns_ms=1 cache=none upstreams=1.1.1.1 xui=%s\n' "${DZ_XUI_BEFORE// /_}" >"$DZR$DZ_F_CONF"
+_dz_plan_xui
+eq "re-run: same meta as the first run (nothing to change)" "$(_dz_xui_meta)" "$meta1"
+mkfdb UseIP
+rm -f "$DZR$DZ_F_CONF"
+_dz_plan_xui
+eq "first run over an admin's UseIP: ORIG UseIP, nothing reverted" "$DZ_FREEDOM_ORIG/$DZ_XUI" "UseIP/patch"
+eq "first run over an admin's UseIP: freedom stays UseIP" "$(awk -F= '$1 == "after" { print $2 }' <<<"$(xui "$FDB" check UseIP "$CFG" "" AsIs UseIP)")" "127.0.0.1 UseIP freedom:UseIP"
 unset -f _dz_ipv6_egress
 QZOP_DZ_ROOT="" DZ_NO_XFB=0
 

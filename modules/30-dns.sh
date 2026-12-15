@@ -1213,6 +1213,14 @@ _dz_plan_xui() {
 	DZ_XUI_BEFORE=$(awk -F= '$1 == "before" { print $2 }' <<<"$out")
 	DZ_XUI_AFTER=$(awk -F= '$1 == "after" { print $2 }' <<<"$out")
 	DZ_XUI_SOURCE=$(awk -F= '$1 == "source" { print $2 }' <<<"$out")
+	# First run (no conf yet): the original is the template as it is now,
+	# exactly what the qzop-before line will record, so the meta written now
+	# and the one a re-run derives from the conf are the same (idempotent).
+	# The patch does not depend on it here: ORIG == current never reverts.
+	if [[ -z "$DZ_FREEDOM_ORIG" && "$DZ_XUI_BEFORE" == *" freedom:"* ]]; then
+		DZ_FREEDOM_ORIG=${DZ_XUI_BEFORE##* freedom:}
+		[[ "$DZ_FREEDOM_ORIG" =~ ^[A-Za-z0-9,]+$ ]] || DZ_FREEDOM_ORIG=""
+	fi
 	if ((rc != 0)); then
 		DZ_XUI=skipped DZ_XUI_WHY="x-ui.db unusable: $(awk -F= '$1 == "error" { print $2 }' <<<"$out")"
 		return 0
