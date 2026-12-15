@@ -2035,6 +2035,9 @@ _kz_v_limits() {
 	fi
 	for f in "$QZOP_KZ_ROOT$KZ_UNIT_DIR"/*.service.d/"$KZ_DROPIN"; do
 		[[ -f "$f" ]] || continue
+		# other qzop modules use the same drop-in name (dnsmasq: Restart=):
+		# only the ones carrying an open-file limit are this module's
+		grep -q '^[[:space:]]*LimitNOFILE[[:space:]]*=' "$f" 2>/dev/null || continue
 		u=${f%/*}
 		u=${u##*/}
 		u=${u%.d}
