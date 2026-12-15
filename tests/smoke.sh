@@ -496,8 +496,6 @@ EOF
 		must "auto_tuning: the fake Backhaul_Premium applied BALANCED on restart" bash -c "journalctl -u backhaul-qzlive.service --no-pager -o cat | grep -q 'Applying kernel tuning profile: BALANCED'"
 		must "auto_tuning: overwritten keys logged, 99-qzop-net.conf re-applied" bash -c "grep -q 'backhaul-qzlive.service changed kernel settings qzop measured: net.core.rmem_max(268435456->33554432)' '$T0.out'"
 		must "auto_tuning: rmem/wmem_max back on qzop's values after the restart" bash -c "[ \"\$(cat /proc/sys/net/core/rmem_max)\" == 33554432 ] && [ \"\$(cat /proc/sys/net/core/wmem_max)\" == 33554432 ]"
-		rm -f /etc/sysctl.d/99-qzop-net.conf
-		sysctl -q -w "net.core.rmem_max=$rmem0" "net.core.wmem_max=$wmem0" >/dev/null 2>&1 || true
 	fi
 	must "tunnels apply + closed-loop verify" grep -q 'tunnel verify: units, interfaces, mtu and limits in effect' "$T0.out"
 	must "restart gate: journal clean, traffic seen" grep -q 'journal clean, traffic flowing' "$T0.out"
@@ -559,6 +557,12 @@ EOF
 	must "rollback: backhaulye back on mtu 1320" wait_mtu backhaulye 1320
 	must "rollback: idle tunnel enabled and running again" bash -c "systemctl is-active --quiet backhaul-qzidle.service && systemctl is-enabled --quiet backhaul-qzidle.service"
 	must "rollback: no drop-ins / state left" bash -c "[ -z \"\$(find $BHU -path '*backhaul-qz*.service.d/99-qzop.conf')\" ] && [ ! -e /etc/qzop/99-qzop-tunnels.tsv ]"
+	# the stand-in kernel file is in every snapshot taken since (each one
+	# captures /etc/sysctl.d): drop it only after the last tunnel rollback
+	if ((qzk_made)); then
+		rm -f /etc/sysctl.d/99-qzop-net.conf
+		sysctl -q -w "net.core.rmem_max=$rmem0" "net.core.wmem_max=$wmem0" >/dev/null 2>&1 || true
+	fi
 	rm -f "$T0.ping"
 	wait "$ping_loop" 2>/dev/null || true
 	bh_teardown
