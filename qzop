@@ -20,6 +20,10 @@ export QZOP_HOME
 
 # shellcheck source=lib/common.sh
 source "$QZOP_HOME/lib/common.sh"
+# /etc/qzop/qzop.conf (whitelisted KEY=VALUE only) before any other library or
+# module sets its `: "${KEY:=default}"`: a default would otherwise count as
+# "already set" and shadow the file. The environment and flags still win.
+qz_load_config "$QZOP_CONFIG"
 # shellcheck source=lib/metrics.sh
 source "$QZOP_HOME/lib/metrics.sh"
 # shellcheck source=lib/profiler.sh
@@ -91,7 +95,7 @@ ${C_BOLD}USAGE${C_RESET}
                                 --live = per-interface/per-process rates
   qzop --backup [--reason TEXT] atomic snapshot to $QZOP_BACKUP_ROOT/<timestamp>/
   qzop --list-backups           list snapshots
-  qzop --rollback [latest|undo|ID] [--dry-run] [--diff] [--yes] [--no-restart] [--include-db]
+  qzop --rollback [latest|undo|baseline|ID] [--dry-run] [--diff] [--yes] [--no-restart] [--include-db]
                                 restore a snapshot (a safety snapshot is taken first)
   qzop --update [--ref REF] [--from FILE] [--check] [--force] [--revert]
                                 atomic self-update from GitHub (snapshots/config kept)
@@ -268,8 +272,6 @@ main() {
 		shift
 	done
 	qz_init_colors
-	# /etc/qzop/qzop.conf: whitelisted KEY=VALUE only; environment/flags win.
-	qz_load_config "$QZOP_CONFIG"
 
 	if ((${#args[@]} == 0)); then
 		if [[ -t 0 && -t 1 ]]; then

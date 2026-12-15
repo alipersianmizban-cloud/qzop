@@ -412,21 +412,32 @@ else
 	ip netns exec qzpeer ip link set qzv1 up
 	mkdir -p "$BHD" "$BHL"
 	cp "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/fixtures/fake_backhaul.py" "$BHL/backhaul_premium.py"
-	# live: Backhaul_Premium spoof layout (mtu in [tun]);
-	# idle: the older layout (mtu in [client])
+	# live: the exact production Backhaul_Premium spoof layout
+	# ([transport] + [tun] + [ipx]; the [ipx] interface is the UNDERLAY veth,
+	# [tun] remote_addr the INNER peer); idle: the older [client] layout
 	cat >"$BHD/live.toml" <<'EOF'
 # fake Backhaul_Premium exit (qzop smoke test)
-[client]
-remote_addr = "10.99.0.2:3080"
-transport = "ipx"
+[transport]
+type = "tun"
+heartbeat_interval = 10
+heartbeat_timeout = 25
 token = "smoke-s3cr#t"   # must survive the edit
-#spoof_dst_ip = "198.51.100.9"
-dst_ip = "10.99.0.2"
 
 [tun]
-tun_name = "qzbh0"
-tun_local = "10.77.0.1/30"
+encapsulation = "ipx"
+name = "backhaulye"        # dynamic tunnel interface name
+local_addr = "10.77.0.1/30"
+remote_addr = "10.77.0.2/30"
+health_port = 1234
 mtu = 1320  # hand-sized
+
+[ipx]
+mode = "client"
+profile = "tcp"
+listen_ip = "10.99.0.1"
+#spoof_dst_ip = "198.51.100.9"
+dst_ip = "10.99.0.2"
+interface = "qzv0"
 EOF
 	cat >"$BHD/idle.toml" <<'EOF'
 [client]
@@ -435,7 +446,7 @@ transport = "ipx"
 token = "idle"
 dst_ip = "10.99.0.2"
 mtu = 1400
-tun_name = "qzbh1"
+tun_name = "backhauldah"
 tun_local = "10.77.1.1/30"
 burn = "true"
 EOF
@@ -445,7 +456,7 @@ EOF
 	done
 	systemctl daemon-reload
 	systemctl enable --now backhaul-qzlive.service backhaul-qzidle.service >/dev/null 2>&1
-	wait_mtu qzbh0 1320 || bad "fake tunnel did not come up"
+	wait_mtu backhaulye 1320 || bad "fake tunnel did not come up"
 	# live traffic through the tunnel, for the whole test
 	: >"$T0.ping"
 	(while [[ -e "$T0.ping" ]]; do ping -q -c 20 -i 0.05 -s 1000 -W 1 10.77.0.2 >/dev/null 2>&1 || sleep 0.2; done) &
@@ -457,6 +468,8 @@ EOF
 	"$QZ" --tune-tunnels --dry-run >"$T0.out" 2>&1 || bad "tunnels dry-run failed"
 	must "dry-run: PMTU 1500, [tun] mtu 1320 -> 1420 (ipx 40 + default margin 40)" grep -Eq 'backhaul-qzlive.*LIVE.*1500.*raise 1420' "$T0.out"
 	must "dry-run: the edit targets the [tun] section" grep -q 'live.toml \[tun\]' "$T0.out"
+	must "production layout: [ipx] client/ipx, TUN backhaulye, outer peer 10.99.0.2" grep -Eq 'backhaul-qzlive.*client/ipx.*backhaulye +10\.99\.0\.2' "$T0.out"
+	must "production layout: underlay qzv0 and inner 10.77.0.2 never taken" bash -c "! grep -E 'backhaul-qzlive' '$T0.out' | grep -Eq ' qzv0 |10\.77\.0\.2'"
 	must "dry-run: idle spinner reported IDLE-BURNING, not disabled" grep -q 'backhaul-qzidle.service is IDLE-BURNING' "$T0.out"
 	must "dry-run: TOML untouched" [ "$(tsum)" == "$t0" ]
 
@@ -464,7 +477,7 @@ EOF
 	QZOP_TEST_FAIL_VERIFY=1 "$QZ" --tune-tunnels --yes >"$T0.out" 2>&1 || rc=$?
 	must "tunnels: simulated verify failure -> non-zero" [ "$rc" -ne 0 ]
 	must "tunnels auto-rollback: TOML byte-identical" [ "$(tsum)" == "$t0" ]
-	must "tunnels auto-rollback: qzbh0 back on mtu 1320" wait_mtu qzbh0 1320
+	must "tunnels auto-rollback: backhaulye back on mtu 1320" wait_mtu backhaulye 1320
 	must "tunnels auto-rollback: drop-ins removed" bash -c "[ -z \"\$(find $BHU -path '*backhaul-qz*.service.d/99-qzop.conf')\" ]"
 	must "tunnels auto-rollback: unit active" systemctl is-active --quiet backhaul-qzlive.service
 
@@ -475,7 +488,7 @@ EOF
 	must "TOML: [tun] mtu = 1420, comment kept" grep -qx 'mtu = 1420  # hand-sized' "$BHD/live.toml"
 	must "TOML: token and commented keys untouched" bash -c "grep -qx 'token = \"smoke-s3cr#t\"   # must survive the edit' $BHD/live.toml && grep -qx '#spoof_dst_ip = \"198.51.100.9\"' $BHD/live.toml"
 	must "TOML: exactly one line changed" [ "$(diff <(sed 's/^mtu = 1420/mtu = 1320/' "$BHD/live.toml") <(cat "$BHD/live.toml") | grep -c '^[<>]')" == 2 ]
-	must "qzbh0 UP with mtu 1420" wait_mtu qzbh0 1420
+	must "backhaulye UP with mtu 1420" wait_mtu backhaulye 1420
 	must "LimitNOFILE drop-in loaded" [ "$(systemctl show -p LimitNOFILE --value backhaul-qzlive.service)" == 1048576 ]
 	must "IDLE-BURNING tunnel disabled with consent flag" bash -c "! systemctl is-active --quiet backhaul-qzidle.service && ! systemctl is-enabled --quiet backhaul-qzidle.service"
 	"$QZ" --tune-tunnels --verify >"$T0.out" 2>&1 || bad "standalone tunnels verify failed: $(grep FAIL "$T0.out" | head -5)"
@@ -490,18 +503,18 @@ EOF
 	ip netns exec qzpeer ip link set qzv1 mtu 1400
 	ip link set qzv0 mtu 1400
 	"$QZ" --tune-tunnels --yes --mtu-margin 0 >"$T0.out" 2>&1 || bad "tunnels lower failed: $(grep -E 'FAIL|ERROR' "$T0.out" | head -8)"
-	must "PMTU 1400 measured -> mtu lowered to 1360" bash -c "grep -qx 'mtu = 1360  # hand-sized' $BHD/live.toml && [ \"\$(cat /sys/class/net/qzbh0/mtu)\" == 1360 ]"
+	must "PMTU 1400 measured -> mtu lowered to 1360" bash -c "grep -qx 'mtu = 1360  # hand-sized' $BHD/live.toml && [ \"\$(cat /sys/class/net/backhaulye/mtu)\" == 1360 ]"
 	must "PMTU < 1500: TCP MSS clamp suggested, never applied" bash -c "grep -q 'clamp-mss-to-pmtu' '$T0.out' && ! iptables-save -t mangle 2>/dev/null | grep -q TCPMSS"
 	# opt-in MSS clamp: own nftables table, verified, removed by rollback
 	if command -v nft >/dev/null && nft list tables >/dev/null 2>&1; then
 		"$QZ" --tune-tunnels --yes --mtu-margin 0 --mss-clamp >"$T0.out" 2>&1 || bad "mss clamp apply failed: $(grep -E 'FAIL|ERROR' "$T0.out" | head -8)"
 		snapm=$(grep -o 'qzop --rollback [0-9-]*' "$T0.out" | tail -n1 | awk '{print $3}')
-		must "mss clamp: table inet qzop_mss clamps qzbh0 to the route MTU" bash -c "nft list table inet qzop_mss | grep -q 'oifname \"qzbh0\".*maxseg size set rt mtu'"
+		must "mss clamp: table inet qzop_mss clamps backhaulye to the route MTU" bash -c "nft list table inet qzop_mss | grep -q 'oifname \"backhaulye\".*maxseg size set rt mtu'"
 		must "mss clamp: qzop-mss.service enabled (survives reboot)" systemctl is-enabled --quiet qzop-mss.service
-		must "mss clamp: tunnels verify checks the live table" bash -c "'$QZ' --tune-tunnels --verify 2>&1 | grep -q 'MSS clamp qzbh0'"
+		must "mss clamp: tunnels verify checks the live table" bash -c "'$QZ' --tune-tunnels --verify 2>&1 | grep -q 'MSS clamp backhaulye'"
 		"$QZ" --rollback "$snapm" --yes >"$T0.out" 2>&1 || bad "mss rollback failed: $(tail -8 "$T0.out")"
 		must "mss rollback: table, unit and file gone" bash -c "! nft list table inet qzop_mss >/dev/null 2>&1 && [ ! -e /etc/qzop/qzop-mss.nft ] && [ ! -e /etc/systemd/system/qzop-mss.service ]"
-		must "mss rollback: tunnel untouched (mtu 1360)" wait_mtu qzbh0 1360
+		must "mss rollback: tunnel untouched (mtu 1360)" wait_mtu backhaulye 1360
 	else
 		printf 'SKIP --mss-clamp smoke: nft not available\n'
 	fi
@@ -513,7 +526,7 @@ EOF
 
 	"$QZ" --rollback "$snapt" --yes >"$T0.out" 2>&1 || bad "tunnels rollback failed: $(tail -8 "$T0.out")"
 	must "rollback: TOML byte-identical to the original" [ "$(tsum)" == "$t0" ]
-	must "rollback: qzbh0 back on mtu 1320" wait_mtu qzbh0 1320
+	must "rollback: backhaulye back on mtu 1320" wait_mtu backhaulye 1320
 	must "rollback: idle tunnel enabled and running again" bash -c "systemctl is-active --quiet backhaul-qzidle.service && systemctl is-enabled --quiet backhaul-qzidle.service"
 	must "rollback: no drop-ins / state left" bash -c "[ -z \"\$(find $BHU -path '*backhaul-qz*.service.d/99-qzop.conf')\" ] && [ ! -e /etc/qzop/99-qzop-tunnels.tsv ]"
 	rm -f "$T0.ping"
@@ -602,7 +615,7 @@ if can_drift; then
 #!/usr/bin/env bash
 n=\$(cat "$T0.ssn" 2>/dev/null || echo 0)
 echo \$((n + 1)) >"$T0.ssn"
-((n == 0)) && echo 'LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))'
+((n == 0)) && echo 'LISTEN 0 128 0.0.0.0:2005 0.0.0.0:* users:(("sshd",pid=1,fd=3))'
 exit 0
 SS
 	chmod +x "$T0.ss"
@@ -610,6 +623,7 @@ SS
 	echo 1 >"$SSK"
 	QZOP_GD_SS=$T0.ss QZOP_GUARD_RATE=10 gd_tick --only kernel
 	must "dead-man: change rolled back, all actions frozen" bash -c "[ \"\$(cat $SSK)\" == 1 ] && [ \"\$(awk -F'\t' '\$1 == \"tick\" {print \$2}' $GS/last.tsv)\" == deadman ]"
+	must "dead-man: watched the custom SSH port 2005" grep -q 'SSH ports: 2005' "$GS/last.tsv"
 	QZOP_GUARD_RATE=10 gd_tick --only kernel
 	must "dead-man: frozen tick does not act" [ "$(cat "$SSK")" == 1 ]
 	"$QZ" --guardian-unfreeze all >/dev/null 2>&1
@@ -641,6 +655,8 @@ if command -v python3 >/dev/null && [[ -s "$GL" ]]; then
 	must "guardian.jsonl: every line is JSON" python3 -c 'import json,sys; [json.loads(l) for l in open(sys.argv[1])]' "$GL"
 fi
 
+"$QZ" --rollback baseline --dry-run >"$T0.out" 2>&1 || bad "rollback baseline --dry-run failed: $(tail -8 "$T0.out")"
+must "rollback 'baseline' alias names the --apply baseline $base" grep -q -- "$base" "$T0.out"
 "$QZ" --rollback "$base" --yes >"$T0.out" 2>&1 || bad "rollback to the apply baseline failed: $(tail -8 "$T0.out")"
 must "rollback to baseline: kernel/dns/disk files removed" bash -c "[ ! -e /etc/sysctl.d/99-qzop-net.conf ] && [ ! -e /etc/dnsmasq.d/99-qzop-dns.conf ] && [ ! -e /etc/logrotate.d/qzop ]"
 must "rollback to baseline: guardian units removed" bash -c "[ -z \"\$(ls /etc/systemd/system/qzop-guardian.* /etc/systemd/system/qzop-logrotate.* 2>/dev/null)\" ]"

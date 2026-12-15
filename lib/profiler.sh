@@ -161,18 +161,20 @@ pid_estab() {
 	echo "${n:-0}"
 }
 
-iface_exists() { [[ -n "${1:-}" && -e "/sys/class/net/$1" ]]; }
+# QZOP_SYS_NET: test hook (a fake /sys/class/net tree in unit tests)
+: "${QZOP_SYS_NET:=/sys/class/net}"
+iface_exists() { [[ -n "${1:-}" && -e "$QZOP_SYS_NET/$1" ]]; }
 
 # Kernel link type -> label
 iface_kind() {
 	local i=$1 t
-	t=$(read_first_line "/sys/class/net/$i/type" 2>/dev/null || echo "")
-	if [[ -e "/sys/class/net/$i/tun_flags" ]]; then
+	t=$(read_first_line "$QZOP_SYS_NET/$i/type" 2>/dev/null || echo "")
+	if [[ -e "$QZOP_SYS_NET/$i/tun_flags" ]]; then
 		echo "tun"
 		return
 	fi
 	case "$t" in
-	1) [[ -d "/sys/class/net/$i/bridge" ]] && echo "bridge" || echo "ether" ;;
+	1) [[ -d "$QZOP_SYS_NET/$i/bridge" ]] && echo "bridge" || echo "ether" ;;
 	768) echo "ipip" ;;
 	769) echo "ip6tnl" ;;
 	776) echo "sit" ;;
@@ -343,10 +345,10 @@ discover_backhaul() {
 		fi
 	done
 
-	for id in "${BH_IDS[@]}"; do
-		bh_parse_config "$id"
-		bh_resolve_ifaces "$id"
-	done
+	# every config first: interface resolution must know what the OTHER
+	# tunnels claim (no cross-matching between backhaul, backhaulye, ...)
+	for id in "${BH_IDS[@]}"; do bh_parse_config "$id"; done
+	for id in "${BH_IDS[@]}"; do bh_resolve_ifaces "$id"; done
 	return 0
 }
 
@@ -410,8 +412,27 @@ bh_inspect_process_only() {
 	BH["$id/config"]=$(argv_config_path "$argv" "$cwd")
 }
 
+# bh_parse_config ID: reads the tunnel's TOML into BH[ID/cfg/<short key>]
+# (display, masked secrets) and then normalizes the three layouts in use to
+# canonical keys every module relies on:
+#
+#   Backhaul v0.7.x            [server]/[client] transport, remote_addr, ...
+#   Backhaul_Premium (older)   [server]/[client] transport = "ipx", tun_name,
+#                              dst_ip, mtu (+ optional [tun] mtu)
+#   Backhaul_Premium (spoof)   [transport] type = "tun"
+#                              [tun] encapsulation, name, local_addr,
+#                                    remote_addr (INNER address), mtu
+#                              [ipx] mode, profile, listen_ip, dst_ip,
+#                                    interface (the UNDERLAY nic)
+#
+# Canonical: mode (server|client), cfg/transport (ipx|gre|wss|...),
+# cfg/profile, cfg/tun_name, cfg/dst_ip, cfg/remote_addr (outer peer only),
+# cfg/peer (what PMTU/latency probes target), cfg/mtu, cfg/underlay_if,
+# cfg/tun_local, cfg/tun_remote. Inner tunnel addresses and the underlay NIC
+# never leak into peer/interface keys.
 bh_parse_config() {
 	local id=$1 cfg=${BH[$1/config]:-} line k v short
+	local -A _bhcfg=()
 	BH["$id/mode"]="unknown"
 	BH["$id/config_state"]="none"
 	[[ -n "$cfg" ]] || return 0
@@ -421,43 +442,118 @@ bh_parse_config() {
 	fi
 	BH["$id/config_state"]="ok"
 	while IFS= read -r line; do
+		[[ "$line" == *=* ]] || continue
 		k=${line%%=*}
 		v=${line#*=}
+		[[ -n "${_bhcfg[$k]+x}" ]] || _bhcfg[$k]=$v
 		short=${k##*.}
-		case "$k" in server.* | client.*) BH["$id/mode"]=${k%%.*} ;; esac
 		case "$short" in
 		token | *password* | *secret* | *key) v="(set, masked)" ;;
 		esac
-		# keep the first occurrence of each short key; Backhaul_Premium sizes
-		# the device in [tun], which wins over a [server]/[client] mtu
-		if [[ "$k" == tun.mtu ]]; then
-			BH["$id/cfg/mtu"]=$v
-		else
-			[[ -n "${BH[$id/cfg/$short]+x}" ]] || BH["$id/cfg/$short"]=$v
-		fi
+		[[ -n "${BH[$id/cfg/$short]+x}" ]] || BH["$id/cfg/$short"]=$v
 	done < <(toml_flatten "$cfg")
+	bh_normalize "$id" _bhcfg
 	return 0
 }
 
-# Associate interfaces: exact (TUN fdinfo of MainPID) > config keys > name hint.
+# bh_normalize ID ASSOC_NAME (section.key -> value of one config)
+bh_normalize() {
+	local id=$1 s v mode="" tr="" prof="" tn="" dst="" rem="" mtu="" und=""
+	local -n _t=$2
+	# mode: legacy [server]/[client] sections, else <section>.mode
+	for s in server client; do
+		for v in "${!_t[@]}"; do
+			if [[ "$v" == "$s".* ]]; then
+				mode=$s
+				break 2
+			fi
+		done
+	done
+	if [[ -z "$mode" ]]; then
+		for s in ipx gre icmp ip tun transport; do
+			v=${_t[$s.mode]:-}
+			[[ "${v,,}" =~ ^(server|client)$ ]] && mode=${v,,} && break
+		done
+	fi
+	# transport: legacy <mode>.transport; spoof layout [transport] type = "tun"
+	# + [tun] encapsulation (the packet format on the wire)
+	tr=${_t[$mode.transport]:-${_t[server.transport]:-${_t[client.transport]:-}}}
+	if [[ -z "$tr" ]]; then
+		v=${_t[transport.type]:-}
+		if [[ -n "${_t[tun.encapsulation]:-}" && (-z "$v" || "${v,,}" == tun) ]]; then
+			tr=${_t[tun.encapsulation]}
+		else
+			tr=$v
+		fi
+	fi
+	tr=${tr,,}
+	prof=${_t[$tr.profile]:-}
+	# TUN device name
+	tn=${_t[tun.name]:-${_t[tun.tun_name]:-${_t[$mode.tun_name]:-${_t[server.tun_name]:-${_t[client.tun_name]:-}}}}}
+	# outer peer: <transport>.dst_ip ([ipx] dst_ip), legacy <mode>.dst_ip,
+	# legacy client remote_addr ("host:port"); never [tun] remote_addr
+	dst=${_t[$tr.dst_ip]:-${_t[ipx.dst_ip]:-${_t[$mode.dst_ip]:-${_t[server.dst_ip]:-${_t[client.dst_ip]:-}}}}}
+	rem=${_t[$mode.remote_addr]:-${_t[client.remote_addr]:-${_t[server.remote_addr]:-}}}
+	mtu=${_t[tun.mtu]:-${_t[$mode.mtu]:-${_t[server.mtu]:-${_t[client.mtu]:-}}}}
+	und=${_t[$tr.interface]:-${_t[ipx.interface]:-}}
+	[[ -n "$mode" ]] && BH["$id/mode"]=$mode
+	BH["$id/cfg/transport"]=$tr
+	BH["$id/cfg/profile"]=${prof,,}
+	BH["$id/cfg/tun_name"]=$tn
+	BH["$id/cfg/dst_ip"]=$dst
+	BH["$id/cfg/remote_addr"]=$rem
+	BH["$id/cfg/mtu"]=$mtu
+	BH["$id/cfg/underlay_if"]=$und
+	BH["$id/cfg/listen_ip"]=${_t[$tr.listen_ip]:-${_t[$mode.listen_ip]:-}}
+	BH["$id/cfg/tun_local"]=${_t[tun.local_addr]:-${_t[tun.tun_local]:-${_t[$mode.tun_local]:-}}}
+	BH["$id/cfg/tun_remote"]=${_t[tun.remote_addr]:-${_t[tun.tun_remote]:-}}
+	# the probe target: dst_ip, else the host part of a legacy remote_addr
+	v=$dst
+	if [[ -z "$v" && -n "$rem" ]]; then
+		v=${rem%:*}
+		v=${v#[}
+		v=${v%]}
+	fi
+	BH["$id/cfg/peer"]=$v
+	# keys whose generic short names would mislead (inner address, underlay)
+	[[ -n "${_t[tun.remote_addr]:-}" && -z "$rem" ]] && unset "BH[$id/cfg/remote_addr]"
+	[[ -n "$und" ]] && unset "BH[$id/cfg/interface]"
+	return 0
+}
+
+# Interfaces that can carry a tunnel (never the underlay ethernet/bridge/lo)
+bh_tunnel_kind() {
+	case "$(iface_kind "$1")" in
+	tun | none | gre | ipip | sit | ip6gre | ip6tnl) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+# Associate interfaces: exact (TUN fdinfo of MainPID) > the config's TUN
+# name > legacy name keys > unit-name hint. A name another tunnel's config
+# claims is never taken by hint; underlay NICs are never taken at all.
 bh_resolve_ifaces() {
-	local id=$1 pid=${BH[$1/pid]:-} ifs="" i k v base
+	local id=$1 pid=${BH[$1/pid]:-} ifs="" i k v base o
 	if [[ -n "$pid" && -d "/proc/$pid" ]]; then
 		ifs=$(mx_pid_tun_ifaces "$pid" | tr '\n' ' ')
 	fi
 	if [[ -z "$ifs" ]]; then
 		for k in tun_name tunnel_name tun device dev iface interface interface_name tun_dev gre_name; do
 			v=${BH[$id/cfg/$k]:-}
-			iface_exists "$v" && ifs+="$v "
+			[[ -n "$v" && "$v" != "${BH[$id/cfg/underlay_if]:-}" ]] || continue
+			[[ " $ifs " == *" $v "* ]] && continue
+			iface_exists "$v" && bh_tunnel_kind "$v" && ifs+="$v "
 		done
 	fi
-	if [[ -z "$ifs" ]]; then
+	if [[ -z "$ifs" && -z "${BH[$id/cfg/tun_name]:-}" ]]; then
 		base=${id%.service}
 		base=${base#pid:}
-		for i in /sys/class/net/*; do
-			i=${i##*/}
-			[[ "$i" == "$base" ]] && ifs+="$i "
-		done
+		if iface_exists "$base" && bh_tunnel_kind "$base"; then
+			for o in "${BH_IDS[@]}"; do
+				[[ "$o" != "$id" && "${BH[$o/cfg/tun_name]:-}" == "$base" ]] && base=""
+			done
+			[[ -n "$base" ]] && ifs="$base "
+		fi
 	fi
 	BH["$id/ifaces"]=$(trim "$ifs")
 }
@@ -1095,7 +1191,9 @@ section_kernel() {
 section_rtt_bdp() {
 	local rmem=$1 stats p50 p90 n rmem_max_v
 	have ss || return 0
-	stats=$(run_to 15 ss -tniH state established 2>/dev/null | grep -oE '\brtt:[0-9.]+' | cut -d: -f2 | head -n 5000 | sort -n |
+	# a sample of 5000 sockets, taken by awk reading to the end: `head` would
+	# close the pipe early and SIGPIPE ss/grep on a busy relay (pipefail)
+	stats=$(run_to 15 ss -tniH state established 2>/dev/null | grep -oE '\brtt:[0-9.]+' | cut -d: -f2 | awk 'NR <= 5000' | sort -n |
 		awk '{ a[NR] = $1 } END { if (NR == 0) { print "0 0 0"; exit }
 			i50 = int(NR * 0.5); if (i50 < 1) i50 = 1
 			i90 = int(NR * 0.9); if (i90 < 1) i90 = 1
@@ -1516,11 +1614,7 @@ section_pmtu() {
 	local -a targets=()
 	local id addr host t res
 	for id in "${BH_IDS[@]}"; do
-		addr=${BH[$id/cfg/remote_addr]:-}
-		[[ -n "$addr" ]] || continue
-		host=${addr%:*}
-		host=${host#[}
-		host=${host%]}
+		host=${BH[$id/cfg/peer]:-}
 		[[ "$host" =~ ^[0-9.]+$ ]] && targets+=("$host")
 	done
 	targets+=("1.1.1.1")

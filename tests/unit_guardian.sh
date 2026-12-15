@@ -155,6 +155,165 @@ no_ "ssh lost a port" gd_ssh_ok "22 2222" "22"
 no_ "ssh gone" gd_ssh_ok "22" ""
 yes_ "nothing listened before: nothing to protect" gd_ssh_ok "" ""
 
+# --- custom SSH ports (sshd_config.d drop-in, ListenAddress, sshd -T) -------
+eq "cfg: no Port line -> 22" "$(printf '#Port 22\nPermitRootLogin no\n' | gd_sshd_cfg_parse)" 22
+eq "cfg: drop-in Port 2005 (main Port commented)" "$(printf '#Port 22\nInclude /etc/ssh/sshd_config.d/*.conf\nPort 2005\n' | gd_sshd_cfg_parse)" 2005
+eq "cfg: two Port lines" "$(printf 'Port 2005\nport 22 # also\n' | gd_sshd_cfg_parse)" "22 2005"
+eq "cfg: ListenAddress with ports" "$(printf 'ListenAddress 0.0.0.0:2005\nListenAddress [::]:2006\nListenAddress 10.0.0.1\n' | gd_sshd_cfg_parse)" "2005 2006"
+eq "sshd -T output" "$(printf 'port 2005\naddressfamily any\nlistenaddress [::]:2005\nlistenaddress 0.0.0.0:2005\n' | gd_sshd_cfg_parse)" 2005
+mkdir -p "$T/ssh/sshd_config.d"
+printf '#Port 22\nInclude /etc/ssh/sshd_config.d/*.conf\n' >"$T/ssh/sshd_config"
+printf 'Port 2005\n' >"$T/ssh/sshd_config.d/10-port.conf"
+eq "files: drop-in port when sshd -T is unavailable" \
+	"$(QZOP_GD_SSHD=/nonexistent/sshd QZOP_GD_SSH_DIR=$T/ssh _gd_sshd_cfg_ports)" 2005
+cat >"$T/sshd" <<'SSHD'
+#!/usr/bin/env bash
+[ "$1" = -T ] && printf 'port 2005\nlistenaddress 0.0.0.0:2005\n'
+SSHD
+chmod +x "$T/sshd"
+eq "sshd -T preferred over the files" "$(QZOP_GD_SSHD=$T/sshd QZOP_GD_SSH_DIR=/nonexistent _gd_sshd_cfg_ports)" 2005
+# ssh.service on 2005 with ssh.socket masked: sshd owns the listener
+SS2005='LISTEN 0 128 0.0.0.0:2005 0.0.0.0:* users:(("sshd",pid=900,fd=3))
+LISTEN 0 128 [::]:2005 [::]:* users:(("sshd",pid=900,fd=4))
+LISTEN 0 4096 127.0.0.53%lo:53 0.0.0.0:* users:(("systemd-resolve",pid=500,fd=14))'
+eq "ss: custom port 2005 owned by sshd" "$(gd_ssh_parse 2005 <<<"$SS2005")" 2005
+eq "ss: owner wins even if config parsing said 22" "$(gd_ssh_parse 22 <<<"$SS2005")" 2005
+eq "ss: no owner info (container): configured 2005" "$(gd_ssh_parse 2005 <<<'LISTEN 0 128 0.0.0.0:2005 0.0.0.0:*')" 2005
+eq "ss: socket-activated custom port (ssh.socket on 2005)" "$(gd_ssh_parse 2005 <<<'LISTEN 0 4096 *:2005 *:* users:(("systemd",pid=1,fd=60))')" 2005
+no_ "dead-man: 2005 gone is a trip" gd_ssh_ok 2005 ""
+no_ "dead-man: sshd back on 22 only is still a trip (2005 lost)" gd_ssh_ok 2005 22
+
+# --- /run/qzop.lock: bounded wait, crashed holders, PID reuse, daemons ----------
+lk_wait_file() { local i; for ((i = 0; i < 50; i++)); do [[ -e "$1" ]] && return 0; sleep 0.1; done; return 1; }
+rm -f -- "$T/h1"
+(
+	qz_lock_try
+	: >"$T/h1"
+	sleep 3
+) &
+LKH=$!
+lk_wait_file "$T/h1"
+rc=0
+(QZOP_LOCK_WAIT=0 qz_lock_acquire) 2>/dev/null || rc=$?
+eq "lock busy, no wait: rc 75" "$rc" 75
+lk_msg=$( (QZOP_LOCK_WAIT=0 qz_lock_acquire) 2>&1 || true)
+yes_ "lock busy: the reason reaches stderr (exec 2>/dev/null regression)" grep -q 'another qzop instance is running' <<<"$lk_msg"
+(qz_lock_try) && r=got || r=busy
+eq "lock busy: guardian try skips" "$r" busy
+lk_t0=$SECONDS
+rc=0
+(QZOP_LOCK_WAIT=20 qz_lock_acquire) 2>/dev/null || rc=$?
+eq "manual run waits for the holder, then gets the lock" "$rc" 0
+yes_ "... within the holder's lifetime, not the full wait" test $((SECONDS - lk_t0)) -lt 15
+wait "$LKH" 2>/dev/null || true
+# a holder killed with SIGKILL: the kernel drops its flock at once
+rm -f -- "$T/h1"
+(
+	qz_lock_try
+	: >"$T/h1"
+	sleep 30
+) &
+LKH=$!
+lk_wait_file "$T/h1"
+kill -9 "$LKH" 2>/dev/null
+wait "$LKH" 2>/dev/null || true
+(qz_lock_try) && r=got || r=busy
+eq "crashed holder (SIGKILL): lock free at once" "$r" got
+# an init-script daemon forked under the lock must not inherit it
+rm -f -- "$T/h1" "$T/d.pid"
+(
+	qz_lock_try
+	# shellcheck disable=SC2016  # expanded by the inner bash
+	qz_nolock bash -c 'sleep 30 >/dev/null 2>&1 & echo $! >"$1"' _ "$T/d.pid"
+	: >"$T/h1"
+) &
+wait "$!" 2>/dev/null || true
+(qz_lock_try) && r=got || r=busy
+eq "daemon started via qz_nolock: lock released when qzop exits" "$r" got
+if [[ -s "$T/d.pid" ]]; then kill "$(cat "$T/d.pid")" 2>/dev/null || true; fi
+rm -f -- "$T/d.pid"
+(
+	qz_lock_try
+	# shellcheck disable=SC2016  # expanded by the inner bash
+	bash -c 'sleep 30 >/dev/null 2>&1 & echo $! >"$1"' _ "$T/d.pid"
+) &
+wait "$!" 2>/dev/null || true
+(qz_lock_try) && r=got || r=busy
+eq "control: a daemon that inherits the fd keeps the lock (why qz_nolock exists)" "$r" busy
+if [[ -s "$T/d.pid" ]]; then kill "$(cat "$T/d.pid")" 2>/dev/null || true; fi
+# mkdir fallback (no flock binary): stale PID, reused PID, live holder
+lk_mkdir() { # PIDFILE-CONTENT|- [AGE] -> got|busy
+	(
+		have() { [[ "$1" != flock ]] && command -v "$1" >/dev/null 2>&1; }
+		rm -rf -- "$QZOP_LOCK_FILE.d"
+		mkdir "$QZOP_LOCK_FILE.d"
+		[[ "$1" != - ]] && printf '%s\n' "$1" >"$QZOP_LOCK_FILE.d/pid"
+		[[ -n "${2:-}" ]] && touch -d "$2" "$QZOP_LOCK_FILE.d"
+		if qz_lock_try 2>/dev/null; then echo got; else echo "busy ${QZOP_LOCK_HOLDER:-}"; fi
+	)
+}
+sleep 30 &
+LKS=$!
+eq "mkdir lock: dead pid reclaimed" "$(lk_mkdir "999999999 5")" got
+eq "mkdir lock: reused pid (other start time) reclaimed" "$(lk_mkdir "$LKS 1")" got
+eq "mkdir lock: live holder respected" "$(lk_mkdir "$LKS $(_qz_pid_start "$LKS")")" "busy $LKS"
+eq "mkdir lock: legacy pid-only file, live" "$(lk_mkdir "$LKS")" "busy $LKS"
+eq "mkdir lock: just-created empty dir is busy" "$(lk_mkdir -)" "busy "
+eq "mkdir lock: empty dir older than a minute reclaimed" "$(lk_mkdir - '-5 min')" got
+kill "$LKS" 2>/dev/null || true
+wait "$LKS" 2>/dev/null || true
+rm -rf -- "$QZOP_LOCK_FILE.d"
+lk_d=$(QZOP_LOCK_HOLDER=$$ qz_lock_holder_desc)
+eq "holder description names pid + command" "${lk_d%% (*}" "pid $$"
+yes_ "holder description shows the command line" grep -q 'bash' <<<"$lk_d"
+eq "holder description, unknown" "$(QZOP_LOCK_HOLDER="" qz_lock_holder_desc)" "pid ?"
+
+# --- DNS: journal-silent light check, full verify only every N s --------------
+dz_calls=0
+(
+	QZOP_DZ_ROOT="$T/dz"
+	mkdir -p "$T/dz/etc/dnsmasq.d"
+	: >"$T/dz$DZ_F_CONF"
+	printf 'nameserver 127.0.0.1\n' >"$T/dz$DZ_RESOLV"
+	qz_svc_active() { return 0; }
+	_gd_dns_answers() { return 0; }
+	_gd_verify() { echo x >>"$T/dz/calls"; return 0; }
+	QZOP_GUARD_DNS_BENCH=999999999
+	QZOP_GUARD_DNS_VERIFY=1800
+	reset_state 5000000
+	gd_x_set dns.bench at 5000000
+	_gd_check_dns
+	echo "1:$(wc -l <"$T/dz/calls")" >"$T/dz/out"
+	GD_NOW=5000180 _gd_check_dns
+	echo "2:$(wc -l <"$T/dz/calls")" >>"$T/dz/out"
+	printf 'nameserver 1.1.1.1\n' >"$T/dz$DZ_RESOLV"
+	GD_NOW=5000360 _gd_check_dns
+	echo "3:$(wc -l <"$T/dz/calls")" >>"$T/dz/out"
+	printf 'nameserver 127.0.0.1\n' >"$T/dz$DZ_RESOLV"
+	GD_NOW=5002200 _gd_check_dns
+	echo "4:$(wc -l <"$T/dz/calls")" >>"$T/dz/out"
+	GD_STREAK[dns]=1
+	GD_NOW=5002300 _gd_check_dns
+	echo "5:$(wc -l <"$T/dz/calls")" >>"$T/dz/out"
+)
+eq "dns: first tick runs the full verify" "$(sed -n 1p "$T/dz/out")" 1:1
+eq "dns: next tick (3 min later) light check only, no SIGUSR1" "$(sed -n 2p "$T/dz/out")" 2:1
+eq "dns: resolv.conf drift seen by the light check -> full verify at once" "$(sed -n 3p "$T/dz/out")" 3:2
+eq "dns: full verify again after QZOP_GUARD_DNS_VERIFY" "$(sed -n 4p "$T/dz/out")" 4:3
+eq "dns: a drift being confirmed always re-runs the full verify" "$(sed -n 5p "$T/dz/out")" 5:4
+unset dz_calls
+
+# --- /etc/qzop/qzop.conf reaches module defaults; env wins; ints checked ------
+# shellcheck disable=SC2016  # a literal $(id): it must never run
+printf 'QZOP_GUARD_RATE=7\nQZOP_GUARD_BREAKER=2.5\nQZOP_GUARD_DNS_VERIFY=600   # comment\nEVIL=$(id)\n' >"$T/qzop.conf"
+cf_out=$(env -u QZOP_GUARD_RATE -u QZOP_GUARD_DNS_VERIFY QZOP_CONFIG="$T/qzop.conf" bash "$REPO/qzop" --guardian --help 2>&1 || true)
+yes_ "config: QZOP_GUARD_RATE from qzop.conf beats the module default" grep -q 'QZOP_GUARD_RATE=7 ' <<<"$cf_out"
+yes_ "config: trailing comment stripped (DNS_VERIFY=600)" grep -q 'QZOP_GUARD_DNS_VERIFY=600 ' <<<"$cf_out"
+yes_ "config: non-integer refused, default kept" grep -Eq 'QZOP_GUARD_BREAKER=3( |$)' <<<"$cf_out"
+yes_ "config: unknown key reported, never evaluated" grep -q 'ignoring unknown key EVIL' <<<"$cf_out"
+cf_out=$(QZOP_GUARD_RATE=2 QZOP_CONFIG="$T/qzop.conf" bash "$REPO/qzop" --guardian --help 2>&1 || true)
+yes_ "config: the environment wins over the file" grep -q 'QZOP_GUARD_RATE=2 ' <<<"$cf_out"
+
 # --- JSON audit trail ---------------------------------------------------------
 j=$(gd_json a 'x"y' b 'back\slash' c $'tab\there')
 if have python3; then

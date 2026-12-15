@@ -55,6 +55,19 @@ jobs:
       - run: sudo qzop --tune-disk --dry-run --no-color
       - run: sudo qzop --apply --dry-run --no-color
       - run: sudo QZ=/usr/local/bin/qzop tests/smoke.sh
+      - name: uninstall --purge leaves no qzop unit, command or broken DNS
+        run: |
+          sudo ./install.sh --uninstall --purge
+          test ! -e /usr/local/bin/qzop && test ! -e /opt/qzop
+          ! systemctl list-unit-files --no-legend 'qzop*' | grep -q .
+          ! systemctl --failed --no-legend | grep -q qzop
+          getent ahostsv4 github.com >/dev/null
+      - name: re-install, then plain uninstall
+        run: |
+          sudo ./install.sh --no-deps
+          sudo qzop --version
+          sudo ./install.sh --uninstall
+          test ! -e /usr/local/bin/qzop && getent ahostsv4 github.com >/dev/null
       - name: guardian trail (on failure)
         if: failure()
         run: sudo sh -c 'tail -n 60 /var/log/qzop/guardian.jsonl; tail -n 120 /var/log/qzop/guardian.log' || true
@@ -70,3 +83,4 @@ jobs:
       - run: ./install.sh
       - run: qzop --audit --quick --no-color
       - run: QZ=/usr/local/bin/qzop tests/smoke.sh
+      - run: ./install.sh --uninstall --purge && test ! -e /usr/local/bin/qzop && test ! -e /opt/qzop

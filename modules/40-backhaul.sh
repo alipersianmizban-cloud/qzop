@@ -74,14 +74,23 @@ bt_path() { printf '%s%s\n' "$QZOP_BT_ROOT" "$1"; }
 # Pure functions (tests/unit_tunnels.sh)
 # ===========================================================================
 
-# bt_transport_class TRANSPORT -> "packet OVERHEAD" | "stream -" | "datagram -" | "unknown -"
+# bt_transport_class TRANSPORT [PROFILE] -> "packet OVERHEAD" | "stream -" | "datagram -" | "unknown -"
+# PROFILE is Backhaul_Premium's [ipx] profile: the header the packets are
+# disguised as (tcp 20 B, udp/icmp 8 B, gre 4 B + key 4 B) after the outer IPv4
 # packet   : raw IP packets inside IP; their size is bounded by the path MTU
 # stream   : the tunnel rides TCP/WebSocket; TCP segments it, no fragmentation
 # datagram : UDP/QUIC/KCP transports that size their own datagrams
 bt_transport_class() {
-	case "${1,,}" in
+	local tr=${1:-} prof=${2:-}
+	case "${tr,,}" in
 	gre) echo "packet 24" ;;  # outer IPv4 20 + GRE 4
-	ipx) echo "packet 40" ;;  # outer IPv4 20 + ipx header 20
+	ipx)
+		case "${prof,,}" in
+		icmp | udp) echo "packet 28" ;; # outer IPv4 20 + ICMP/UDP 8
+		gre) echo "packet 28" ;;        # outer IPv4 20 + GRE 4 + key 4
+		*) echo "packet 40" ;;          # tcp (default): outer IPv4 20 + TCP 20
+		esac
+		;;
 	ip | ipip) echo "packet 20" ;;
 	icmp) echo "packet 28" ;; # outer IPv4 20 + ICMP 8
 	faketcp | faketcptun) echo "packet 40" ;;
@@ -434,7 +443,7 @@ _bt_plan_tunnel() {
 	BT_LIST+=("$id")
 	BT_VERD[$id]=$(m_get "backhaul/$id/verdict")
 	BT_BPS[$id]=$(m_get "backhaul/$id/iface_bps")
-	read -r cls ovh <<<"$(bt_transport_class "$tr")"
+	read -r cls ovh <<<"$(bt_transport_class "$tr" "${BH[$id/cfg/profile]:-}")"
 	BT_CLASS[$id]=$cls
 	BT_OVH[$id]=$ovh
 	BT_SEC[$id]=$mode
@@ -513,12 +522,13 @@ _bt_plan_tunnel() {
 	fi
 
 	# Gate 2: measure the path to the peer.
-	peer=${BH[$id/cfg/dst_ip]:-}
-	[[ -n "$peer" ]] || peer=${BH[$id/cfg/remote_addr]:-}
+	# the OUTER peer ([ipx] dst_ip / legacy dst_ip or remote_addr host),
+	# never the inner [tun] remote_addr (that one is routed through the tunnel)
+	peer=${BH[$id/cfg/peer]:-${BH[$id/cfg/dst_ip]:-}}
 	host=$(bt_peer_host "$peer")
 	[[ -n "$host" ]] && host=$(_bt_resolve "$host")
 	if [[ -z "$host" || "$host" == 0.0.0.0 ]]; then
-		BT_WHY[$id]="peer address unknown (no dst_ip/remote_addr): nothing to measure"
+		BT_WHY[$id]="peer address unknown (no [ipx] dst_ip / dst_ip / remote_addr): nothing to measure"
 		return 0
 	fi
 	BT_PEER[$id]=$host
@@ -821,10 +831,10 @@ _bt_print_plan() {
 		printf '  no Backhaul / Backhaul_Premium units or processes found\n'
 		return 0
 	fi
-	printf '  %s%-26s %-14s %-12s %-8s %-15s %-8s %-10s %s%s\n' "$C_BOLD" TUNNEL "MODE/TRANSP" VERDICT IFACE PEER PMTU "MTU cfg/if" "-> MTU" "$C_RESET"
+	printf '  %s%-26s %-14s %-12s %-15s %-15s %-8s %-10s %s%s\n' "$C_BOLD" TUNNEL "MODE/TRANSP" VERDICT IFACE PEER PMTU "MTU cfg/if" "-> MTU" "$C_RESET"
 	for id in "${BT_LIST[@]}"; do
 		case "${BT_ACT[$id]}" in lower | raise) c=$C_YELLOW ;; keep) c=$C_GREEN ;; *) c=$C_DIM ;; esac
-		printf '  %-26s %-14s %-12s %-8s %-15s %-8s %-10s %s%s%s\n' "${id:0:26}" \
+		printf '  %-26s %-14s %-12s %-15s %-15s %-8s %-10s %s%s%s\n' "${id:0:26}" \
 			"${BT_SEC[$id]:0:6}/${BH[$id/cfg/transport]:-?}" "${BT_VERD[$id]:-?}" "${BT_IF[$id]:--}" \
 			"${BT_PEER[$id]:--}" "${BT_PMTU[$id]:--}" "${BT_CUR[$id]:--}/${BT_IFMTU[$id]:--}" \
 			"$c" "${BT_ACT[$id]} ${BT_NEW[$id]}" "$C_RESET"

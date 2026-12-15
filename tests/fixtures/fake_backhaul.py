@@ -3,7 +3,8 @@
 #
 #   backhaul_premium -c CONFIG.toml
 #
-# Reads [server]/[client] (and [tun], which wins) keys tun_name, mtu, tun_local ("10.77.0.1/30") and
+# Reads [server]/[client] (and [tun], which wins: name, local_addr, mtu as in the
+# production spoof layout) keys tun_name, mtu, tun_local ("10.77.0.1/30") and
 # burn ("true": spin the CPU while carrying nothing = IDLE-BURNING). Creates
 # the TUN like the real binary (interface MTU = config mtu), and answers ICMP
 # echo for the far end of tun_local, so the interface's RX/TX counters move
@@ -35,7 +36,11 @@ def load(path):
         if m and sec in ("server", "client"):
             conf.setdefault(m.group(1), m.group(2).strip())
         elif m and sec == "tun":
-            tun.setdefault(m.group(1), m.group(2).strip())
+            # production spoof layout: [tun] name / local_addr
+            key = {"name": "tun_name", "local_addr": "tun_local"}.get(m.group(1), m.group(1))
+            tun.setdefault(key, m.group(2).strip())
+        elif m and sec in ("ipx", "transport") and m.group(1) == "burn":
+            conf.setdefault("burn", m.group(2).strip())
     # Backhaul_Premium spoof configs size the device in [tun]
     conf.update(tun)
     return conf

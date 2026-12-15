@@ -82,6 +82,7 @@ qz_module_register guardian 5 --guardian ready "qzop-guardian: closed-loop self-
 : "${QZOP_GUARD_DISK_PCT:=85}"       # root fs use that triggers log cleanup
 : "${QZOP_GUARD_DISK_CLEAR:=80}"     # ... and clears the pressure state
 : "${QZOP_GUARD_DNS_BENCH:=21600}"   # s between upstream re-benchmarks
+: "${QZOP_GUARD_DNS_VERIFY:=1800}"  # s between full DNS verifies (light check every tick)
 : "${QZOP_GUARD_PMTU:=1800}"         # s between PMTU re-probes
 : "${QZOP_GUARD_CONFIRM:=2}"         # consecutive STALLED ticks before a restart
 : "${QZOP_GUARD_CHECKS:=kernel,dns,tunnels,disk}"
@@ -387,11 +388,37 @@ _gd_freeze() { # KEY REASON
 # ===========================================================================
 # SSH dead-man switch
 # ===========================================================================
+# gd_sshd_cfg_parse <<< "sshd -T output" or concatenated sshd_config files
+#   -> configured SSH ports ("Port N" lines, and "ListenAddress host:N" /
+#      "[v6]:N"); 22 only when nothing sets a port
+gd_sshd_cfg_parse() {
+	awk '
+		{ sub(/#.*/, "") }
+		tolower($1) == "port" && $2 ~ /^[0-9]+$/ { p[$2] = 1; n++ }
+		tolower($1) == "listenaddress" {
+			a = $2
+			if (a ~ /^\[.*\]:[0-9]+$/ || a ~ /^[^:]+:[0-9]+$/) { sub(/.*:/, "", a); p[a] = 1; n++ }
+		}
+		END { if (!n) p[22] = 1; for (k in p) print k }' | sort -n | tr '\n' ' ' | sed 's/ $//'
+}
+
+# Effective SSH ports: `sshd -T` (the daemon's own view: drop-ins in
+# sshd_config.d, Include order, ListenAddress) and, when that is not
+# available, the config files themselves. Never a blind "22".
+: "${QZOP_GD_SSHD:=sshd}"
+: "${QZOP_GD_SSH_DIR:=/etc/ssh}"
 _gd_sshd_cfg_ports() {
-	local p
-	p=$(cat /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null |
-		awk 'tolower($1) == "port" && $2 ~ /^[0-9]+$/ { print $2 }' | sort -un | tr '\n' ' ')
-	printf '%s\n' "${p:-22}"
+	local bin out=""
+	bin=$(command -v "$QZOP_GD_SSHD" 2>/dev/null || true)
+	[[ -z "$bin" && -x /usr/sbin/sshd && "$QZOP_GD_SSHD" == sshd ]] && bin=/usr/sbin/sshd
+	if [[ -n "$bin" ]]; then
+		out=$(run_to 5 "$bin" -T 2>/dev/null || true)
+	fi
+	if [[ "$out" == *port* ]]; then
+		gd_sshd_cfg_parse <<<"$out"
+	else
+		cat -- "$QZOP_GD_SSH_DIR/sshd_config" "$QZOP_GD_SSH_DIR"/sshd_config.d/*.conf 2>/dev/null | gd_sshd_cfg_parse
+	fi
 }
 gd_ssh_ports() {
 	have "$QZOP_GD_SS" || return 0
@@ -615,6 +642,18 @@ _gd_dns_emergency() {
 	return 1
 }
 
+# Journal-silent DNS sanity for every tick (the cache already answered in
+# step 1): the system resolver must still point at it first.
+_gd_dns_light() { # -> rc 1 + the reason on stdout
+	local first
+	first=$(dz_first_ns "$(dz_path "$DZ_RESOLV")")
+	if [[ "$first" != 127.0.0.1 ]]; then
+		echo "resolv.conf first ns ${first:-none}"
+		return 1
+	fi
+	return 0
+}
+
 _gd_check_dns() {
 	if [[ ! -f "$(dz_path "$DZ_F_CONF")" ]]; then
 		gd_last dns - "not managed by qzop"
@@ -658,8 +697,19 @@ _gd_check_dns() {
 		fi
 		return 0
 	fi
-	# 3) drift of what Phase 3 set up
-	why=$(_gd_verify dns) || rc=$?
+	# 3) drift of what Phase 3 set up. The full closed-loop verify asks
+	# dnsmasq for three SIGUSR1 statistic dumps (dozens of journal lines),
+	# so a tick runs it only every QZOP_GUARD_DNS_VERIFY s, while a drift is
+	# being confirmed, or when the journal-silent light check sees a problem.
+	local vat light="" okmsg="cache answers, resolv.conf/x-ui in sync"
+	vat=$(gd_x_get dns.verify at)
+	if ((${GD_STREAK[dns]:-0} == 0 && GD_NOW - ${vat:-0} < QZOP_GUARD_DNS_VERIFY)) && light=$(_gd_dns_light); then
+		okmsg="cache answers, resolv.conf -> 127.0.0.1 (full verify every $((QZOP_GUARD_DNS_VERIFY / 60)) min)"
+	else
+		[[ -n "$light" ]] && log_debug "guardian: dns light check: $light"
+		gd_x_set dns.verify at "$GD_NOW"
+		why=$(_gd_verify dns) || rc=$?
+	fi
 	if ((rc == 1)); then
 		_gd_key_add dns
 		((${GD_STREAK[dns]:-0} == 0)) && gd_event dns detect drift "$why"
@@ -713,7 +763,7 @@ _gd_check_dns() {
 			fi
 		fi
 	fi
-	gd_last dns ok "cache answers, resolv.conf/x-ui in sync"
+	gd_last dns ok "$okmsg"
 }
 
 # One tunnel: reset-failed + restart, then prove it: active, a stable pid,
@@ -948,7 +998,11 @@ guardian_tick_main() {
 	GD_LAST=() GD_DEADMAN=0
 	if ! qz_lock_try; then
 		log_info "guardian: another qzop run holds the lock (pid ${QZOP_LOCK_HOLDER:-?}): tick skipped"
-		printf 'tick\tbusy\t%s\tskipped: lock held by pid %s\n' "$GD_NOW" "${QZOP_LOCK_HOLDER:-?}" | qz_write_file "$(gd_last_file)" 0644
+		# keep the last real results (for --status and the journal de-dup)
+		{
+			printf 'tick\tbusy\t%s\tskipped: lock held by pid %s\n' "$GD_NOW" "${QZOP_LOCK_HOLDER:-?}"
+			grep -v '^tick'$'\t' "$(gd_last_file)" 2>/dev/null || true
+		} | qz_write_file "$(gd_last_file)" 0644
 		return 0
 	fi
 	rm -f -- "$QZOP_GD_STATE_DIR/deadman"
@@ -970,6 +1024,17 @@ guardian_tick_main() {
 	# breakers) exactly as it was
 	((GD_DRY)) || gd_state_save
 	local s ck st det
+	# The journal hears about a check only when its state changed since the
+	# previous tick or is not healthy: an all-quiet tick every 3 minutes adds
+	# nothing there (last.tsv, guardian.jsonl and --status keep the detail).
+	local -A gd_prev=()
+	local lastf
+	lastf=$(gd_last_file)
+	if [[ -r "$lastf" ]]; then
+		while IFS=$'\t' read -r ck st _; do
+			[[ -n "$ck" ]] && gd_prev[$ck]=$st
+		done <"$lastf"
+	fi
 	{
 		printf 'tick\t%s\t%s\tSSH ports: %s%s\n' "$( ((GD_DEADMAN)) && echo deadman || echo ok)" "$GD_NOW" \
 			"${GD_SSH0:-none}" "$( ((GD_DRY)) && echo ' (dry-run)')"
@@ -978,7 +1043,13 @@ guardian_tick_main() {
 			printf '%s\t%s\t%s\t%s\n' "$ck" "$st" "$GD_NOW" "$det"
 		done
 	} | qz_write_file "$(gd_last_file)" 0644
-	for s in "${GD_LAST[@]}"; do log_info "guardian: ${s//$'\t'/ | }"; done
+	for s in "${GD_LAST[@]}"; do
+		IFS=$'\t' read -r ck st _ <<<"$s"
+		case "$st" in
+		ok | -) [[ "${gd_prev[$ck]:-}" == "$st" ]] && continue ;;
+		esac
+		log_info "guardian: ${s//$'\t'/ | }"
+	done
 	return 0
 }
 
@@ -1045,7 +1116,7 @@ Related:
   qzop --status    (guardian state, recent actions, frozen resources)
 Tunables (/etc/qzop/qzop.conf): QZOP_GUARD_RATE=$QZOP_GUARD_RATE QZOP_GUARD_BREAKER=$QZOP_GUARD_BREAKER
   QZOP_GUARD_BACKOFF=$QZOP_GUARD_BACKOFF QZOP_GUARD_FREEZE=$QZOP_GUARD_FREEZE QZOP_GUARD_DISK_PCT=$QZOP_GUARD_DISK_PCT
-  QZOP_GUARD_DNS_BENCH=$QZOP_GUARD_DNS_BENCH QZOP_GUARD_PMTU=$QZOP_GUARD_PMTU QZOP_GUARD_CHECKS=$QZOP_GUARD_CHECKS
+  QZOP_GUARD_DNS_BENCH=$QZOP_GUARD_DNS_BENCH QZOP_GUARD_DNS_VERIFY=$QZOP_GUARD_DNS_VERIFY QZOP_GUARD_PMTU=$QZOP_GUARD_PMTU QZOP_GUARD_CHECKS=$QZOP_GUARD_CHECKS
 EOF
 }
 

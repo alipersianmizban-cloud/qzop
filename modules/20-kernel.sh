@@ -184,7 +184,8 @@ kz_cpu_mask() {
 
 # kz_mask_norm MASK -> canonical form for comparisons ("00000000,0000000f" -> "f")
 kz_mask_norm() {
-	local m=${1,,}
+	local m=${1:-}
+	m=${m,,}
 	m=${m//,/}
 	while [[ "$m" == 0* ]]; do m=${m#0}; done
 	echo "${m:-0}"

@@ -8,7 +8,10 @@
 #   --ref REF        git branch / tag / commit to install        (default: main)
 #   --local DIR      install from a local checkout instead of downloading
 #   --no-deps        do not install missing diagnostic packages
-#   --uninstall      remove /opt/qzop and the qzop command (backups are kept)
+#   --uninstall      remove /opt/qzop, the qzop command and its timers; tuning
+#                    stays in effect (backups are kept)
+#   --purge          with --uninstall: first `qzop --rollback baseline --yes`,
+#                    i.e. undo every change qzop made, then remove it
 #
 # Environment: QZOP_REPO (owner/name), QZOP_REF, QZOP_PREFIX (default /opt/qzop),
 #              QZOP_BIN (default /usr/local/bin/qzop)
@@ -172,9 +175,46 @@ install_tree() {
 	ok "installed to $QZOP_PREFIX, command: $QZOP_BIN"
 }
 
+QZOP_LOCK_FILE=${QZOP_LOCK_FILE:-/run/qzop.lock}
+
+# Wait (bounded) for a running qzop, e.g. a qzop-guardian tick mid-remediation:
+# stopping it half way would leave a transaction without its verify/rollback.
+take_lock() {
+	have flock || return 0
+	# (braces: a bare `exec ... 2>/dev/null` would silence stderr for good)
+	{ exec 9<>"$QZOP_LOCK_FILE"; } 2>/dev/null || return 0
+	if ! flock -n 9; then
+		info "waiting for the running qzop (pid $(head -n1 "$QZOP_LOCK_FILE" 2>/dev/null || echo ?)) to finish ..."
+		flock -w 300 9 || fail "qzop is still running after 5 minutes (lock $QZOP_LOCK_FILE): try again later"
+	fi
+}
+
+# Does 127.0.0.1 answer DNS? (bash /dev/udp cannot read replies portably)
+local_dns_ok() {
+	if have dig; then
+		dig +time=2 +tries=1 +short @127.0.0.1 cloudflare.com A 2>/dev/null | grep -qE '^[0-9.]+$'
+	elif have getent; then
+		timeout 5 getent ahostsv4 cloudflare.com >/dev/null 2>&1
+	else
+		return 0
+	fi
+}
+
 uninstall() {
+	local purge=$1
+	if ((purge)); then
+		if [[ -x "$QZOP_BIN" ]]; then
+			info "purge: undoing every qzop change (qzop --rollback baseline --yes)"
+			if ! "$QZOP_BIN" --rollback baseline --yes; then
+				fail "purge: the rollback to the baseline failed: nothing was removed (fix it, or run --uninstall without --purge)"
+			fi
+		else
+			warn "purge: no qzop command at $QZOP_BIN: nothing to roll back with"
+		fi
+	fi
+	take_lock
 	# The timers run the qzop command: they go with it. Tuning files stay
-	# (undo them first with `qzop --rollback <baseline>` if wanted).
+	# (undo them with --purge, or `qzop --rollback baseline` beforehand).
 	local u removed=0
 	for u in qzop-guardian.timer qzop-guardian.service qzop-logrotate.timer qzop-logrotate.service; do
 		[[ -f "/etc/systemd/system/$u" ]] || continue
@@ -186,11 +226,21 @@ uninstall() {
 	((removed)) && ok "qzop-guardian / qzop-logrotate timers removed"
 	[[ -L "$QZOP_BIN" ]] && rm -f -- "$QZOP_BIN"
 	[[ -d "$QZOP_PREFIX" ]] && rm -rf -- "$QZOP_PREFIX"
+	[[ -d "$QZOP_PREFIX.prev" ]] && rm -rf -- "$QZOP_PREFIX.prev"
+	# Never leave the host without DNS: the dnsmasq cache qzop set up keeps
+	# running on its own, but say so if resolv.conf points at a dead 127.0.0.1.
+	local ns
+	ns=$(awk '$1 == "nameserver" { print $2; exit }' /etc/resolv.conf 2>/dev/null || true)
+	if [[ "$ns" == 127.0.0.1 ]] && ! local_dns_ok; then
+		warn "/etc/resolv.conf points at 127.0.0.1 but nothing answers there: restore it from a snapshot"
+		warn "  (ls /var/backups/qzop; the files are under <id>/files/etc/resolv.conf) or start dnsmasq"
+	fi
 	ok "qzop removed. Snapshots kept in /var/backups/qzop, logs in /var/log/qzop (delete manually if unwanted)."
+	((purge)) || info "tuning (sysctl, dnsmasq, drop-ins) stays in effect; --uninstall --purge undoes it first"
 }
 
 main() {
-	local local_dir="" deps=1 action=install
+	local local_dir="" deps=1 action=install purge=0
 	while (($#)); do
 		case "$1" in
 		--ref)
@@ -203,8 +253,9 @@ main() {
 			;;
 		--no-deps) deps=0 ;;
 		--uninstall) action=uninstall ;;
+		--purge) purge=1 ;;
 		-h | --help)
-			sed -n '2,17p' "${BASH_SOURCE[0]:-/dev/null}" 2>/dev/null || true
+			sed -n '2,20p' "${BASH_SOURCE[0]:-/dev/null}" 2>/dev/null || true
 			return 0
 			;;
 		*) fail "unknown option: $1" ;;
@@ -213,13 +264,14 @@ main() {
 	done
 
 	[[ "${EUID:-$(id -u)}" -eq 0 ]] || fail "run as root (e.g. curl ... | sudo bash)"
-	if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 3))); then
-		fail "bash >= 4.3 required"
+	if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4))); then
+		fail "bash >= 4.4 required"
 	fi
 	if [[ "$action" == uninstall ]]; then
-		uninstall
+		uninstall "$purge"
 		return 0
 	fi
+	((purge)) && fail "--purge goes with --uninstall"
 	if [[ -r /etc/os-release ]]; then
 		# shellcheck disable=SC1091
 		. /etc/os-release

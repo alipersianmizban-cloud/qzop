@@ -62,7 +62,8 @@ dk_journal_target() { # ROOT_BYTES -> SystemMaxUse
 
 # journald size "50M" / "1.5G" / "100MiB" / "4096" -> bytes (K/M/G/T = 1024^n)
 dk_bytes() {
-	local s=${1^^}
+	local s=${1:-}
+	s=${s^^}
 	s=${s%IB}
 	s=${s%B}
 	awk -v s="$s" 'BEGIN {

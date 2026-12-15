@@ -270,6 +270,115 @@ _bt_patch_mtu bh.service 2>/dev/null
 eq "apply: [tun] mtu written" "$(bt_toml_get "$T/prem.toml" tun mtu)" 1420
 eq "apply: [tun] edit is one line" "$(bt_diff_lines "$T/prem.orig" "$T/prem.toml")" 1
 
+# --- production Backhaul_Premium spoof layout ([transport] + [tun] + [ipx]) -----------
+prod_toml() { # FILE MODE TUN_NAME LOCAL REMOTE LISTEN DST PROFILE
+	cat >"$1" <<EOF
+[transport]
+type = "tun"
+heartbeat_interval = 10
+heartbeat_timeout = 25
+
+[tun]
+encapsulation = "ipx"
+name = "$3"        # dynamic tunnel interface name
+local_addr = "$4"
+remote_addr = "$5"
+health_port = 1234
+mtu = 1320
+
+[ipx]
+mode = "$2"            # "server" on Iran, "client" on Kharej
+profile = "$8"
+listen_ip = "$6"
+dst_ip = "$7"
+interface = "ens161"
+EOF
+}
+prod_toml "$T/spoof-backhaul-iran.toml" server backhaulye 10.10.1.1/24 10.10.1.2/24 31.14.116.58 204.168.244.134 tcp
+prod_toml "$T/spoof-backhaul-iran2.toml" server backhauldah 10.10.2.1/24 10.10.2.2/24 31.14.116.58 198.51.100.20 icmp
+prod_toml "$T/spoof-backhaul-kharej.toml" client backhaulye 10.10.1.2/24 10.10.1.1/24 204.168.244.134 31.14.116.58 tcp
+# a standard Backhaul v0.7.2 wss tunnel on the same relay
+printf '[server]\nbind_addr = "0.0.0.0:443"\ntransport = "wss"\ntoken = "s3cret"\nports = [\n "8443=8443",\n]\n' >"$T/backhaul-wss.toml"
+printf '[client]\nremote_addr = "203.0.113.50:443"\ntransport = "wss"\n' >"$T/backhaul-wss-client.toml"
+
+# fake /sys/class/net: three TUNs, the underlay NIC, a stray TUN named like a unit
+SN=$T/sysnet
+for i in backhaul backhaulye backhauldah; do mkdir -p "$SN/$i" && : >"$SN/$i/tun_flags" && echo 65534 >"$SN/$i/type"; done
+mkdir -p "$SN/ens161" && echo 1 >"$SN/ens161/type"
+QZOP_SYS_NET=$SN
+BH=() BH_IDS=(backhaul.service backhaulyota.service backhaul-wss.service kharej.service legacy.service)
+BH[backhaul.service/config]=$T/spoof-backhaul-iran2.toml     # tun.name = backhauldah
+BH[backhaulyota.service/config]=$T/spoof-backhaul-iran.toml  # tun.name = backhaulye
+BH[backhaul-wss.service/config]=$T/backhaul-wss.toml
+BH[kharej.service/config]=$T/spoof-backhaul-kharej.toml
+BH[legacy.service/config]=$T/backhaul-wss-client.toml
+for id in "${BH_IDS[@]}"; do bh_parse_config "$id"; done
+for id in "${BH_IDS[@]}"; do bh_resolve_ifaces "$id"; done
+eq "prod iran: mode from [ipx] mode" "${BH[backhaulyota.service/mode]}" server
+eq "prod kharej: mode client" "${BH[kharej.service/mode]}" client
+eq "prod: transport = [tun] encapsulation" "${BH[backhaulyota.service/cfg/transport]}" ipx
+eq "prod: profile from [ipx]" "${BH[backhaulyota.service/cfg/profile]}/${BH[backhaul.service/cfg/profile]}" tcp/icmp
+eq "prod: tun name from [tun] name" "${BH[backhaulyota.service/cfg/tun_name]}" backhaulye
+eq "prod: outer peer = [ipx] dst_ip" "${BH[backhaulyota.service/cfg/peer]}" 204.168.244.134
+eq "prod: dst_ip canonical" "${BH[backhaulyota.service/cfg/dst_ip]}" 204.168.244.134
+eq "prod: inner [tun] remote_addr is NOT the peer" "${BH[backhaulyota.service/cfg/remote_addr]:-}" ""
+eq "prod: inner addresses kept apart" "${BH[backhaulyota.service/cfg/tun_local]} ${BH[backhaulyota.service/cfg/tun_remote]}" "10.10.1.1/24 10.10.1.2/24"
+eq "prod: underlay nic recorded, never an interface key" "${BH[backhaulyota.service/cfg/underlay_if]}|${BH[backhaulyota.service/cfg/interface]:-}" "ens161|"
+eq "prod: mtu from [tun]" "${BH[backhaulyota.service/cfg/mtu]}" 1320
+eq "multi-tunnel: backhaulyota.service -> backhaulye" "${BH[backhaulyota.service/ifaces]}" backhaulye
+eq "multi-tunnel: backhaul.service -> backhauldah (config wins over its name)" "${BH[backhaul.service/ifaces]}" backhauldah
+eq "multi-tunnel: kharej -> backhaulye" "${BH[kharej.service/ifaces]}" backhaulye
+eq "multi-tunnel: wss tunnel gets no TUN" "${BH[backhaul-wss.service/ifaces]}" ""
+eq "wss v0.7.2: mode/transport" "${BH[backhaul-wss.service/mode]}/${BH[backhaul-wss.service/cfg/transport]}" server/wss
+eq "wss v0.7.2 client: peer from remote_addr host" "${BH[legacy.service/cfg/peer]}" 203.0.113.50
+eq "wss: token masked" "${BH[backhaul-wss.service/cfg/token]}" "(set, masked)"
+# the unit-name hint never takes a TUN another config names
+BH=() BH_IDS=(backhaul.service other.service)
+BH[backhaul.service/config]=$T/backhaul-wss.toml
+printf '[transport]\ntype = "tun"\n[tun]\nencapsulation = "ipx"\nname = "backhaul"\nmtu = 1320\n[ipx]\nmode = "server"\ndst_ip = "192.0.2.9"\n' >"$T/claims-backhaul.toml"
+BH[other.service/config]=$T/claims-backhaul.toml
+for id in "${BH_IDS[@]}"; do bh_parse_config "$id"; done
+for id in "${BH_IDS[@]}"; do bh_resolve_ifaces "$id"; done
+eq "hint refused: 'backhaul' belongs to other.service's config" "${BH[backhaul.service/ifaces]}" ""
+eq "claimed by its config" "${BH[other.service/ifaces]}" backhaul
+BH=() BH_IDS=(backhaul.service)
+BH[backhaul.service/config]=$T/backhaul-wss.toml
+bh_parse_config backhaul.service
+bh_resolve_ifaces backhaul.service
+eq "unclaimed TUN named like the unit: hint used" "${BH[backhaul.service/ifaces]}" backhaul
+BH=() BH_IDS=(x.service)
+printf '[client]\ntransport = "ipx"\ninterface = "ens161"\n' >"$T/bad-iface.toml"
+BH[x.service/config]=$T/bad-iface.toml
+bh_parse_config x.service
+bh_resolve_ifaces x.service
+eq "an ethernet NIC is never a tunnel interface" "${BH[x.service/ifaces]}" ""
+QZOP_SYS_NET=/sys/class/net
+eq "ipx profile tcp: 40 B" "$(bt_transport_class ipx tcp)" "packet 40"
+eq "ipx profile icmp: 28 B" "$(bt_transport_class ipx icmp)" "packet 28"
+eq "ipx profile gre: 28 B" "$(bt_transport_class ipx GRE)" "packet 28"
+eq "prod: [tun] mtu section for mode server" "$(bt_mtu_section "$T/spoof-backhaul-iran.toml" server 1320)" "tun 1320"
+# full plan on the production layout (probes stubbed): parse -> plan -> one-line edit
+reset_bh
+BH[bh.service/config]=$T/spoof-backhaul-iran.toml
+bh_parse_config bh.service
+BH[bh.service/ifaces]=backhaulye
+FAKE_PMTU=1500
+_bt_plan_tunnel bh.service
+eq "prod plan: PMTU 1500, ipx/tcp 40 + margin 40 -> 1420 in [tun]" "${BT_MSEC[bh.service]} ${BT_ACT[bh.service]} ${BT_NEW[bh.service]}" "tun raise 1420"
+eq "prod plan: measured the outer peer" "${BT_PEER[bh.service]}" 204.168.244.134
+cp "$T/spoof-backhaul-iran.toml" "$T/prod.orig"
+BT_CFGR[bh.service]=$T/spoof-backhaul-iran.toml
+_bt_patch_mtu bh.service 2>/dev/null
+eq "prod apply: exactly one line changed" "$(bt_diff_lines "$T/prod.orig" "$T/spoof-backhaul-iran.toml")" 1
+eq "prod apply: [tun] mtu = 1420" "$(bt_toml_get "$T/spoof-backhaul-iran.toml" tun mtu)" 1420
+eq "prod apply: comments kept" "$(grep -c '# dynamic tunnel interface name' "$T/spoof-backhaul-iran.toml")" 1
+reset_bh
+BH[bh.service/config]=$T/spoof-backhaul-iran2.toml
+bh_parse_config bh.service
+BH[bh.service/ifaces]=backhauldah
+_bt_plan_tunnel bh.service
+eq "prod plan: icmp profile -> 1500 - 28 - 40 = 1432" "${BT_ACT[bh.service]} ${BT_NEW[bh.service]}" "raise 1432"
+
 # --- fatal journal lines vs routine reconnect noise ------------------------------------
 eq "journal: clean restart" "$(printf 'starting\nclient: dial tcp 1.2.3.4:3080: connect: connection refused, retrying\ntunnel established\n' | bt_fatal_count)" 0
 eq "journal: panic counted" "$(printf 'panic: runtime error: index out of range\ngoroutine 1 [running]\n' | bt_fatal_count)" 1

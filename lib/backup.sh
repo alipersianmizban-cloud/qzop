@@ -584,7 +584,7 @@ backup_list() {
 	printf '\n%slatest = newest non-"pre-rollback" snapshot; undo = newest pre-rollback snapshot%s\n' "$C_DIM" "$C_RESET"
 }
 
-# bk_resolve latest|undo|<id>|<unique prefix>  -> id
+# bk_resolve latest|undo|baseline|<id>|<unique prefix>  -> id
 bk_resolve() {
 	local spec=${1:-latest} id reason
 	local -a ids=() matches=()
@@ -602,6 +602,17 @@ bk_resolve() {
 			fi
 		done
 		die "no snapshot matches '$spec'"
+		;;
+	baseline)
+		# the oldest surviving --apply baseline: the host before qzop changed
+		# it, with every module's files (an --audit --baseline may lack some)
+		for id in "${ids[@]}"; do
+			if [[ "$(bk_meta "$id" REASON 2>/dev/null || true)" == baseline:apply ]]; then
+				printf '%s\n' "$id"
+				return 0
+			fi
+		done
+		die "no baseline snapshot (qzop --apply records one)"
 		;;
 	esac
 	for id in "${ids[@]}"; do
@@ -1036,11 +1047,12 @@ _rb_svc_active() { has_systemd && run_to 10 systemctl is-active --quiet "$1" 2>/
 
 rollback_usage() {
 	cat <<EOF
-Usage: qzop --rollback [latest|undo|SNAPSHOT_ID|PREFIX] [--dry-run] [--diff] [--yes]
+Usage: qzop --rollback [latest|undo|baseline|SNAPSHOT_ID|PREFIX] [--dry-run] [--diff] [--yes]
                         [--no-restart] [--include-db]
 
   latest        newest snapshot that is not a pre-rollback safety snapshot (default)
   undo          newest pre-rollback snapshot (reverts the last rollback)
+  baseline      oldest --apply baseline: everything qzop tuned, undone
   --dry-run     show the plan only, change nothing
   --diff        with --dry-run: show unified diffs of text files
   --yes         do not ask for confirmation

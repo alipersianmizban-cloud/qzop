@@ -119,7 +119,11 @@ qz_enable_file_log() {
 # ---------------------------------------------------------------------------
 # Never `source`d: only KEY=VALUE lines for whitelisted keys are accepted, and
 # a variable already set in the environment always wins over the file.
-_QZ_CONFIG_KEYS=" QZOP_ROLE QZOP_BACKUP_KEEP QZOP_BASELINE_KEEP QZOP_DNS_TEST_DOMAIN QZOP_LIVE_BPS QZOP_IDLE_BURN_CPU QZOP_REPO QZOP_UPDATE_REF QZOP_TXQUEUELEN QZOP_GUARD_INTERVAL QZOP_GUARD_RATE QZOP_GUARD_BREAKER QZOP_GUARD_BACKOFF QZOP_GUARD_BACKOFF_MAX QZOP_GUARD_FREEZE QZOP_GUARD_DISK_PCT QZOP_GUARD_DISK_CLEAR QZOP_GUARD_DNS_BENCH QZOP_GUARD_PMTU QZOP_GUARD_CONFIRM QZOP_GUARD_CHECKS "
+_QZ_CONFIG_KEYS=" QZOP_ROLE QZOP_BACKUP_KEEP QZOP_BASELINE_KEEP QZOP_DNS_TEST_DOMAIN QZOP_LIVE_BPS QZOP_IDLE_BURN_CPU QZOP_REPO QZOP_UPDATE_REF QZOP_TXQUEUELEN QZOP_GUARD_INTERVAL QZOP_GUARD_RATE QZOP_GUARD_BREAKER QZOP_GUARD_BACKOFF QZOP_GUARD_BACKOFF_MAX QZOP_GUARD_FREEZE QZOP_GUARD_DISK_PCT QZOP_GUARD_DISK_CLEAR QZOP_GUARD_DNS_BENCH QZOP_GUARD_DNS_VERIFY QZOP_GUARD_PMTU QZOP_GUARD_CONFIRM QZOP_GUARD_CHECKS QZOP_LOCK_WAIT "
+
+# keys used in shell arithmetic: anything but digits is refused (`1.5` would
+# abort a run under set -e, a name would silently evaluate to 0)
+_QZ_CONFIG_INTS=" QZOP_BACKUP_KEEP QZOP_BASELINE_KEEP QZOP_LIVE_BPS QZOP_TXQUEUELEN QZOP_GUARD_INTERVAL QZOP_GUARD_RATE QZOP_GUARD_BREAKER QZOP_GUARD_BACKOFF QZOP_GUARD_BACKOFF_MAX QZOP_GUARD_FREEZE QZOP_GUARD_DISK_PCT QZOP_GUARD_DISK_CLEAR QZOP_GUARD_DNS_BENCH QZOP_GUARD_DNS_VERIFY QZOP_GUARD_PMTU QZOP_GUARD_CONFIRM QZOP_LOCK_WAIT "
 
 qz_load_config() {
 	local f=${1:-$QZOP_CONFIG} line key val
@@ -142,6 +146,10 @@ qz_load_config() {
 			log_warn "$f: ignoring $key (unsafe characters)"
 			continue
 		}
+		if [[ "$_QZ_CONFIG_INTS" == *" $key "* ]] && ! [[ "$val" =~ ^[0-9]+$ ]]; then
+			log_warn "$f: ignoring $key='$val' (a whole number is expected)"
+			continue
+		fi
 		[[ -n "${!key+x}" ]] && continue
 		printf -v "$key" '%s' "$val"
 	done <"$f"
@@ -304,8 +312,8 @@ json_escape() {
 # Preconditions
 # ---------------------------------------------------------------------------
 require_bash() {
-	if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 3))); then
-		printf 'qzop requires bash >= 4.3 (found %s)\n' "$BASH_VERSION" >&2
+	if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4))); then
+		printf 'qzop requires bash >= 4.4 (found %s)\n' "$BASH_VERSION" >&2
 		exit 1
 	fi
 }
@@ -384,10 +392,12 @@ qz_svc() {
 	[[ "$unit" == *.service ]] || return 1
 	case "$act" in enable | disable) return 0 ;; esac
 	local rc=0
+	# an init script forks the daemon from us: it must not inherit (and keep
+	# holding) the qzop lock fd after this run ends
 	if have service; then
-		run_to 90 service "$name" "$act" >/dev/null 2>&1 || rc=$?
+		qz_nolock run_to 90 service "$name" "$act" >/dev/null 2>&1 || rc=$?
 	elif [[ -x "/etc/init.d/$name" ]]; then
-		run_to 90 "/etc/init.d/$name" "$act" >/dev/null 2>&1 || rc=$?
+		qz_nolock run_to 90 "/etc/init.d/$name" "$act" >/dev/null 2>&1 || rc=$?
 	else
 		return 1
 	fi
@@ -439,8 +449,46 @@ qz_confirm() {
 QZOP_LOCK_FD=""
 _QZOP_LOCK_DIR=""
 
+# A manual run (--apply, --rollback, a module) that finds the lock held waits
+# up to QZOP_LOCK_WAIT seconds (default 120: a qzop-guardian tick is usually
+# over in well under a minute) before giving up with rc 75. The guardian
+# itself never waits (qz_lock_try): it skips its tick instead, so the two can
+# never deadlock, and a crashed holder never blocks anyone (flock is released
+# by the kernel when its process dies; the mkdir fallback checks the PID).
+: "${QZOP_LOCK_WAIT:=120}"
 qz_lock_acquire() {
-	qz_lock_try || die "another qzop instance is running (lock: $QZOP_LOCK_FILE, pid: ${QZOP_LOCK_HOLDER:-?})" 75
+	qz_lock_try && return 0
+	local w=$QZOP_LOCK_WAIT i
+	is_uint "$w" || w=0
+	if ((w > 0)); then
+		log_info "waiting up to ${w}s for $(qz_lock_holder_desc) to finish ..."
+		for ((i = 0; i < w; i++)); do
+			sleep 1
+			qz_lock_try && return 0
+		done
+	fi
+	die "another qzop instance is running (lock: $QZOP_LOCK_FILE, $(qz_lock_holder_desc))" 75
+}
+
+# "pid N (its command line)" for the current lock holder, from QZOP_LOCK_HOLDER
+qz_lock_holder_desc() {
+	local p=${QZOP_LOCK_HOLDER:-} cmd=""
+	if ! is_uint "$p"; then
+		echo "pid ?"
+		return 0
+	fi
+	[[ -r /proc/$p/cmdline ]] && cmd=$(tr '\0' ' ' </proc/"$p"/cmdline 2>/dev/null | cut -c1-80 || true)
+	echo "pid $p${cmd:+ (${cmd% })}"
+}
+
+# Process start time (clock ticks since boot): a PID plus its start time
+# names one process even after the PID number is reused.
+_qz_pid_start() {
+	local st
+	st=$(sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null || true)
+	[[ -n "$st" ]] || return 1
+	# fields after "comm)": state is 1st, starttime is the 20th
+	awk '{ print $20 }' <<<"$st"
 }
 
 # qz_lock_try: like qz_lock_acquire, but rc 1 (holder pid in QZOP_LOCK_HOLDER)
@@ -458,37 +506,64 @@ qz_lock_try() {
 		exec {QZOP_LOCK_FD}<>"$lock" || die "cannot open lock file $lock"
 		if ! flock -n "$QZOP_LOCK_FD"; then
 			QZOP_LOCK_HOLDER=$(read_first_line "$lock" 2>/dev/null || true)
-			exec {QZOP_LOCK_FD}>&- 2>/dev/null || true
+			{ exec {QZOP_LOCK_FD}>&-; } 2>/dev/null || true
 			QZOP_LOCK_FD=""
 			return 1
 		fi
 		printf '%s\n' "$$" >"$lock" 2>/dev/null || true
 	else
 		# Fallback: atomic mkdir lock with stale-PID detection.
-		local dir="${lock}.d" holder=""
+		# A holder is stale when its PID is gone, or the PID now belongs to
+		# another process (different start time: the number was reused).
+		local dir="${lock}.d" holder="" hstart="" now=""
 		if ! mkdir "$dir" 2>/dev/null; then
-			holder=$(read_first_line "$dir/pid" 2>/dev/null || true)
-			if [[ -n "$holder" ]] && ! kill -0 "$holder" 2>/dev/null; then
-				log_warn "removing stale lock left by pid $holder"
+			read -r holder hstart <"$dir/pid" 2>/dev/null || true
+			is_uint "$holder" && now=$(_qz_pid_start "$holder" || true)
+			if [[ -z "$holder" && -d "$dir" ]]; then
+				# just created by a racing process that has not written its
+				# pid yet: treat as held (a crash in that window leaves a
+				# dir older than a minute, which is reclaimed below)
+				if [[ -n "$(find "$dir" -maxdepth 0 -mmin +1 2>/dev/null)" ]]; then
+					log_warn "removing a stale, empty lock $dir"
+					rm -rf -- "$dir"
+					mkdir "$dir" 2>/dev/null || return 1
+				else
+					return 1
+				fi
+			elif [[ -z "$now" || (-n "$hstart" && "$now" != "$hstart") ]]; then
+				log_warn "removing stale lock left by pid $holder (no longer running)"
 				rm -rf -- "$dir"
-				mkdir "$dir" || die "cannot create lock $dir"
+				mkdir "$dir" 2>/dev/null || return 1
 			else
 				QZOP_LOCK_HOLDER=$holder
 				return 1
 			fi
 		fi
 		_QZOP_LOCK_DIR=$dir
-		printf '%s\n' "$$" >"$_QZOP_LOCK_DIR/pid"
+		printf '%s %s\n' "$$" "$(_qz_pid_start "$$" || true)" >"$_QZOP_LOCK_DIR/pid"
 	fi
 	qz_on_exit qz_lock_release
 	log_debug "lock acquired ($lock)"
 	return 0
 }
 
+# qz_nolock CMD...: run CMD without the lock fd, for anything that may leave
+# a long-lived process behind (a daemon would otherwise hold the lock forever)
+qz_nolock() {
+	if [[ -n "$QZOP_LOCK_FD" ]]; then
+		(
+			exec {QZOP_LOCK_FD}>&-
+			"$@"
+		)
+	else
+		"$@"
+	fi
+}
+
 qz_lock_release() {
 	if [[ -n "$QZOP_LOCK_FD" ]]; then
 		flock -u "$QZOP_LOCK_FD" 2>/dev/null || true
-		exec {QZOP_LOCK_FD}>&- 2>/dev/null || true
+		{ exec {QZOP_LOCK_FD}>&-; } 2>/dev/null || true
 		QZOP_LOCK_FD=""
 	fi
 	if [[ -n "$_QZOP_LOCK_DIR" && -d "$_QZOP_LOCK_DIR" ]]; then
