@@ -24,6 +24,17 @@ ok() {
 }
 bad() {
 	printf 'FAIL %s\n' "$*" >&2
+	if [[ -s "$T0.out" ]]; then
+		printf -- '--- last qzop output ---\n' >&2
+		tail -n 40 "$T0.out" >&2
+	fi
+	if command -v pgrep >/dev/null; then
+		printf -- '--- dnsmasq processes ---\n' >&2
+		pgrep -a dnsmasq >&2 || true
+	fi
+	if [[ -d /run/systemd/system ]]; then
+		journalctl -u dnsmasq -n 20 --no-pager >&2 2>/dev/null || true
+	fi
 	exit 1
 }
 

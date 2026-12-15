@@ -1275,6 +1275,20 @@ _dz_apply_xui() {
 
 _dz_cfg_state() { run_to 10 python3 -I -c "$(_dz_py_cfgcheck)" "$1" 2>/dev/null || echo "unreadable - -"; }
 
+# Why dnsmasq would not start: the last journal lines, the port-53 owners
+_dz_start_diag() {
+	local l
+	if has_systemd; then
+		while IFS= read -r l; do
+			[[ -n "$l" ]] && log_error "  dnsmasq: $l"
+		done < <(run_to 10 journalctl -u dnsmasq -n 6 -o cat --no-pager 2>/dev/null || true)
+	elif [[ -f "$DZ_F_LOG" ]]; then
+		while IFS= read -r l; do log_error "  $l"; done < <(tail -n 4 "$DZ_F_LOG")
+	fi
+	log_error "  port 53 now: $(_dz_port53 | tr '\t\n' ': ' || true)"
+	return 0
+}
+
 dns_apply() {
 	((DZ_PLANNED)) || dns_plan "$@" || true
 	[[ -z "$DZ_SKIP_ALL" ]] || return 0
@@ -1298,12 +1312,14 @@ dns_apply() {
 	if ! qz_svc_active dnsmasq; then
 		qz_svc start dnsmasq || {
 			log_error "dnsmasq failed to start (resolv.conf untouched)"
+			_dz_start_diag
 			return 1
 		}
 		log_ok "dnsmasq started"
 	elif ((conf_changed)) || ((${#DZ_CONFLICTS[@]})) || ((DZ_INCLUDE)); then
 		qz_svc restart dnsmasq || {
 			log_error "dnsmasq failed to restart (resolv.conf untouched)"
+			_dz_start_diag
 			return 1
 		}
 		log_ok "dnsmasq restarted with the new configuration"
