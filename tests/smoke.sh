@@ -470,7 +470,10 @@ EOF
 	must "tunnels re-run is idempotent" grep -q 'nothing to change' "$T0.out"
 
 	# the peer's path shrinks to 1400: mtu must come down to 1400 - 40
+	# both ends: a veth accepts a few bytes over its MTU on receive (VLAN
+	# slack), so clamping only the peer would measure 1404
 	ip netns exec qzpeer ip link set qzv1 mtu 1400
+	ip link set qzv0 mtu 1400
 	"$QZ" --tune-tunnels --yes >"$T0.out" 2>&1 || bad "tunnels lower failed: $(grep -E 'FAIL|ERROR' "$T0.out" | head -8)"
 	must "PMTU 1400 measured -> mtu lowered to 1360" bash -c "grep -qx 'mtu = 1360  # hand-sized' $BHD/live.toml && [ \"\$(cat /sys/class/net/qzbh0/mtu)\" == 1360 ]"
 	must "PMTU < 1500: TCP MSS clamp suggested, never applied" bash -c "grep -q 'clamp-mss-to-pmtu' '$T0.out' && ! iptables-save -t mangle 2>/dev/null | grep -q TCPMSS"

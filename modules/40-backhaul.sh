@@ -1059,8 +1059,12 @@ backhaul_verify() {
 					_bt_vrow "  $ifc TCP MSS clamp" "-" "none" INFO "suggested (see --dry-run), not applied"
 				fi
 			fi
-		elif [[ -n "$want" ]]; then
+		elif [[ -n "$want" && "$ia" == active ]]; then
 			_bt_vrow "  interface" "${st_if[$u]:--}" "missing" FAIL "the tunnel interface is gone"
+		elif [[ -n "$want" ]]; then
+			# a stopped/disabled unit has no TUN/GRE device; whether it SHOULD be
+			# running is judged by the unit row above
+			_bt_vrow "  interface" "${st_if[$u]:--}" "none" INFO "unit not running"
 		fi
 		# --- open files ------------------------------------------------------
 		if [[ "$u" == *.service ]]; then
