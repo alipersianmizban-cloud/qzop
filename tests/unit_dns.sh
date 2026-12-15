@@ -187,6 +187,15 @@ so=$(dz_select 0 "10.0.0.2" <<<"$syn")
 eq "hysteresis tolerates one lost packet" "$(awk -F'\t' '$1 == "mode" { print $2 }' <<<"$so")" keep
 so=$(dz_select 0 "9.9.9.10 1.1.1.1" <<<"$syn")
 eq "hysteresis: much slower current set is replaced" "$(awk -F'\t' '$1 == "mode" { print $2 }' <<<"$so")" public
+# CI regression: best 7.3 ms, current worst 23.0 ms (3-sample noise) -> keep
+syn3=$(
+	row 168.63.129.16 current 5 0 7.3 7.3 4.1 -
+	row 8.8.8.8 public 5 0 23.0 23.0 9.0 -
+	row 1.0.0.1 public 5 0 13.3 13.3 1.6 -
+	row 8.8.4.4 public 5 0 10.3 10.3 1.6 -
+)
+so=$(dz_select 0 "168.63.129.16 8.8.8.8 1.0.0.1" <<<"$syn3")
+eq "hysteresis: 16 ms of benchmark noise does not flap upstreams" "$(awk -F'\t' '$1 == "mode" { print $2 }' <<<"$so")" keep
 so=$(dz_select 0 "1.1.1.1 7.7.7.7" <<<"$syn")
 eq "hysteresis: unmeasured member -> re-pick" "$(awk -F'\t' '$1 == "mode" { print $2 }' <<<"$so")" public
 syn2=$(

@@ -471,7 +471,9 @@ dz_select() {
 		best = med[cand[1]]
 		lim = best * 3; if (lim < best + 50) lim = best + 50
 		# hysteresis: keep the current qzop upstreams while they stay healthy
-		# and are not clearly slower than the best candidate (idempotent re-runs)
+		# and are not clearly slower than the best candidate (idempotent re-runs).
+		# The band is wide on purpose: a 3-query median jitters by 10+ ms, and
+		# upstream speed only matters on a cache miss.
 		ne = split(existing, ex, " ")
 		keep = (ne > 0)
 		worst = 0
@@ -480,7 +482,7 @@ dz_select() {
 			if (!i || !nearly(i)) { keep = 0; break }
 			if (med[i] > worst) worst = med[i]
 		}
-		if (keep && (worst <= best * 1.5 || worst - best <= 15)) {
+		if (keep && (worst <= best * 2 || worst - best <= 30)) {
 			for (k = 1; k <= ne; k++) printf "pick\t%s\n", ex[k]
 			print "mode\tkeep"
 			printf "why\tcurrent upstreams still healthy (worst median %.1f ms vs best %.1f ms)\n", worst, best

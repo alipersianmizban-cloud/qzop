@@ -39,6 +39,7 @@ jobs:
   smoke-ubuntu:
     needs: lint
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-22.04, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
