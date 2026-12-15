@@ -16,7 +16,12 @@ SYSCTL_PATH=/proc/sys/net/ipv4/tcp_fin_timeout
 QZFILE=/etc/sysctl.d/99-qzop-smoke.conf
 pass=0
 T0=$(mktemp /tmp/qzop-smoke.XXXXXX)
-trap 'rm -f -- "$T0" "$T0.out" "$T0.sysctl" "$T0.rc" "$T0.bad"' EXIT
+cleanup() {
+	rm -f -- "$T0" "$T0.out" "$T0.sysctl" "$T0.rc" "$T0.bad" "$T0.ping"
+	[[ "$(type -t bh_teardown)" == function ]] && bh_teardown
+	return 0
+}
+trap cleanup EXIT
 
 ok() {
 	pass=$((pass + 1))
@@ -34,6 +39,7 @@ bad() {
 	fi
 	if [[ -d /run/systemd/system ]]; then
 		journalctl -u dnsmasq -n 20 --no-pager >&2 2>/dev/null || true
+		journalctl -u 'backhaul-qz*' -n 20 --no-pager >&2 2>/dev/null || true
 	fi
 	exit 1
 }
@@ -81,7 +87,7 @@ fi
 "$QZ" --rollback undo --yes >/dev/null 2>&1 || bad "undo failed"
 [[ -f "$QZFILE" ]] && ok "undo re-applied the changes"
 
-"$QZ" --rollback "$snap" --yes >/dev/null 2>&1 || bad "second rollback failed"
+"$QZ" --rollback "$snap" --yes >"$T0.out" 2>&1 || bad "second rollback failed"
 [[ ! -e "$QZFILE" ]] && ok "rolled back again"
 "$QZ" --rollback "$snap" --yes 2>&1 | grep -q 'nothing to roll back' && ok "rollback is idempotent"
 
@@ -285,6 +291,203 @@ PY
 	must "rollback: names resolve" resolves
 	if ((fake_xui)); then rm -rf /etc/x-ui; fi
 	rm -f "$T0.rc" "$T0.bad"
+fi
+
+# ---------------------------------------------------------------------------
+# Phase 4a: disk guardian (journald cap, logrotate, apt cache, swapfile)
+# ---------------------------------------------------------------------------
+LRF=/etc/logrotate.d/qzop
+JRF=/etc/systemd/journald.conf.d/99-qzop-journal.conf
+SWF=/swapfile.qzop
+fsum() { sha256sum /etc/fstab 2>/dev/null | awk '{print $1}'; }
+swap_on() { awk -v f="$SWF" '$1 == f { x = 1 } END { exit !x }' /proc/swaps; }
+# a swapfile is only exercised where one is possible and harmless
+can_swap() {
+	local fs free p=/qzop-swapprobe.tmp
+	fs=$(findmnt -n -o FSTYPE / 2>/dev/null || true)
+	free=$(df -P -B1 / | awk 'NR == 2 { print $4 }')
+	[[ "$fs" == ext4 || "$fs" == xfs ]] && ((free > 6 * 1073741824)) && [[ ! -e "$SWF" ]] || return 1
+	dd if=/dev/zero of="$p" bs=1M count=16 status=none 2>/dev/null && chmod 600 "$p" && mkswap "$p" >/dev/null 2>&1 &&
+		swapon "$p" 2>/dev/null && swapoff "$p" && rm -f "$p" && return 0
+	rm -f "$p"
+	return 1
+}
+if [[ -e "$LRF" || -e "$JRF" ]]; then
+	printf 'SKIP Phase 4 disk smoke: qzop disk files already present (tuned host)\n'
+else
+	denv=(QZOP_DK_SWAP_KB=0)
+	if can_swap; then
+		# pretend to be a 1 GiB VM so the swap path runs for real
+		denv+=(QZOP_DK_VIRT=kvm QZOP_DK_MEM_KB=1000000)
+		with_swap=1
+	else
+		with_swap=0
+		printf 'INFO swapfile path not exercised here (container or no swapon)\n'
+	fi
+	f0=$(fsum)
+	sw0=$(cat /proc/sys/vm/swappiness)
+	touch "$T0"
+	env "${denv[@]}" "$QZ" --tune-disk --dry-run >"$T0.out" 2>&1 || bad "disk dry-run failed"
+	must "disk --dry-run plans and writes nothing" bash -c "grep -q 'Phase 4 disk plan' '$T0.out' && [ -z \"\$(find /etc -newer '$T0' -name '*qzop*' 2>/dev/null)\" ] && [ ! -e $SWF ]"
+	rc=0
+	env "${denv[@]}" QZOP_TEST_FAIL_VERIFY=1 "$QZ" --tune-disk --yes >"$T0.out" 2>&1 || rc=$?
+	must "disk: simulated verify failure -> non-zero" [ "$rc" -ne 0 ]
+	must "disk auto-rollback: no logrotate/journald file left" bash -c "[ ! -e $LRF ] && [ ! -e $JRF ]"
+	must "disk auto-rollback: swapfile off and gone" bash -c "! awk '\$1 == \"$SWF\"' /proc/swaps | grep -q . && [ ! -e $SWF ]"
+	must "disk auto-rollback: fstab byte-identical" [ "$(fsum)" == "$f0" ]
+	must "disk auto-rollback: swappiness back to $sw0" [ "$(cat /proc/sys/vm/swappiness)" == "$sw0" ]
+	env "${denv[@]}" "$QZ" --tune-disk --yes >"$T0.out" 2>&1 || bad "disk apply failed: $(grep -E 'FAIL|ERROR' "$T0.out" | head -8)"
+	snapd=$(grep -o 'qzop --rollback [0-9-]*' "$T0.out" | tail -n1 | awk '{print $3}')
+	must "disk apply + closed-loop verify" grep -q 'disk verify: journald, logrotate and swap in effect' "$T0.out"
+	if command -v logrotate >/dev/null; then
+		must "logrotate accepts /etc/logrotate.d/qzop" bash -c "logrotate -d $LRF >/dev/null 2>&1"
+		must "logrotate: copytruncate for xray-safe rotation" grep -q copytruncate "$LRF"
+	fi
+	if [[ -d /run/systemd/system ]]; then
+		must "journald cap written" grep -Eq '^SystemMaxUse=(50|100)M$' "$JRF"
+		must "journald cap loaded (verify row)" grep -Eq 'journald cap .*OK' "$T0.out"
+	fi
+	if ((with_swap)); then
+		must "swapfile active" swap_on
+		must "swapfile mode 0600" [ "$(stat -c %a "$SWF")" == 600 ]
+		must "fstab line tagged qzop-managed" grep -qx "$SWF none swap sw 0 0 # qzop-managed" /etc/fstab
+		must "vm.swappiness = 10" [ "$(cat /proc/sys/vm/swappiness)" == 10 ]
+	fi
+	env "${denv[@]}" "$QZ" --tune-disk --verify >"$T0.out" 2>&1 || bad "standalone disk verify failed: $(grep FAIL "$T0.out" | head -5)"
+	ok "standalone --tune-disk --verify"
+	env "${denv[@]}" "$QZ" --tune-disk --yes >"$T0.out" 2>&1 || bad "disk re-run failed"
+	must "disk re-run is idempotent" grep -q 'nothing to change' "$T0.out"
+	"$QZ" --rollback "$snapd" --yes >"$T0.out" 2>&1 || bad "disk rollback failed: $(tail -8 "$T0.out")"
+	must "disk rollback: files removed" bash -c "[ ! -e $LRF ] && [ ! -e $JRF ] && [ ! -e /etc/sysctl.d/99-qzop-disk.conf ]"
+	must "disk rollback: swap off, file gone" bash -c "! awk '\$1 == \"$SWF\"' /proc/swaps | grep -q . && [ ! -e $SWF ]"
+	must "disk rollback: fstab byte-identical" [ "$(fsum)" == "$f0" ]
+	must "disk rollback: swappiness $sw0" [ "$(cat /proc/sys/vm/swappiness)" == "$sw0" ]
+fi
+
+# ---------------------------------------------------------------------------
+# Phase 4b: tunnel optimizer against fake Backhaul_Premium TUN tunnels
+# (a real TUN per unit, a peer in a network namespace behind a veth, live
+# ICMP traffic through the tunnel; needs systemd, /dev/net/tun and netns)
+# ---------------------------------------------------------------------------
+BHD=/etc/qzop-smoke-bh
+BHL=/usr/local/lib/qzop-smoke
+BHU=/etc/systemd/system
+bh_teardown() {
+	[[ -d "$BHD" ]] || return 0
+	rm -f "$T0.ping"
+	systemctl disable --now backhaul-qzlive.service backhaul-qzidle.service >/dev/null 2>&1 || true
+	rm -rf "$BHU"/backhaul-qzlive.service* "$BHU"/backhaul-qzidle.service* "$BHD" "$BHL" /etc/qzop/99-qzop-tunnels.tsv
+	systemctl daemon-reload || true
+	ip link del qzv0 2>/dev/null || true
+	ip netns del qzpeer 2>/dev/null || true
+	return 0
+}
+tun_mtu() { cat "/sys/class/net/$1/mtu" 2>/dev/null || echo none; }
+wait_mtu() { # IFACE WANT
+	local _
+	for _ in $(seq 1 20); do
+		[[ "$(tun_mtu "$1")" == "$2" ]] && return 0
+		sleep 0.5
+	done
+	return 1
+}
+tsum() { sha256sum "$BHD/live.toml" | awk '{print $1}'; }
+can_tunnel() {
+	[[ -d /run/systemd/system && -c /dev/net/tun ]] && command -v python3 >/dev/null || return 1
+	ip netns add qzprobe 2>/dev/null && ip netns del qzprobe
+}
+if ! can_tunnel; then
+	printf 'SKIP Phase 4 tunnel smoke: needs systemd, /dev/net/tun and network namespaces\n'
+	"$QZ" --tune-tunnels --dry-run >"$T0.out" 2>&1 || bad "tunnels dry-run failed: $(tail -5 "$T0.out")"
+	ok "tunnels --dry-run (no fake tunnels here)"
+elif systemctl list-unit-files 'backhaul*' --no-legend 2>/dev/null | grep -qv 'backhaul-qz'; then
+	printf 'SKIP Phase 4 tunnel smoke: real backhaul units on this host\n'
+else
+	ip netns add qzpeer
+	ip link add qzv0 type veth peer name qzv1
+	ip link set qzv1 netns qzpeer
+	ip addr add 10.99.0.1/24 dev qzv0
+	ip link set qzv0 up
+	ip netns exec qzpeer ip addr add 10.99.0.2/24 dev qzv1
+	ip netns exec qzpeer ip link set qzv1 up
+	mkdir -p "$BHD" "$BHL"
+	cp "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/fixtures/fake_backhaul.py" "$BHL/backhaul_premium.py"
+	cat >"$BHD/live.toml" <<'EOF'
+# fake Backhaul_Premium exit (qzop smoke test)
+[client]
+remote_addr = "10.99.0.2:3080"
+transport = "ipx"
+token = "smoke-s3cr#t"   # must survive the edit
+#spoof_dst_ip = "198.51.100.9"
+dst_ip = "10.99.0.2"
+mtu = 1320  # hand-sized
+tun_name = "qzbh0"
+tun_local = "10.77.0.1/30"
+EOF
+	sed -e 's/qzbh0/qzbh1/; s/10.77.0.1/10.77.1.1/; s/^mtu = 1320.*/mtu = 1400/' "$BHD/live.toml" >"$BHD/idle.toml"
+	printf 'burn = "true"\n' >>"$BHD/idle.toml"
+	for n in live idle; do
+		printf '[Unit]\nDescription=qzop smoke fake tunnel %s\n[Service]\nExecStart=/usr/bin/python3 %s/backhaul_premium.py -c %s/%s.toml\nRestart=on-failure\n[Install]\nWantedBy=multi-user.target\n' \
+			"$n" "$BHL" "$BHD" "$n" >"$BHU/backhaul-qz$n.service"
+	done
+	systemctl daemon-reload
+	systemctl enable --now backhaul-qzlive.service backhaul-qzidle.service >/dev/null 2>&1
+	wait_mtu qzbh0 1320 || bad "fake tunnel did not come up"
+	# live traffic through the tunnel, for the whole test
+	: >"$T0.ping"
+	(while [[ -e "$T0.ping" ]]; do ping -q -c 20 -i 0.05 -s 1000 -W 1 10.77.0.2 >/dev/null 2>&1 || sleep 0.2; done) &
+	ping_loop=$!
+	sleep 2
+	t0=$(tsum)
+
+	touch "$T0"
+	"$QZ" --tune-tunnels --dry-run >"$T0.out" 2>&1 || bad "tunnels dry-run failed"
+	must "dry-run: PMTU 1500 measured, ipx mtu 1320 -> 1460 planned" grep -Eq 'backhaul-qzlive.*LIVE.*1500.*raise 1460' "$T0.out"
+	must "dry-run: idle spinner reported IDLE-BURNING, not disabled" grep -q 'backhaul-qzidle.service is IDLE-BURNING' "$T0.out"
+	must "dry-run: TOML untouched" [ "$(tsum)" == "$t0" ]
+	must "dry-run: MSS clamp suggested, not applied" bash -c "grep -q 'clamp-mss-to-pmtu' '$T0.out' && ! iptables-save -t mangle 2>/dev/null | grep -q TCPMSS"
+
+	rc=0
+	QZOP_TEST_FAIL_VERIFY=1 "$QZ" --tune-tunnels --yes >"$T0.out" 2>&1 || rc=$?
+	must "tunnels: simulated verify failure -> non-zero" [ "$rc" -ne 0 ]
+	must "tunnels auto-rollback: TOML byte-identical" [ "$(tsum)" == "$t0" ]
+	must "tunnels auto-rollback: qzbh0 back on mtu 1320" wait_mtu qzbh0 1320
+	must "tunnels auto-rollback: drop-ins removed" bash -c "[ -z \"\$(find $BHU -path '*backhaul-qz*.service.d/99-qzop.conf')\" ]"
+	must "tunnels auto-rollback: unit active" systemctl is-active --quiet backhaul-qzlive.service
+
+	"$QZ" --tune-tunnels --yes --clean-idle-tunnels >"$T0.out" 2>&1 || bad "tunnels apply failed: $(grep -E 'FAIL|ERROR' "$T0.out" | head -8)"
+	snapt=$(grep -o 'qzop --rollback [0-9-]*' "$T0.out" | tail -n1 | awk '{print $3}')
+	must "tunnels apply + closed-loop verify" grep -q 'tunnel verify: units, interfaces, mtu and limits in effect' "$T0.out"
+	must "restart gate saw traffic flow again" grep -q 'traffic flowing' "$T0.out"
+	must "TOML: mtu = 1460, comment kept" grep -qx 'mtu = 1460  # hand-sized' "$BHD/live.toml"
+	must "TOML: token and commented keys untouched" bash -c "grep -qx 'token = \"smoke-s3cr#t\"   # must survive the edit' $BHD/live.toml && grep -qx '#spoof_dst_ip = \"198.51.100.9\"' $BHD/live.toml"
+	must "TOML: exactly one line changed" [ "$(diff <(sed 's/^mtu = 1460/mtu = 1320/' "$BHD/live.toml") <(cat "$BHD/live.toml") | grep -c '^[<>]')" == 2 ]
+	must "qzbh0 UP with mtu 1460" wait_mtu qzbh0 1460
+	must "LimitNOFILE drop-in loaded" [ "$(systemctl show -p LimitNOFILE --value backhaul-qzlive.service)" == 1048576 ]
+	must "IDLE-BURNING tunnel disabled with consent flag" bash -c "! systemctl is-active --quiet backhaul-qzidle.service && ! systemctl is-enabled --quiet backhaul-qzidle.service"
+	"$QZ" --tune-tunnels --verify >"$T0.out" 2>&1 || bad "standalone tunnels verify failed: $(grep FAIL "$T0.out" | head -5)"
+	ok "standalone --tune-tunnels --verify"
+	"$QZ" --tune-tunnels --yes >"$T0.out" 2>&1 || bad "tunnels re-run failed"
+	must "tunnels re-run is idempotent" grep -q 'nothing to change' "$T0.out"
+
+	# the peer's path shrinks to 1400: mtu must come down to 1400 - 40
+	ip netns exec qzpeer ip link set qzv1 mtu 1400
+	"$QZ" --tune-tunnels --yes >"$T0.out" 2>&1 || bad "tunnels lower failed: $(grep -E 'FAIL|ERROR' "$T0.out" | head -8)"
+	must "PMTU 1400 measured -> mtu lowered to 1360" bash -c "grep -qx 'mtu = 1360  # hand-sized' $BHD/live.toml && [ \"\$(cat /sys/class/net/qzbh0/mtu)\" == 1360 ]"
+	sed -i 's/^mtu = 1360/mtu = 1300/' "$BHD/live.toml"
+	rc=0
+	"$QZ" --tune-tunnels --verify >"$T0.out" 2>&1 || rc=$?
+	must "drift detected (mtu edited behind qzop's back)" [ "$rc" -eq 1 ]
+	sed -i 's/^mtu = 1300/mtu = 1360/' "$BHD/live.toml"
+
+	"$QZ" --rollback "$snapt" --yes >"$T0.out" 2>&1 || bad "tunnels rollback failed: $(tail -8 "$T0.out")"
+	must "rollback: TOML byte-identical to the original" [ "$(tsum)" == "$t0" ]
+	must "rollback: qzbh0 back on mtu 1320" wait_mtu qzbh0 1320
+	must "rollback: idle tunnel enabled and running again" bash -c "systemctl is-active --quiet backhaul-qzidle.service && systemctl is-enabled --quiet backhaul-qzidle.service"
+	must "rollback: no drop-ins / state left" bash -c "[ -z \"\$(find $BHU -path '*backhaul-qz*.service.d/99-qzop.conf')\" ] && [ ! -e /etc/qzop/99-qzop-tunnels.tsv ]"
+	rm -f "$T0.ping"
+	wait "$ping_loop" 2>/dev/null || true
+	bh_teardown
 fi
 
 printf '\nall %d checks passed\n' "$pass"

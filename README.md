@@ -8,12 +8,15 @@ qzop never applies static templates. Every finding and (from Phase 2 on) every
 change is derived from live measurements taken on the server itself. Every
 state-changing action is snapshotted first and can be rolled back.
 
-> **Status: Phase 3.** Phase 1 delivered the deep read-only profiler, live
+> **Status: Phase 4.** Phase 1 delivered the deep read-only profiler, live
 > status, atomic snapshots and rollback. Phase 2 added the adaptive kernel /
 > socket / conntrack / limits / NIC+TUN tuner (`--tune-kernel`) and an atomic
-> self-updater (`--update`). Phase 3 adds a measured local DNS cache with a
-> transactional 3x-ui sync (`--tune-dns`). Phases 4–5 are registered as hooks
-> but are not active yet.
+> self-updater (`--update`). Phase 3 added a measured local DNS cache with a
+> transactional 3x-ui sync (`--tune-dns`). Phase 4 adds the Backhaul tunnel
+> optimizer (`--tune-tunnels`: measured PMTU → `mtu`, health-gated one-at-a-time
+> restarts) and the disk guardian (`--tune-disk`: journald cap, logrotate, apt
+> cache, swapfile on small VMs). Phase 5 (`qzop-guardian`, `--audit --compare`,
+> status dashboard) is next.
 
 ## Install
 
@@ -78,6 +81,10 @@ keys are accepted, with safe characters only, and environment variables win:
 | `sudo qzop --tune-dns --dry-run` | Phase 3: resolver benchmark + poisoning probe + the exact plan; changes nothing |
 | `sudo qzop --tune-dns` | dnsmasq cache + resolv.conf + x-ui.db, closed-loop verify, auto-rollback (x-ui.db included) |
 | `sudo qzop --tune-dns --verify` | Cache MISS→HIT, SIGUSR1 stats, resolv.conf, x-ui `config.json`; Before/After table (rc 1 = drift) |
+| `sudo qzop --tune-tunnels --dry-run` | Phase 4: DF-ping PMTU per tunnel peer, mtu plan, IDLE-BURNING check; changes nothing |
+| `sudo qzop --tune-tunnels` | mtu + LimitNOFILE drop-ins, one-at-a-time health-gated restarts, verify, auto-rollback |
+| `sudo qzop --tune-tunnels --clean-idle-tunnels` | Also `disable --now` tunnels confirmed IDLE-BURNING (never without this flag or a per-tunnel "y") |
+| `sudo qzop --tune-disk --dry-run` / `--tune-disk` / `--verify` | Phase 4: journald cap, `/etc/logrotate.d/qzop`, apt cache, swapfile on small VMs |
 | `sudo qzop --update` | Atomic self-update (see above) |
 | `sudo qzop --doctor` | Dependency / environment check |
 | `--role iran\|kharej` | Global: override the role heuristic (e.g. x-ui on an Iran relay) |
@@ -181,7 +188,11 @@ Files it may create (all contain `qzop`, so rollback removes exactly these):
 | RAM, dnsmasq version | `cache-size` 10000 (≤ 2 GiB or dnsmasq < 2.80) / 25000, `min-cache-ttl=60`, `neg-ttl=60`, `dns-forward-max=1024`, `no-resolv` |
 | port 53 owners, dnsmasq configs | binds `127.0.0.1` only (`bind-interfaces`; never an open resolver). Another resolver on 127.0.0.1/0.0.0.0:53, or a dnsmasq that also serves LAN/DHCP, means no change (`--takeover` overrides the latter). Overriding `cache-size`/`server=` lines in `/etc/dnsmasq.conf` are commented out, and `conf-dir` is added only when the distro does not already load `/etc/dnsmasq.d` |
 | resolv.conf type (file, resolved/resolvconf/NM symlink, container bind mount), systemd-resolved, NetworkManager, dhclient | `nameserver 127.0.0.1` + the fastest upstream as fallback (search/options kept, `rotate` dropped). The resolved stub is turned off (`DNSStubListener=no`, `DNS=127.0.0.1`), NM gets `rc-manager=unmanaged`, dhclient a no-op `make_resolv_conf` |
-| x-ui.db `xrayTemplateConfig`, IPv6 egress, role, domain-based routing rules | `dns.servers` = `127.0.0.1:53` first (split-DNS rules with `domains`/`expectIPs` and FakeDNS kept after it; `hosts` and every other key untouched), `queryStrategy`, `disableCache:false`; `direct`/freedom outbounds get the same `domainStrategy` when unset or `AsIs`. The strategy is `UseIP` with working IPv6 egress, else `UseIPv4` (`--query-strategy` overrides). An Iran relay's x-ui.db is not touched unless it routes by domain or `--force-xui-dns` is given |
+| x-ui.db `xrayTemplateConfig`, IPv6 egress, role, domain-based routing rules | `dns.servers` = `127.0.0.1:53` first, then the fastest **clean** measured upstream as a plain fallback so xray still resolves while dnsmasq restarts (kept while it stays picked: no x-ui restart when the benchmark order moves; `--no-xui-fallback` disables it). Split-DNS rules with `domains`/`expectIPs` and FakeDNS kept after it; `hosts` and every other key untouched), `queryStrategy`, `disableCache:false`; `direct`/freedom outbounds get the same `domainStrategy` when unset or `AsIs`. The strategy is `UseIP` with working IPv6 egress, else `UseIPv4` (`--query-strategy` overrides). An Iran relay's x-ui.db is not touched unless it routes by domain or `--force-xui-dns` is given |
+
+When the selected upstream set changes, dnsmasq is **restarted** (not reloaded):
+the cache is flushed, so no answer from a resolver qzop stopped trusting is
+served for the rest of its TTL.
 
 Order of operations (no DNS gap): dnsmasq is installed (the package's own
 auto-start is suppressed), configured, `dnsmasq --test`ed and started, and must
@@ -210,6 +221,45 @@ Files it may create: `/etc/dnsmasq.d/99-qzop-dns.conf`,
 `/etc/dhcp/dhclient-enter-hooks.d/99-qzop-dns`. Edited (snapshotted):
 `/etc/resolv.conf`, `/etc/dnsmasq.conf`, `/etc/x-ui/x-ui.db`.
 
+## Phase 4a: Backhaul tunnel optimizer (`--tune-tunnels`)
+
+| Evidence | Decision |
+|---|---|
+| transport of every backhaul / backhaul_premium unit (TOML parsed with comments stripped: `#spoof_dst_ip` etc. are ignored) | only raw-packet transports get an `mtu` (`ipx` 40 B, `gre` 24 B, `ip` 20 B overhead). `tcp/ws/wss/*mux` ride TCP (no fragmentation of tunnel packets); `udp/kcp/quic` size their own datagrams: left alone, with the reason |
+| DF-ping path MTU to `dst_ip` / `remote_addr` (2 probes per size, binary search, then confirmed: N fits and N+1 does not) | `mtu = PMTU − overhead` (`--mtu-margin` subtracts more). **Lowered** when `mtu + overhead > PMTU` (silent fragmentation/drops); **raised** only for a gain of at least 20 B. ICMP filtered → `PMTU = blocked`, **no change**; an unreproducible measurement → no change; below 1280 → no change, path anomaly reported |
+| config `mtu` vs the live TUN/GRE MTU | an edit is made only if this build demonstrably maps `mtu` to the interface (equal before), the tunnel runs under systemd, its config is not shared, and the peer is not routed through the tunnel itself |
+| unit `LimitNOFILE`, process limits | `99-qzop.conf` drop-in `LimitNOFILE=1048576` on every `backhaul*` unit (same content as Phase 2, never a restart: `daemon-reload` + live `prlimit`) |
+| 2 s audit verdict + a 5 s confirmation sample (no traffic, CPU ≥ `QZOP_IDLE_BURN_CPU` % or RSS ≥ 200 MiB) | **IDLE-BURNING**: listed; disabled (`disable --now`) only with `--clean-idle-tunnels` or a per-tunnel "y" on a terminal. `--yes` never implies it |
+| PMTU < 1500 on a packet tunnel, `iptables-save`/`nft` | a `TCPMSS --clamp-mss-to-pmtu` rule is **suggested** when none exists; qzop never edits firewall rules |
+
+The TOML edit changes exactly one line (checked before the atomic same-directory
+rename); comments, tokens, spacing, CRLF and a missing final newline are kept.
+Tunnels are restarted **one at a time**, idle ones first and the busiest LIVE
+tunnel last. Each restart is gated: unit active with a new PID, interface UP
+with the new MTU (its previous `txqueuelen` restored), and for a LIVE tunnel RX
+**and** TX counters moving again within 20 s. A failed gate restores that TOML
+from the snapshot and restarts the unit immediately; then the runner's full
+rollback runs. `--verify` checks units, interfaces (UP, MTU, txqueuelen),
+the mtu qzop set (drift = FAIL), traffic, `LimitNOFILE` (loaded and live) and
+units qzop disabled; state lives in `/etc/qzop/99-qzop-tunnels.tsv`.
+
+## Phase 4b: disk guardian (`--tune-disk`)
+
+| Evidence | Decision |
+|---|---|
+| root filesystem size, admin's `SystemMaxUse`, journal storage | `/etc/systemd/journald.conf.d/99-qzop-journal.conf`: `SystemMaxUse` 50M (≤ 12 GiB) or 100M, `MaxRetentionSec=7day` (`RuntimeMaxUse` too when the journal is volatile). A smaller admin cap is kept. journald restarted, journal rotated and vacuumed to the cap |
+| xray `log.access`/`log.error` from the live `config.json`, `dnsmasq.qzop.log`, `/var/log/qzop`, every other logrotate file, log directory permissions | `/etc/logrotate.d/qzop`: `copytruncate` (xray keeps its open fd), `compress`, `maxsize` (20M ×2 on small disks, 50M ×3), `missingok`; paths another file already rotates are skipped (no duplicate-entry errors); `su` where the directory is group/world-writable. Checked with `logrotate -d`; logs already over `maxsize` are rotated once |
+| `/var/cache/apt` | `apt-get clean` from 20 MiB (lock held → skipped, not an error). Nothing under user, panel or x-ui data is touched |
+| virtualization, RAM, swap, free space, root filesystem | `/swapfile.qzop` (1 GiB, `0600`, written with `dd`, `mkswap`, `swapon`) + one `/etc/fstab` line tagged `# qzop-managed` + `vm.swappiness = 10` (`/etc/sysctl.d/99-qzop-disk.conf`) only on a VM/bare metal with ≤ 2 GiB RAM, no swap and ≥ 4 GiB free on ext4/xfs. Never in LXC/Docker/OpenVZ; btrfs/zfs/overlay skipped |
+
+`--verify` prints a Before/After table: free space, journald's own reported
+`max` and the journal usage, `logrotate -d` of qzop's file and of the whole
+configuration (duplicates), the logrotate schedule, log sizes vs `maxsize`,
+the apt cache, swap active + fstab line + live `swappiness`. Rollback swaps the
+file off before deleting it and restores `fstab` byte for byte; the swapfile
+itself is recorded by existence only (never copied into a snapshot).
+Rotated/vacuumed logs and the apt cache cannot be restored, by design.
+
 ## Snapshots and rollback
 
 ```
@@ -222,7 +272,8 @@ Files it may create: `/etc/dnsmasq.d/99-qzop-dns.conf`,
 ├── files/<abs path>  copies (owner, mode, mtime, symlinks preserved)
 ├── sysctl/runtime.conf
 ├── state/netdev.tsv  txqueuelen, root qdisc (mq children too), RPS masks per interface
-└── state/services.txt active/enabled state of related units (dnsmasq is returned to it)
+├── state/services.txt active/enabled state of related units (dnsmasq is returned to it)
+└── state/units.txt   units a module may stop/disable (e.g. an IDLE-BURNING tunnel)
 ```
 
 Captured: `/etc/sysctl.conf` + `sysctl.d`, live sysctl values (net, vm, fs),
@@ -266,8 +317,11 @@ check). New files a module creates must contain `qzop` in their name.
 shellcheck -x -s bash qzop install.sh lib/*.sh modules/*.sh tests/*.sh
 sudo tests/unit_kernel.sh  # pure calculations, boot-order simulation, mocked /proc/sys, udev text
 tests/unit_dns.sh          # fake resolvers (Iran poisoning, SERVFAIL, dead), selection, dnsmasq stats, mocked x-ui.db
+tests/unit_tunnels.sh      # PMTU search vs a scripted ping, mtu math, TOML patching, planning gates, IDLE-BURNING
+tests/unit_disk.sh         # journald cap, swap decision table, logrotate coverage, rendered stanzas (logrotate -d)
 sudo tests/test_update.sh  # updater: staging, corrupt/truncated archives, revert (QZOP_TEST_NETWORK=1 for GitHub)
-sudo tests/smoke.sh        # test VM / CI only: really applies and rolls back Phases 2 and 3
+sudo tests/smoke.sh        # test VM / CI only: really applies and rolls back Phases 2-4
+                           # (fake TUN tunnels + a veth peer in a netns for --tune-tunnels)
 ```
 
 Requires bash ≥ 4.3 and Ubuntu 18.04+ or Debian 10+ (`--tune-dns` also needs

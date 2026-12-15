@@ -244,8 +244,8 @@ toml_flatten() {
 		if ($0 ~ /\]/) { inarr = 0; print arrkey "_count=" cnt }
 		next
 	}
-	/^[ \t]*\[[^\]]+\][ \t]*$/ {
-		sec = $0; gsub(/[ \t\[\]]/, "", sec); next
+	/^[ \t]*\[[^\]]+\][ \t\r]*(#.*)?$/ {
+		sec = $0; sub(/^[ \t]*\[/, "", sec); sub(/\].*$/, "", sec); gsub(/[ \t]/, "", sec); next
 	}
 	/=/ {
 		i = index($0, "=")
@@ -703,9 +703,9 @@ section_hardware() {
 	fi
 	rpt_kv "CPU (${W_ELAPSED}s window)" "us ${W_CPU_US}%  sy ${W_CPU_SY}%  wa ${W_CPU_WA}%  si ${W_CPU_SI}%  st ${W_CPU_ST}%  id ${W_CPU_ID}%" "$st"
 	if fcmp "$W_CPU_WA" ">" 20; then
-		finding compute 4 WARN "High iowait ${W_CPU_WA}%" "Check disk-heavy logging (xray access log, journald) - Phase 5" "5"
+		finding compute 4 WARN "High iowait ${W_CPU_WA}%" "Check disk-heavy logging (xray access log, journald) - qzop --tune-disk" "4"
 	elif fcmp "$W_CPU_WA" ">" 10; then
-		finding compute 2 INFO "Elevated iowait ${W_CPU_WA}%" "Check log volume - Phase 5" "5"
+		finding compute 2 INFO "Elevated iowait ${W_CPU_WA}%" "Check log volume - qzop --tune-disk" "4"
 	fi
 	if fcmp "$W_CPU_SY" ">" 40; then
 		rpt_note "High sy% usually means packet copying / syscalls (TUN tunnels, many small writes)."
@@ -786,7 +786,7 @@ section_memory() {
 	if ((stotal == 0)); then
 		if ((total < 2 * 1024 * 1024)); then
 			st=WARN
-			finding compute 2 WARN "No swap on a <2 GiB host" "A small swapfile/zram prevents OOM-kills of tunnels during spikes - Phase 5" "5"
+			finding compute 2 WARN "No swap on a <2 GiB host" "A small swapfile/zram prevents OOM-kills of tunnels during spikes - qzop --tune-disk" "4"
 		else
 			st=INFO
 		fi
@@ -822,10 +822,10 @@ section_disk() {
 	m_set disk/root_inode_pct "$ipct"
 	if ((pct >= 90)); then
 		st=CRIT
-		finding disk 10 CRIT "Root filesystem ${pct}% full" "Free space now: journald vacuum / log cleanup - Phase 5" "5"
+		finding disk 10 CRIT "Root filesystem ${pct}% full" "Free space now: journald vacuum / log cleanup - qzop --tune-disk" "4"
 	elif ((pct >= 80)); then
 		st=WARN
-		finding disk 5 WARN "Root filesystem ${pct}% full" "Cap journald and rotate logs - Phase 5" "5"
+		finding disk 5 WARN "Root filesystem ${pct}% full" "Cap journald and rotate logs - qzop --tune-disk" "4"
 	fi
 	rpt_kv "/ usage" "${pct}% of $(human_bytes "${size:-0}") ($(human_bytes "${avail:-0}") free)" "$st"
 	st=OK
@@ -855,7 +855,7 @@ section_disk() {
 	st=OK
 	if ((jbytes > 1073741824)) || { ((size > 0)) && ((jbytes * 10 > size)); }; then
 		st=WARN
-		finding disk 3 WARN "journald uses $(human_bytes "$jbytes")" "Set SystemMaxUse (e.g. 200M) - Phase 5" "5"
+		finding disk 3 WARN "journald uses $(human_bytes "$jbytes")" "Set SystemMaxUse (e.g. 200M) - qzop --tune-disk" "4"
 	fi
 	rpt_kv "journald" "$(human_bytes "$jbytes") (SystemMaxUse=${jmax:-default})" "$st"
 
@@ -867,7 +867,7 @@ section_disk() {
 	st=OK
 	if ((total_log > 2147483648)); then
 		st=WARN
-		finding disk 2 WARN "/var/log holds $(human_bytes "$total_log")" "Tighten logrotate for xray/backhaul logs - Phase 5" "5"
+		finding disk 2 WARN "/var/log holds $(human_bytes "$total_log")" "Tighten logrotate for xray/backhaul logs - qzop --tune-disk" "4"
 	fi
 	rpt_kv "/var/log total" "$(human_bytes "$total_log")" "$st"
 	local i=0
@@ -1409,7 +1409,7 @@ section_nic() {
 		oh=$(encap_overhead "$kind")
 		if [[ -n "$oh" ]] && is_uint "$mtu" && ((mtu + oh > DEFAULT_MTU)); then
 			finding tunnels 3 WARN "$i ($kind) MTU $mtu + ${oh}B overhead > underlay MTU $DEFAULT_MTU" \
-				"Inner packets will fragment or black-hole: set MTU <= $((DEFAULT_MTU - oh)) - Phase 4" "4"
+				"Inner packets will fragment or black-hole: set MTU <= $((DEFAULT_MTU - oh)) - qzop --tune-tunnels" "4"
 			m_set "$k/mtu_risk" "yes"
 		fi
 	done
@@ -1532,7 +1532,7 @@ section_pmtu() {
 		elif is_uint "$res" && ((res < DEFAULT_MTU)); then
 			rpt_kv "PMTU $QZ_ARROW $t" "$res (< NIC MTU $DEFAULT_MTU)" WARN
 			finding tunnels 3 WARN "Path MTU to $t is $res (< NIC MTU $DEFAULT_MTU)" \
-				"Size tunnel MTU/MSS to the path, enable tcp_mtu_probing - Phase 2/4" "4"
+				"Size tunnel MTU/MSS to the path, enable tcp_mtu_probing - qzop --tune-kernel / --tune-tunnels" "4"
 		else
 			rpt_kv "PMTU $QZ_ARROW $t" "$res" OK
 		fi
@@ -1786,7 +1786,7 @@ section_xui() {
 		asz=$(stat -c %s "$acc" 2>/dev/null || echo 0)
 		m_set xray/access_log_bytes "$asz"
 		if ((asz > 524288000)); then
-			finding disk 2 WARN "xray access log is $(human_bytes "$asz")" "Rotate/disable access log - Phase 5" "5"
+			finding disk 2 WARN "xray access log is $(human_bytes "$asz")" "Rotate/disable access log - qzop --tune-disk" "4"
 		fi
 		rpt_kv "access log size" "$(human_bytes "$asz")"
 	fi
@@ -1882,7 +1882,7 @@ section_backhaul() {
 		# MTU of TUN-based transports vs underlay
 		if is_uint "$mtu" && [[ "$tr" =~ ^(gre|ipx|ip|udp|tun|faketcptun)$ ]] && ((mtu + 28 > DEFAULT_MTU)); then
 			finding tunnels 3 WARN "Backhaul $id mtu=$mtu + encapsulation > underlay MTU $DEFAULT_MTU" \
-				"Lower tunnel mtu (measured PMTU minus overhead) - Phase 4" "4"
+				"Lower tunnel mtu (measured PMTU minus overhead) - qzop --tune-tunnels" "4"
 		fi
 
 		local k="backhaul/$id"

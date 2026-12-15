@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+# Test double for a Backhaul_Premium TUN tunnel (tests/smoke.sh only).
+#
+#   backhaul_premium -c CONFIG.toml
+#
+# Reads [server]/[client] keys tun_name, mtu, tun_local ("10.77.0.1/30") and
+# burn ("true": spin the CPU while carrying nothing = IDLE-BURNING). Creates
+# the TUN like the real binary (interface MTU = config mtu), and answers ICMP
+# echo for the far end of tun_local, so the interface's RX/TX counters move
+# exactly like a live tunnel's. The TUN disappears when the process exits.
+import fcntl
+import os
+import re
+import select
+import signal
+import struct
+import subprocess
+import sys
+
+TUNSETIFF = 0x400454CA
+IFF_TUN, IFF_NO_PI = 0x0001, 0x1000
+
+
+def load(path):
+    sec, conf = None, {}
+    for raw in open(path):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        m = re.match(r"^\[(\w+)\]$", line)
+        if m:
+            sec = m.group(1)
+            continue
+        m = re.match(r'^(\w+)\s*=\s*"?([^"]*)"?$', line)
+        if m and sec in ("server", "client"):
+            conf.setdefault(m.group(1), m.group(2).strip())
+    return conf
+
+
+def csum(data):
+    if len(data) % 2:
+        data += b"\0"
+    s = sum(struct.unpack("!%dH" % (len(data) // 2), data))
+    s = (s >> 16) + (s & 0xFFFF)
+    s += s >> 16
+    return ~s & 0xFFFF
+
+
+def main():
+    args = sys.argv[1:]
+    cfg = load(args[args.index("-c") + 1])
+    name = cfg.get("tun_name", "qzbh0")
+    burn = cfg.get("burn", "false") == "true"
+    fd = os.open("/dev/net/tun", os.O_RDWR)
+    fcntl.ioctl(fd, TUNSETIFF, struct.pack("16sH", name.encode(), IFF_TUN | IFF_NO_PI))
+    subprocess.run(["ip", "link", "set", "dev", name, "mtu", cfg.get("mtu", "1500"), "up"], check=True)
+    subprocess.run(["ip", "addr", "add", cfg.get("tun_local", "10.77.0.1/30"), "dev", name], check=True)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    while True:
+        ready, _, _ = select.select([fd], [], [], 0 if burn else 1.0)
+        if burn:
+            sum(range(5000))  # busy, but no traffic
+        if fd not in ready:
+            continue
+        pkt = bytearray(os.read(fd, 65535))
+        if len(pkt) < 28 or pkt[0] >> 4 != 4 or pkt[9] != 1:
+            continue
+        ihl = (pkt[0] & 15) * 4
+        if pkt[ihl] != 8:  # ICMP echo request only
+            continue
+        pkt[12:16], pkt[16:20] = pkt[16:20], pkt[12:16]  # header sum unchanged
+        pkt[ihl] = 0
+        pkt[ihl + 2:ihl + 4] = b"\0\0"
+        pkt[ihl + 2:ihl + 4] = struct.pack("!H", csum(bytes(pkt[ihl:])))
+        os.write(fd, bytes(pkt))
+
+
+if __name__ == "__main__":
+    main()

@@ -6,6 +6,7 @@
 # Phase 1: deep read-only audit, live status, atomic snapshots and rollback.
 # Phase 2: adaptive kernel/socket/conntrack/limits/NIC tuner, atomic self-update.
 # Phase 3: measured local DNS cache (dnsmasq) + transactional 3x-ui DNS sync.
+# Phase 4: Backhaul tunnel optimizer (PMTU-sized mtu) + disk/logrotate/swap guardian.
 # https://github.com/alipersianmizban-cloud/qzop    License: MIT
 #
 set -euo pipefail
@@ -104,9 +105,11 @@ ${C_BOLD}GLOBAL OPTIONS${C_RESET}
 
 ${C_BOLD}SAFETY${C_RESET}
   --audit, --status and --dry-run/--verify never modify the system. State
-  changes take ${QZOP_LOCK_FILE} and snapshot first. Backhaul is never restarted;
-  x-ui only by --tune-dns, and only when its DNS template really changed.
-  sshd and firewall rules are never touched.
+  changes take ${QZOP_LOCK_FILE} and snapshot first. Backhaul units are restarted
+  only by --tune-tunnels, one at a time and health-gated, when their mtu changed;
+  x-ui only by --tune-dns, when its DNS template really changed. Idle tunnels are
+  disabled only with --clean-idle-tunnels or your "y". sshd and firewall rules
+  are never touched.
 EOF
 }
 

@@ -16,6 +16,8 @@
 #   sysctl/runtime.conf   live sysctl values (net.*, vm.*, fs.* whitelist)
 #   state/services.txt    active/enabled state of related units; rollback
 #                         returns qzop-managed units (dnsmasq) to it
+#   state/units.txt       extra units whose run state a module changes (e.g.
+#                         an idle tunnel Phase 4 disables); same treatment
 #   state/netdev.tsv      runtime NIC state: txqueuelen, root qdisc, RPS masks
 #
 # Atomicity: the snapshot is assembled in a hidden ".staging-*" directory on
@@ -24,7 +26,8 @@
 #
 # manifest.tsv columns (TAB separated):
 #   kind  path  stored  sha256  mode  owner  size  svc  extra
-#   kind := file | symlink | dir | absent | sqlite | sysctl
+#   kind := file | symlink | dir | absent | present | sqlite | sysctl
+#           (present: a "noclone" root such as a swapfile - existence only)
 #   svc  := systemd unit to try-restart when this path is restored ("-")
 #   extra:= symlink target, sqlite integrity result, ... ("-")
 #
@@ -117,7 +120,11 @@ _bk_path_ok() {
 
 # ---------------------------------------------------------------------------
 # Root discovery: default set + x-ui + every backhaul unit/config/drop-in.
-# Output lines: "<kind>\t<path>\t<svc>" with kind = auto | sqlite
+# Output lines: "<kind>\t<path>\t<svc>" with kind = auto | sqlite | unit
+# ("unit\t<name>.service\t-": a unit whose active/enabled state the module
+# may change; rollback returns it to the snapshot's state.
+#  "noclone\t<path>\t-": record existence only, never copy the content, e.g.
+# a 1 GiB swapfile: absent at the snapshot -> rollback removes it)
 # ---------------------------------------------------------------------------
 bk_collect_roots() {
 	local p
@@ -315,6 +322,7 @@ _bk_capture_services() {
 	mkdir -p -- "$_bk_staging/state"
 	local u
 	local -a units=(x-ui.service dnsmasq.service systemd-resolved.service systemd-journald.service)
+	[[ -s "$_bk_staging/state/units.txt" ]] && mapfile -t -O "${#units[@]}" units <"$_bk_staging/state/units.txt"
 	if ! has_systemd; then
 		# no systemd: the process is the state; boot enablement is not ours
 		{
@@ -389,7 +397,7 @@ _bk_check_space() {
 #   ROOTS_FILE (optional): a roots.tsv to replay instead of discovery.
 # Sets QZOP_LAST_SNAPSHOT and prints the snapshot id on stdout.
 backup_create() {
-	local reason=${1:-manual} roots_file=${2:-} id final kind path svc
+	local reason=${1:-manual} roots_file=${2:-} id final kind path svc mode owner size
 	require_root backup
 	_bk_init_root
 	id=$(_bk_new_id)
@@ -419,13 +427,23 @@ backup_create() {
 		}' <<<"$roots")
 	printf '%s\n' "$roots" >"$_bk_staging/roots.tsv"
 
-	local -a rootpaths=()
-	while IFS=$'\t' read -r kind path svc; do [[ -n "$path" ]] && rootpaths+=("$path"); done <<<"$roots"
+	local -a rootpaths=() units=()
+	while IFS=$'\t' read -r kind path svc; do
+		[[ -n "$path" ]] || continue
+		if [[ "$kind" == unit ]]; then
+			units+=("$path")
+		elif [[ "$kind" != noclone ]]; then
+			rootpaths+=("$path")
+		fi
+	done <<<"$roots"
+	mkdir -p -- "$_bk_staging/state"
+	if ((${#units[@]})); then printf '%s\n' "${units[@]}" >"$_bk_staging/state/units.txt"; fi
 	_bk_check_space "${rootpaths[@]}"
 
 	log_info "creating snapshot $id ($reason)"
 	while IFS=$'\t' read -r kind path svc; do
 		[[ -n "$path" ]] || continue
+		[[ "$kind" == unit ]] && continue # run state only (state/units.txt)
 		_bk_path_ok "$path" || continue
 		[[ "$path" == /* ]] || {
 			log_warn "skipping non-absolute root: $path"
@@ -433,6 +451,9 @@ backup_create() {
 		}
 		if [[ ! -e "$path" && ! -L "$path" ]]; then
 			_bk_entry absent "$path" - - - - 0 "${svc:--}" -
+		elif [[ "$kind" == noclone ]]; then
+			read -r mode owner size <<<"$(_bk_stat "$path")"
+			_bk_entry present "$path" - - "$mode" "$owner" "$size" "${svc:--}" -
 		elif [[ "$kind" == sqlite && -f "$path" ]]; then
 			_bk_capture_sqlite "$path" "${svc:--}"
 		elif [[ -d "$path" && ! -L "$path" ]]; then
@@ -593,6 +614,7 @@ RB_INCLUDE_DB=0
 # Units whose run state a qzop module changes (Phase 3 installs/starts
 # dnsmasq): rollback returns them to the snapshot's active/enabled state.
 RB_STATE_UNITS="dnsmasq.service"
+RB_MANAGED=$RB_STATE_UNITS # + the snapshot's state/units.txt (set by _rb_plan)
 declare -ga RB_UNIT=() # "unit|stop" "unit|start" "unit|disable" "unit|enable"
 
 _rb_add() { # act path src mode owner svc extra
@@ -723,6 +745,9 @@ _rb_plan() {
 				fi
 			fi
 			;;
+		present)
+			[[ -e "$path" ]] || _rb_add keep "$path" - - - - "existed at snapshot; content was not captured (re-create it with its module)"
+			;;
 		sysctl)
 			_rb_plan_sysctl "$dir/$stored"
 			;;
@@ -731,6 +756,10 @@ _rb_plan() {
 			;;
 		esac
 	done <"$dir/manifest.tsv"
+	RB_MANAGED=$RB_STATE_UNITS
+	if [[ -r "$dir/state/units.txt" ]]; then
+		RB_MANAGED+=" $(tr '\n' ' ' <"$dir/state/units.txt")"
+	fi
 	_rb_plan_units "$dir/state/services.txt"
 	return 0
 }
@@ -742,7 +771,7 @@ _rb_plan_units() {
 	[[ -r "$file" ]] || return 0
 	while IFS=$'\t' read -r u act en; do
 		[[ -n "$u" && "$u" != \#* && -n "${act:-}" ]] || continue
-		[[ " $RB_STATE_UNITS " == *" $u "* ]] || continue
+		[[ " $RB_MANAGED " == *" $u "* ]] || continue
 		if [[ "$act" == active ]]; then
 			qz_svc_active "$u" || RB_UNIT+=("$u|start")
 		elif qz_svc_active "$u"; then
@@ -1085,6 +1114,17 @@ rollback_main() {
 			fi
 			;;
 		remove)
+			# an active swapfile (Phase 4) must be swapped off first, or the
+			# space stays allocated and the kernel keeps using it
+			if [[ -f "$p" ]] && awk -v f="$p" '$1 == f { x = 1 } END { exit !x }' /proc/swaps 2>/dev/null; then
+				if run_to 300 swapoff -- "$p"; then
+					log_ok "swapoff $p"
+				else
+					log_error "swapoff $p failed (not enough free RAM?): file kept"
+					errors=$((errors + 1))
+					continue
+				fi
+			fi
 			if rm -rf -- "$p"; then
 				log_ok "removed qzop-created $p"
 			else
@@ -1175,7 +1215,7 @@ rollback_main() {
 		for s in "${!RB_RESTART[@]}"; do
 			qz_svc_active "$s" || continue # nothing running to pick the change up
 			# qzop-managed units have init scripts we can drive without systemd
-			if [[ " $RB_STATE_UNITS " == *" $s "* ]] && ((!norestart)); then
+			if [[ " $RB_MANAGED " == *" $s "* ]] && ((!norestart)); then
 				if qz_svc restart "$s"; then
 					log_ok "restarted $s"
 				else

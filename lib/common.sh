@@ -22,8 +22,8 @@ _QZOP_COMMON_LOADED=1
 # ---------------------------------------------------------------------------
 # Constants & tunables (all overridable through the environment)
 # ---------------------------------------------------------------------------
-QZOP_VERSION="0.3.0"
-QZOP_PHASE="3"
+QZOP_VERSION="0.4.0"
+QZOP_PHASE="4"
 : "${QZOP_CONFIG:=/etc/qzop/qzop.conf}"
 : "${QZOP_HOME:=/opt/qzop}"
 : "${QZOP_BACKUP_ROOT:=/var/backups/qzop}"

@@ -221,12 +221,23 @@ PY
 _dz_py_xui() {
 	cat <<'PY'
 # x-ui.db: patch the "dns" block and freedom outbounds of xrayTemplateConfig.
-# argv: DB MODE(check|apply) STRATEGY CONFIG_JSON
+# argv: DB MODE(check|apply) STRATEGY CONFIG_JSON [FALLBACKS]
+#   FALLBACKS: comma list of measured clean upstreams ("" = none). The one
+#   already in the template is kept while it is still in the list (no x-ui
+#   restart just because the benchmark order moved), else the first is used.
 # stdout: key=value lines. exit 0 ok, 2 unusable template, 3 db error.
 import copy, json, sqlite3, sys
 
 db, mode, strategy, cfgjson = sys.argv[1:5]
+allowed = [x for x in (sys.argv[5] if len(sys.argv) > 5 else "").split(",") if x]
 LOCAL = {"address": "127.0.0.1", "port": 53}
+
+def current_fallback(tpl):
+    d = tpl.get("dns") if isinstance(tpl.get("dns"), dict) else {}
+    srv = d.get("servers") or []
+    if len(srv) > 1 and is_local(srv[0]) and isinstance(srv[1], str) and srv[1] in allowed:
+        return srv[1]
+    return allowed[0] if allowed else ""
 
 def canon(o):
     return json.dumps(o, sort_keys=True, separators=(",", ":"))
@@ -235,7 +246,7 @@ def is_local(s):
     return isinstance(s, dict) and s.get("address") == "127.0.0.1" and int(s.get("port", 53)) == 53 \
         and not s.get("domains") and not s.get("expectIPs") and not s.get("expectedIPs")
 
-def patch(tpl):
+def patch(tpl, fallback):
     new = copy.deepcopy(tpl)
     dns = new.get("dns")
     if not isinstance(dns, dict):
@@ -249,7 +260,9 @@ def patch(tpl):
                 keep.append(s)
         elif s == "fakedns" or (isinstance(s, dict) and s.get("address") == "fakedns"):
             keep.append(s)
-    dns["servers"] = [dict(LOCAL)] + keep
+    # the cache first; a plain measured upstream second, so xray still
+    # resolves while dnsmasq restarts (xray tries servers in order)
+    dns["servers"] = [dict(LOCAL)] + ([fallback] if fallback else []) + keep
     dns["queryStrategy"] = strategy
     dns["disableCache"] = False
     new["dns"] = dns  # hosts, clientIp, tag ... are left untouched
@@ -314,7 +327,8 @@ if not isinstance(tpl, dict) or not isinstance(tpl.get("outbounds", []), list):
     print("error=template has an unexpected shape")
     sys.exit(2)
 
-new = patch(tpl)
+fallback = current_fallback(tpl)
+new = patch(tpl, fallback)
 changed = source != "db" or canon(new) != canon(tpl)
 b = summary(tpl)
 a = summary(new)
@@ -324,6 +338,7 @@ print("domain_rules=%d" % domain_rules(tpl))
 print("hosts=%d" % len(((tpl.get("dns") or {}).get("hosts")) or {}) if isinstance(tpl.get("dns"), dict) else "hosts=0")
 print("before=%s %s freedom:%s" % b)
 print("after=%s %s freedom:%s" % a)
+print("fallback=%s" % (fallback or "-"))
 print("changed=%d" % (1 if changed else 0))
 if mode != "apply" or not changed:
     sys.exit(0)
@@ -736,7 +751,7 @@ _dz_dhclient_running() { have pgrep && pgrep -x 'dhclient' >/dev/null 2>&1; }
 # ===========================================================================
 declare -gA DZ_FILE=() DZ_VERDICT=() DZ_VDETAIL=()
 declare -ga DZ_FILE_ORDER=() DZ_PICKS=() DZ_CONFLICTS=() DZ_FOREIGN=() DZ_ADMIN=() DZ_NOTES=() DZ_ACTIONS_L=() DZ_BENCH_ORDER=()
-DZ_QUERIES=5 DZ_FORCE_XUI=0 DZ_NO_XUI=0 DZ_STRATEGY_OPT="" DZ_TAKEOVER=0
+DZ_QUERIES=5 DZ_FORCE_XUI=0 DZ_NO_XUI=0 DZ_STRATEGY_OPT="" DZ_TAKEOVER=0 DZ_NO_XFB=0 DZ_XUI_FB="" DZ_UP_CHANGED=0
 DZ_PLANNED=0 DZ_MODE="" DZ_WHY="" DZ_IRAN=0 DZ_ROLE="" DZ_CACHE=10000 DZ_VER="" DZ_INSTALL=0 DZ_PKG=""
 DZ_INCLUDE=0 DZ_RESOLVED=0 DZ_NM=0 DZ_STRATEGY="UseIPv4" DZ_STRATEGY_WHY=""
 DZ_XUI="absent" DZ_XUI_WHY="" DZ_XUI_BEFORE="-" DZ_XUI_AFTER="-" DZ_XUI_SOURCE="" DZ_SKIP_ALL="" DZ_BEFORE_LINE=""
@@ -756,6 +771,8 @@ qzop --tune-dns [--dry-run | --verify] [--yes] [options]
                         (default: UseIP with working IPv6 egress, else UseIPv4)
   --force-xui-dns       patch x-ui.db on an Iran relay too
   --no-xui              never touch x-ui.db
+  --no-xui-fallback     only 127.0.0.1 in xray's dns.servers (default adds the
+                        fastest clean upstream second, for dnsmasq restarts)
   --takeover            manage a dnsmasq that also serves LAN/DHCP/other ports
 
 Apply = lock -> benchmark -> plan -> confirm -> snapshot (x-ui.db included)
@@ -779,6 +796,7 @@ _dz_args() {
 			;;
 		--force-xui-dns) DZ_FORCE_XUI=1 ;;
 		--no-xui) DZ_NO_XUI=1 ;;
+		--no-xui-fallback) DZ_NO_XFB=1 ;;
 		--takeover) DZ_TAKEOVER=1 ;;
 		-h | --help)
 			dns_usage
@@ -796,6 +814,7 @@ _dz_reset() {
 	DZ_VERDICT=() DZ_VDETAIL=() DZ_BENCH_ORDER=()
 	DZ_MODE="" DZ_WHY="" DZ_IRAN=0 DZ_INSTALL=0 DZ_INCLUDE=0 DZ_RESOLVED=0 DZ_NM=0
 	DZ_XUI="absent" DZ_XUI_WHY="" DZ_XUI_BEFORE="-" DZ_XUI_AFTER="-" DZ_XUI_SOURCE="" DZ_SKIP_ALL="" DZ_SYS_MED="-" DZ_FALLBACK=""
+	DZ_XUI_FB="" DZ_UP_CHANGED=0
 	return 0
 }
 
@@ -934,9 +953,21 @@ _dz_plan_dnsmasq() {
 }
 
 # x-ui state as recorded for verify: "managed <strategy>" or why not
+# Fallback candidates for xray: the measured picks (never a poisoned one on
+# Iran: dz_select only adds those when nothing clean exists, then: none).
+_dz_xfb_list() {
+	((DZ_NO_XFB)) && return 0
+	local s lst=""
+	for s in "${DZ_PICKS[@]}"; do
+		[[ "${DZ_VERDICT[$s]:-healthy}" == healthy ]] || continue
+		lst+="${lst:+,}$s"
+	done
+	printf '%s' "$lst"
+}
+
 _dz_xui_meta() {
 	case "$DZ_XUI" in
-	patch | ok) echo "managed $DZ_STRATEGY" ;;
+	patch | ok) echo "managed $DZ_STRATEGY${DZ_XUI_FB:+ $DZ_XUI_FB}" ;;
 	*) echo "$DZ_XUI" ;;
 	esac
 }
@@ -969,6 +1000,14 @@ _dz_plan_files() {
 	_dz_set_file "$DZ_F_CONF" "$(_dz_render_conf)"
 	if _dz_file_differs "$DZ_F_CONF" "${DZ_FILE[$DZ_F_CONF]}"; then
 		_dz_action "write $DZ_F_CONF (cache-size $DZ_CACHE, upstreams ${DZ_PICKS[*]})"
+	fi
+	# Answers cached from resolvers we no longer trust must not be served
+	# for another TTL: a changed upstream set means a cache flush (restart).
+	local old_up
+	old_up=$(sed -n 's/^# qzop-upstreams: //p' "$(dz_path "$DZ_F_CONF")" 2>/dev/null | head -n1)
+	if [[ -n "$old_up" && "$old_up" != "${DZ_PICKS[*]}" ]] && qz_svc_active dnsmasq; then
+		DZ_UP_CHANGED=1
+		_dz_action "upstreams changed ($old_up -> ${DZ_PICKS[*]}): restart dnsmasq to flush answers cached from the old ones"
 	fi
 	if has_systemd; then
 		_dz_set_file "$DZ_F_UNIT" "# Generated by qzop (Phase 3): a crashed cache must come back on its own.
@@ -1033,7 +1072,9 @@ _dz_plan_xui() {
 		return 0
 	fi
 	local out rc=0
-	out=$(run_to 30 python3 -I -c "$(_dz_py_xui)" "$db" check "$DZ_STRATEGY" "${XRAY_CONFIG:-$XUI_HOME/bin/config.json}" 2>&1) || rc=$?
+	out=$(run_to 30 python3 -I -c "$(_dz_py_xui)" "$db" check "$DZ_STRATEGY" "${XRAY_CONFIG:-$XUI_HOME/bin/config.json}" "$(_dz_xfb_list)" 2>&1) || rc=$?
+	DZ_XUI_FB=$(awk -F= '$1 == "fallback" { print $2 }' <<<"$out")
+	[[ "$DZ_XUI_FB" == - ]] && DZ_XUI_FB=""
 	DZ_XUI_BEFORE=$(awk -F= '$1 == "before" { print $2 }' <<<"$out")
 	DZ_XUI_AFTER=$(awk -F= '$1 == "after" { print $2 }' <<<"$out")
 	DZ_XUI_SOURCE=$(awk -F= '$1 == "source" { print $2 }' <<<"$out")
@@ -1049,11 +1090,11 @@ _dz_plan_xui() {
 	fi
 	if [[ "$(awk -F= '$1 == "changed" { print $2 }' <<<"$out")" == 1 ]]; then
 		DZ_XUI="patch"
-		DZ_XUI_WHY="dns -> 127.0.0.1:53, $DZ_STRATEGY ($DZ_STRATEGY_WHY)"
+		DZ_XUI_WHY="dns -> 127.0.0.1:53${DZ_XUI_FB:+ then $DZ_XUI_FB}, $DZ_STRATEGY ($DZ_STRATEGY_WHY)"
 		[[ "$DZ_XUI_SOURCE" != db ]] && DZ_XUI_WHY+="; no stored template: rebuilt from config.json"
 		_dz_action "x-ui.db xrayTemplateConfig: $DZ_XUI_BEFORE -> $DZ_XUI_AFTER (transactional; x-ui restarted only if running)"
 	else
-		DZ_XUI=ok DZ_XUI_WHY="already 127.0.0.1 + $DZ_STRATEGY"
+		DZ_XUI=ok DZ_XUI_WHY="already 127.0.0.1${DZ_XUI_FB:+ + $DZ_XUI_FB} + $DZ_STRATEGY"
 	fi
 	return 0
 }
@@ -1258,12 +1299,12 @@ _dz_switch_resolv() {
 _dz_apply_xui() {
 	[[ "$DZ_XUI" == patch ]] || return 0
 	local db=${XUI_DB:-/etc/x-ui/x-ui.db} out rc=0 cfg=${XRAY_CONFIG:-$XUI_HOME/bin/config.json}
-	out=$(run_to 60 python3 -I -c "$(_dz_py_xui)" "$db" apply "$DZ_STRATEGY" "$cfg" 2>&1) || rc=$?
+	out=$(run_to 60 python3 -I -c "$(_dz_py_xui)" "$db" apply "$DZ_STRATEGY" "$cfg" "$(_dz_xfb_list)" 2>&1) || rc=$?
 	if ((rc != 0)) || [[ "$out" != *written=1* ]]; then
 		log_error "x-ui.db patch failed: $(awk -F= '$1 == "error" { print $2 }' <<<"$out")"
 		return 1
 	fi
-	log_ok "x-ui.db: xrayTemplateConfig dns -> 127.0.0.1:53 + $DZ_STRATEGY (one transaction)"
+	log_ok "x-ui.db: xrayTemplateConfig dns -> 127.0.0.1:53${DZ_XUI_FB:+ (fallback $DZ_XUI_FB)} + $DZ_STRATEGY (one transaction)"
 	if ! qz_svc_active x-ui; then
 		log_info "x-ui is not running: config.json is regenerated at its next start"
 		return 0
@@ -1277,7 +1318,7 @@ _dz_apply_xui() {
 	}
 	for i in $(seq 1 30); do
 		now=$(stat -c %Y "$cfg" 2>/dev/null || echo 0)
-		if ((now > t0)) || [[ "$(_dz_cfg_state "$cfg")" == "127.0.0.1"*" $DZ_STRATEGY "* ]]; then
+		if ((now > t0)) || [[ "$(_dz_cfg_state "$cfg")" == "127.0.0.1${DZ_XUI_FB:+,$DZ_XUI_FB}"*" $DZ_STRATEGY "* ]]; then
 			break
 		fi
 		sleep 1
@@ -1329,13 +1370,15 @@ dns_apply() {
 			return 1
 		}
 		log_ok "dnsmasq started"
-	elif ((conf_changed)) || ((${#DZ_CONFLICTS[@]})) || ((DZ_INCLUDE)); then
+	elif ((conf_changed || DZ_UP_CHANGED)) || ((${#DZ_CONFLICTS[@]})) || ((DZ_INCLUDE)); then
+		# a restart (not SIGHUP) also empties the cache: nothing cached from
+		# a replaced upstream survives
 		qz_svc restart dnsmasq || {
 			log_error "dnsmasq failed to restart (resolv.conf untouched)"
 			_dz_start_diag
 			return 1
 		}
-		log_ok "dnsmasq restarted with the new configuration"
+		log_ok "dnsmasq restarted with the new configuration$( ((DZ_UP_CHANGED)) && echo " (cache flushed: upstreams changed)")"
 	fi
 	qz_svc enable dnsmasq || true
 	if ! _dz_wait_local; then
@@ -1578,24 +1621,24 @@ dns_verify() {
 	fi
 
 	# 3x-ui: the generated config.json must carry the template change
-	local db=${XUI_DB:-/etc/x-ui/x-ui.db} cfg=${XRAY_CONFIG:-${XUI_HOME:-/usr/local/x-ui}/bin/config.json} st strat
-	strat=${xui#managed }
-	case "${xui%% *}" in
+	local db=${XUI_DB:-/etc/x-ui/x-ui.db} cfg=${XRAY_CONFIG:-${XUI_HOME:-/usr/local/x-ui}/bin/config.json} st strat xfb mkind
+	read -r mkind strat xfb <<<"$xui"
+	case "$mkind" in
 	managed)
 		local out
-		out=$(run_to 30 python3 -I -c "$(_dz_py_xui)" "$db" check "$strat" "$cfg" 2>/dev/null || true)
+		out=$(run_to 30 python3 -I -c "$(_dz_py_xui)" "$db" check "$strat" "$cfg" "${xfb:-}" 2>/dev/null || true)
 		if [[ "$out" != *changed=0* ]]; then
-			_dz_vrow "x-ui.db template" "${b_xui//_/ }" "$(awk -F= '$1 == "before" { print $2 }' <<<"$out")" FAIL "template no longer points at 127.0.0.1"
+			_dz_vrow "x-ui.db template" "${b_xui//_/ }" "$(awk -F= '$1 == "before" { print $2 }' <<<"$out")" FAIL "template no longer points at 127.0.0.1${xfb:+ + $xfb}"
 		else
-			_dz_vrow "x-ui.db template" "${b_xui//_/ }" "127.0.0.1 $strat" OK
+			_dz_vrow "x-ui.db template" "${b_xui//_/ }" "127.0.0.1${xfb:+,$xfb} $strat" OK
 		fi
 		st=$(_dz_cfg_state "$cfg")
 		if ! qz_svc_active x-ui; then
 			_dz_vrow "xray config.json" "-" "$st" WARN "x-ui not running: applied at its next start"
-		elif [[ "$st" == "127.0.0.1"*" $strat "* ]]; then
+		elif [[ "$st" == "127.0.0.1${xfb:+,$xfb}"*" $strat "* ]]; then
 			_dz_vrow "xray config.json" "-" "$st" OK "x-ui active, regenerated"
 		else
-			_dz_vrow "xray config.json" "-" "$st" FAIL "x-ui did not regenerate config.json with 127.0.0.1 + $strat"
+			_dz_vrow "xray config.json" "-" "$st" FAIL "x-ui did not regenerate config.json with 127.0.0.1${xfb:+,$xfb} + $strat"
 		fi
 		;;
 	*) _dz_vrow "3x-ui DNS" "${b_xui//_/ }" "${xui:-?}" SKIP ;;

@@ -341,6 +341,25 @@ out=$(xui "$DB" apply UseIPv4 "$CFG")
 eq "idempotent: second run changes nothing" "$(awk -F= '$1 == "changed" { print $2 }' <<<"$out")" 0
 eq "idempotent: database file untouched" "$(sha256sum "$DB" | awk '{print $1}')" "$sum1"
 
+# secondary fallback (Phase 3 polish): the cache first, a measured upstream second
+out=$(xui "$DB" apply UseIPv4 "$CFG" "1.1.1.1,8.8.8.8")
+eq "fallback: added second" "$(tplget '[s if isinstance(s, str) else s.get("address") for s in t["dns"]["servers"]][:2]')" '["127.0.0.1", "1.1.1.1"]'
+eq "fallback: split-DNS + fakedns still kept" "$(tplget 'len(t["dns"]["servers"])')" 4
+eq "fallback: reported" "$(awk -F= '$1 == "fallback" { print $2 }' <<<"$out")" 1.1.1.1
+out=$(xui "$DB" apply UseIPv4 "$CFG" "8.8.8.8,1.1.1.1")
+eq "fallback: current one kept while still measured clean (no x-ui restart)" "$(awk -F= '$1 == "changed" { print $2 }' <<<"$out")" 0
+out=$(xui "$DB" apply UseIPv4 "$CFG" "9.9.9.9")
+eq "fallback: replaced when no longer picked" "$(tplget 't["dns"]["servers"][1]')" '"9.9.9.9"'
+eq "fallback: exactly one fallback" "$(tplget 'sum(1 for s in t["dns"]["servers"] if isinstance(s, str) and s[0].isdigit())')" 1
+out=$(xui "$DB" apply UseIPv4 "$CFG" "")
+eq "fallback: --no-xui-fallback removes it" "$(tplget 't["dns"]["servers"][1].get("domains")')" '["geosite:google"]'
+DZ_PICKS=(1.1.1.1 10.0.0.2) DZ_VERDICT=([1.1.1.1]=healthy [10.0.0.2]=poisoned) DZ_NO_XFB=0
+eq "fallback list: poisoned picks never become xray's fallback" "$(_dz_xfb_list)" 1.1.1.1
+DZ_NO_XFB=1
+eq "fallback list: --no-xui-fallback" "$(_dz_xfb_list)" ""
+DZ_NO_XFB=0 DZ_PICKS=() DZ_VERDICT=()
+eq "x-ui meta carries the fallback" "$(DZ_XUI=ok DZ_STRATEGY=UseIP DZ_XUI_FB=1.1.1.1 _dz_xui_meta)" "managed UseIP 1.1.1.1"
+
 # missing template -> rebuilt from config.json minus the DB's own inbounds
 python3 -I -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute("DELETE FROM settings WHERE key=?", ("xrayTemplateConfig",)); c.commit()' "$DB"
 out=$(xui "$DB" apply UseIP "$CFG")
