@@ -51,6 +51,8 @@ source "$REPO/lib/profiler.sh"
 source "$REPO/lib/backup.sh"
 # shellcheck source=lib/modules.sh
 source "$REPO/lib/modules.sh"
+# shellcheck source=lib/apply.sh
+source "$REPO/lib/apply.sh"
 qz_modules_load
 qz_init_colors
 
@@ -192,6 +194,13 @@ PY
 else
 	printf 'SKIP multi-queue TUN test (needs root, /dev/net/tun, python3)\n'
 fi
+
+# --- --apply --detach forwards every option (with its value) to the unit -----------
+ap_fwd=$(
+	_ap_detached() { printf '%s|' "$@"; }
+	apply_main --detach --skip kernel,dns --no-baseline --mss-clamp --yes
+)
+eq "--apply --detach: options and values forwarded, --detach dropped" "$ap_fwd" "--skip|kernel,dns|--no-baseline|--mss-clamp|--yes|"
 
 # --- qzop --status on a terminal returns ---------------------------------------------
 if have script && [[ $EUID -eq 0 ]]; then

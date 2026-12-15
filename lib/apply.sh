@@ -54,6 +54,9 @@ apply_main() {
 	local dry=0 skip="" baseline=1 id rc res snap rf base="" detach=0
 	local -a steps=() margs=() rows=() fwd=()
 	while (($#)); do
+		# everything but --detach is forwarded to a detached run, option
+		# values included (--skip LIST)
+		[[ "$1" == --detach ]] || fwd+=("$1")
 		case "$1" in
 		--detach) detach=1 ;;
 		--yes | -y) QZOP_ASSUME_YES=1 ;;
@@ -62,6 +65,7 @@ apply_main() {
 			shift
 			[[ "${1:-}" =~ ^[a-z,]+$ ]] || die "--skip needs a list like backhaul,guardian" 2
 			skip=$1
+			fwd+=("$1")
 			;;
 		--mss-clamp) AP_MSS=1 ;;
 		--no-baseline) baseline=0 ;;
@@ -71,7 +75,6 @@ apply_main() {
 			;;
 		*) die "--apply: unknown option $1 (see qzop --apply --help)" 2 ;;
 		esac
-		[[ "$1" == --detach ]] || fwd+=("$1")
 		shift
 	done
 	if ((detach && !dry)); then
