@@ -238,8 +238,9 @@ PY
 
 # Print "key = value" for whitelisted, restorable sysctl keys.
 _bk_sysctl_dump() {
-	sysctl -a 2>/dev/null | awk -v keep="$_QZ_SYSCTL_KEEP_RE" -v skip="$_QZ_SYSCTL_SKIP_RE" '
-		{ k = $1; if (k ~ keep && k !~ skip) print }' || true
+	# regexes via ENVIRON: awk -v would eat the backslashes in "\."
+	sysctl -a 2>/dev/null | QZ_KEEP=$_QZ_SYSCTL_KEEP_RE QZ_SKIP=$_QZ_SYSCTL_SKIP_RE awk '
+		{ k = $1; if (k ~ ENVIRON["QZ_KEEP"] && k !~ ENVIRON["QZ_SKIP"]) print }' || true
 }
 
 _bk_capture_sysctl() {

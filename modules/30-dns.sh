@@ -667,18 +667,31 @@ _dz_current_ns() {
 	return 0
 }
 
-# "addr<TAB>process" for every :53 listener (TCP+UDP)
+# "addr<TAB>process<TAB>pid" for every :53 listener (TCP+UDP); "?" when ss
+# cannot see the owner (containers without CAP_SYS_PTRACE)
 _dz_port53() {
 	have ss || return 0
 	run_to 10 ss -H -lntup 'sport = :53' 2>/dev/null | awk '{
 		a = $5; sub(/:53$/, "", a); sub(/%.*/, "", a); gsub(/[][]/, "", a)
 		p = "?"; if (match($0, /users:\(\("[^"]+"/)) { p = substr($0, RSTART + 9, RLENGTH - 10) }
-		print a "\t" p }' | sort -u || true
+		id = "?"; if (match($0, /pid=[0-9]+/)) { id = substr($0, RSTART + 4, RLENGTH - 4) }
+		print a "\t" p "\t" id }' | sort -u || true
 }
 
 _dz_dnsmasq_version() {
 	have dnsmasq || return 0
 	dnsmasq --version 2>/dev/null | awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == "version") { print $(i + 1); exit } }' || true
+}
+
+# The dnsmasq SERVICE, not only the binary: NetworkManager/libvirt hosts
+# ship dnsmasq-base (the binary) without the service package.
+_dz_have_service() {
+	have dnsmasq || return 1
+	if has_systemd; then
+		run_to 10 systemctl cat dnsmasq.service >/dev/null 2>&1
+	else
+		[[ -x /etc/init.d/dnsmasq ]]
+	fi
 }
 
 _dz_pkg_mgr() {
@@ -864,13 +877,13 @@ _dz_plan_upstreams() {
 _dz_plan_dnsmasq() {
 	DZ_VER=$(_dz_dnsmasq_version)
 	DZ_PKG=$(_dz_pkg_mgr)
-	if ! have dnsmasq; then
+	if ! _dz_have_service; then
 		if [[ "$DZ_PKG" == none ]]; then
-			DZ_SKIP_ALL="dnsmasq is not installed and no supported package manager was found"
+			DZ_SKIP_ALL="the dnsmasq service is not installed and no supported package manager was found"
 			return 0
 		fi
 		DZ_INSTALL=1
-		_dz_action "install dnsmasq ($DZ_PKG; the package's own auto-start is suppressed)"
+		_dz_action "install the dnsmasq service package ($DZ_PKG; its own auto-start is suppressed)$(have dnsmasq && echo ", only dnsmasq-base is present")"
 	fi
 	local mem
 	mem=$(m_get mem/total_kb)
@@ -878,8 +891,8 @@ _dz_plan_dnsmasq() {
 	DZ_CACHE=$(dz_cache_size "$mem" "$DZ_VER")
 
 	# Who owns port 53 now? Only loopback-specific owners are compatible.
-	local addr proc
-	while IFS=$'\t' read -r addr proc; do
+	local addr proc _pid
+	while IFS=$'\t' read -r addr proc _pid; do
 		[[ -n "$addr" ]] || continue
 		case "$proc" in
 		# other dnsmasq instances (libvirt/LXD bridges) bind their own
@@ -913,7 +926,7 @@ _dz_plan_dnsmasq() {
 	done < <(dz_conflicts)
 	((${#DZ_CONFLICTS[@]})) && _dz_action "comment out ${#DZ_CONFLICTS[@]} overriding line(s) in $DZ_MAIN (${DZ_CONFLICTS[*]//$'\t'/:})"
 	((${#DZ_FOREIGN[@]})) && _dz_note "other dnsmasq.d files set overriding keys (${DZ_FOREIGN[*]}): left alone, verify checks the effective cache"
-	if have dnsmasq && ! dz_confdir_loaded; then
+	if ((!DZ_INSTALL)) && ! dz_confdir_loaded; then
 		DZ_INCLUDE=1
 		_dz_action "add '$DZ_INCLUDE_LINE' to $DZ_MAIN (it does not load $DZ_DIR)"
 	fi
@@ -1069,7 +1082,7 @@ dns_plan() {
 		dcache=$( [[ -f "$(dz_path "$DZ_F_CONF")" ]] && sed -n 's/^cache-size=//p' "$(dz_path "$DZ_F_CONF")" | head -n1)
 		DZ_BEFORE_LINE="# qzop-before: dns_ms=$DZ_SYS_MED cache=$(qz_svc_active dnsmasq && echo "${dcache:-150}" || echo none) upstreams=$(_dz_current_ns | tr '\n' ',' | sed 's/,$//') xui=${DZ_XUI_BEFORE// /_}"
 		_dz_plan_files
-		if have dnsmasq || ((DZ_INSTALL)); then
+		if _dz_have_service || ((DZ_INSTALL)); then
 			if ! qz_svc_active dnsmasq; then
 				_dz_action "start + enable dnsmasq on 127.0.0.1:53"
 			fi
@@ -1085,7 +1098,7 @@ _dz_print_plan() {
 	local s v c
 	printf '\n%s%s qzop %s - Phase 3 DNS plan (%s)%s\n' "$C_BOLD" "$QZ_HR" "$QZOP_VERSION" "$QZ_MOD_MODE" "$C_RESET"
 	local p53
-	p53=$(_dz_port53 | awk -F'\t' '{ printf "%s%s(%s)", (NR > 1 ? ", " : ""), $1, $2 }' || true)
+	p53=$(_dz_port53 | awk -F'\t' '!s[$1 FS $2]++ { printf "%s%s(%s)", (n++ ? ", " : ""), $1, $2 }' || true)
 	printf '  %sEvidence%s role %s%s, resolv.conf %s, port 53: %s\n' "$C_BOLD" "$C_RESET" "${DZ_ROLE:-?}" \
 		"$( ((DZ_IRAN)) && echo " ${C_YELLOW}(Iran network rules)${C_RESET}")" "$(_dz_resolv_kind)" "${p53:-free}"
 	printf '           dnsmasq %s, cache-size target %s, IPv6 egress %s\n' "${DZ_VER:-not installed}" "$DZ_CACHE" \
@@ -1147,7 +1160,7 @@ _dz_install() {
 	zypper) run_to 300 zypper -q -n install dnsmasq >/dev/null 2>&1 || rc=$? ;;
 	*) rc=1 ;;
 	esac
-	if ((rc != 0)) || ! have dnsmasq; then
+	if ((rc != 0)) || ! _dz_have_service; then
 		log_error "dnsmasq installation failed ($DZ_PKG rc=$rc): nothing else was changed"
 		return 1
 	fi
@@ -1162,7 +1175,7 @@ _dz_install() {
 	while IFS=$'\t' read -r f no k; do
 		[[ "$f" == "$DZ_MAIN" ]] && DZ_CONFLICTS+=("$f"$'\t'"$no"$'\t'"$k")
 	done < <(dz_conflicts)
-	dz_confdir_loaded || DZ_INCLUDE=1
+	if dz_confdir_loaded; then DZ_INCLUDE=0; else DZ_INCLUDE=1; fi
 	_dz_set_file "$DZ_F_CONF" "$(_dz_render_conf)"
 	return 0
 }
@@ -1285,7 +1298,7 @@ _dz_start_diag() {
 	elif [[ -f "$DZ_F_LOG" ]]; then
 		while IFS= read -r l; do log_error "  $l"; done < <(tail -n 4 "$DZ_F_LOG")
 	fi
-	log_error "  port 53 now: $(_dz_port53 | tr '\t\n' ': ' || true)"
+	log_error "  port 53 now: $(_dz_port53 | cut -f1,2 | sort -u | tr '\t\n' ': ' || true)"
 	return 0
 }
 
@@ -1440,16 +1453,32 @@ dns_verify() {
 	else
 		_dz_vrow "dnsmasq service" "-" "not running" FAIL
 	fi
-	local addr proc lst="" open=""
-	while IFS=$'\t' read -r addr proc; do
-		[[ "$proc" == dnsmasq ]] || continue
-		lst+="$addr "
-		[[ "$addr" == 127.0.0.1 ]] || open+="$addr "
+	# ss names the owner only with CAP_SYS_PTRACE in containers; unnamed
+	# listeners are judged by address (any non-loopback one could be ours)
+	local addr proc lpid mine lst="" open="" anon="" anon_open=""
+	mine=$(_dz_dnsmasq_pid)
+	while IFS=$'\t' read -r addr proc lpid; do
+		# other dnsmasq instances (libvirt/LXD/NetworkManager) are not ours
+		[[ "$proc" == dnsmasq && -n "$mine" && "$lpid" != "$mine" ]] && continue
+		case "$proc" in
+		dnsmasq)
+			lst+="$addr "
+			[[ "$addr" == 127.0.0.1 ]] || open+="$addr "
+			;;
+		"?")
+			anon+="$addr "
+			[[ "$addr" =~ ^127\. ]] || anon_open+="$addr "
+			;;
+		esac
 	done < <(_dz_port53)
 	if [[ -n "$open" ]]; then
 		_dz_vrow "dnsmasq listens" "-" "$lst" FAIL "not loopback-only: $open"
 	elif [[ -n "$lst" ]]; then
 		_dz_vrow "dnsmasq listens" "-" "127.0.0.1:53 only" OK
+	elif [[ -n "$anon_open" ]]; then
+		_dz_vrow "dnsmasq listens" "-" "$anon" FAIL "unattributed :53 listener on $anon_open (open resolver?)"
+	elif [[ " $anon " == *" 127.0.0.1 "* ]]; then
+		_dz_vrow "dnsmasq listens" "-" "127.0.0.1:53 only" OK "owner hidden from ss here; no other :53 address"
 	else
 		_dz_vrow "dnsmasq listens" "-" "not on :53" FAIL
 	fi

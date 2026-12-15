@@ -365,13 +365,18 @@ qz_svc() {
 		return
 	fi
 	case "$act" in enable | disable) return 0 ;; esac
+	local rc=0
 	if have service; then
-		run_to 90 service "$name" "$act" >/dev/null 2>&1
+		run_to 90 service "$name" "$act" >/dev/null 2>&1 || rc=$?
 	elif [[ -x "/etc/init.d/$name" ]]; then
-		run_to 90 "/etc/init.d/$name" "$act" >/dev/null 2>&1
+		run_to 90 "/etc/init.d/$name" "$act" >/dev/null 2>&1 || rc=$?
 	else
 		return 1
 	fi
+	# Containers without a reaping init: the stopped daemon lingers as a
+	# zombie and start-stop-daemon reports failure. Judge by the result.
+	if ((rc != 0)) && [[ "$act" == stop ]] && ! qz_svc_active "$name"; then rc=0; fi
+	return "$rc"
 }
 
 # qz_svc_active NAME: systemd is-active, else "a process with that name runs"
@@ -381,7 +386,14 @@ qz_svc_active() {
 		run_to 10 systemctl is-active --quiet "$name.service" 2>/dev/null
 		return
 	fi
-	have pgrep && pgrep -x "$name" >/dev/null 2>&1
+	# a live process with that name; zombies (state Z) do not count
+	local p st
+	have pgrep || return 1
+	for p in $(pgrep -x "$name" 2>/dev/null || true); do
+		st=$(sed 's/^.*) //' "/proc/$p/stat" 2>/dev/null | cut -d' ' -f1 || true)
+		[[ -n "$st" && "$st" != Z && "$st" != X ]] && return 0
+	done
+	return 1
 }
 
 qz_svc_enabled() {

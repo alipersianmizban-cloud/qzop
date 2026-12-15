@@ -175,7 +175,16 @@ XDB=/etc/x-ui/x-ui.db
 rfp() { # resolv.conf fingerprint: symlink target or content hash
 	if [[ -L /etc/resolv.conf ]]; then echo "link:$(readlink /etc/resolv.conf)"; else sha256sum /etc/resolv.conf | awk '{print $1}'; fi
 }
-dnsmasq_up() { if pgrep -x dnsmasq >/dev/null 2>&1; then echo up; else echo down; fi; }
+dnsmasq_up() { # zombies (containers without a reaping init) do not count
+	local p
+	for p in $(pgrep -x dnsmasq 2>/dev/null || true); do
+		[[ "$(sed 's/^.*) //' "/proc/$p/stat" 2>/dev/null | cut -d' ' -f1)" == [ZX] ]] || {
+			echo up
+			return 0
+		}
+	done
+	echo down
+}
 tplsum() { python3 -c 'import sqlite3,sys,hashlib; v=sqlite3.connect(sys.argv[1]).execute("SELECT value FROM settings WHERE key=?", ("xrayTemplateConfig",)).fetchone()[0]; print(hashlib.sha256(v.encode()).hexdigest())' "$XDB"; }
 tplhas() { python3 -c 'import sqlite3,sys,json; t=json.loads(sqlite3.connect(sys.argv[1]).execute("SELECT value FROM settings WHERE key=?", ("xrayTemplateConfig",)).fetchone()[0]); d=t["dns"]; sys.exit(0 if d["servers"][0]["address"]=="127.0.0.1" and d["hosts"]["panel.example.com"]=="203.0.113.10" else 1)' "$XDB"; }
 resolves() { getent ahostsv4 cloudflare.com >/dev/null 2>&1; }
@@ -184,9 +193,11 @@ dry_clean() {
 		[[ -z "$(find /etc -newer "$T0" -name '*qzop*' 2>/dev/null)" ]]
 }
 lo_only() {
+	# every :53 listener that is not resolved's stub must be 127.0.0.1
+	# (owners may be hidden from ss inside containers)
 	local all
-	all=$(ss -H -lntup 'sport = :53' 2>/dev/null | grep dnsmasq || true)
-	[[ -n "$all" ]] && ! grep -v '127.0.0.1:53' <<<"$all" | grep -q .
+	all=$(ss -H -lntup 'sport = :53' 2>/dev/null | grep -v 'systemd-resolve' || true)
+	[[ -n "$all" ]] && ! awk '{ print $5 }' <<<"$all" | grep -v '^127\.0\.0\.1:53$' | grep -q .
 }
 no_dns_files() {
 	[[ -z "$(find /etc/dnsmasq.d /etc/systemd/resolved.conf.d /etc/systemd/system/dnsmasq.service.d -name '*qzop*' 2>/dev/null)" ]]
