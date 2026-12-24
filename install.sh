@@ -129,6 +129,13 @@ validate_source() {
 		[[ -f "$src/$f" ]] || fail "source is missing $f"
 		bash -n "$src/$f" || fail "syntax error in $f"
 	done
+	# files newer versions added: required only when this version loads them,
+	# so that --ref with an older release keeps working
+	# shellcheck disable=SC2016  # the literal text of qzop's source lines
+	while IFS= read -r f; do
+		[[ -f "$src/$f" ]] || fail "source is missing $f"
+		bash -n "$src/$f" || fail "syntax error in $f"
+	done < <(sed -n 's#^source "$QZOP_HOME/\(lib/[a-z]*\.sh\)"$#\1#p' "$src/qzop")
 	for f in "$src"/modules/*.sh; do
 		[[ -f "$f" ]] || continue
 		bash -n "$f" || fail "syntax error in ${f#"$src"/}"
@@ -200,6 +207,36 @@ local_dns_ok() {
 	fi
 }
 
+# What calls the qzop command from a tunnel's unit, and the opt-in extras.
+# Unit files only, picked up by the caller's daemon-reload: no tunnel and no
+# dnsmasq is restarted or stopped.
+remove_hooks() {
+	local d=/etc/systemd/system f n=0
+	if have systemctl; then systemctl stop 'qzop-reassert@*.service' >/dev/null 2>&1 || true; fi
+	[[ -f "$d/qzop-reassert@.service" ]] && rm -f -- "$d/qzop-reassert@.service" && n=1
+	for f in "$d"/*.service.d/99-qzop.conf; do
+		grep -qs '^ExecStartPost=.*qzop-reassert@' "$f" || continue
+		# the open-file limit in the same file is tuning: it stays
+		sed -i '/^ExecStartPost=.*qzop-reassert@/d' "$f"
+		n=1
+	done
+	((n)) && ok "tunnel start hook (qzop-reassert@) removed, no tunnel restarted"
+	n=0
+	for f in "$d"/*.service.d/99-qzop-lock.conf; do
+		[[ -f "$f" ]] || continue
+		rm -f -- "$f"
+		rmdir -- "${f%/*}" 2>/dev/null || true
+		n=1
+	done
+	((n)) && ok "opt-in kernel-settings lock removed (each tunnel drops it at its next restart)"
+	if [[ -f "$d/qzop-dnsmasq-boot.service" ]]; then
+		if have systemctl; then systemctl disable qzop-dnsmasq-boot.service >/dev/null 2>&1 || true; fi
+		rm -f -- "$d/qzop-dnsmasq-boot.service"
+		ok "opt-in dnsmasq fast boot removed (dnsmasq keeps running; next boot is the distribution's own)"
+	fi
+	return 0
+}
+
 uninstall() {
 	local purge=$1
 	if ((purge)); then
@@ -222,8 +259,9 @@ uninstall() {
 		rm -f -- "/etc/systemd/system/$u"
 		removed=1
 	done
-	if ((removed)) && have systemctl; then systemctl daemon-reload >/dev/null 2>&1 || true; fi
 	((removed)) && ok "qzop-guardian / qzop-logrotate timers removed"
+	remove_hooks
+	if have systemctl && [[ -d /run/systemd/system ]]; then systemctl daemon-reload >/dev/null 2>&1 || true; fi
 	[[ -L "$QZOP_BIN" ]] && rm -f -- "$QZOP_BIN"
 	[[ -d "$QZOP_PREFIX" ]] && rm -rf -- "$QZOP_PREFIX"
 	[[ -d "$QZOP_PREFIX.prev" ]] && rm -rf -- "$QZOP_PREFIX.prev"

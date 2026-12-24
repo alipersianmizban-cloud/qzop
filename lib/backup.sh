@@ -44,6 +44,9 @@
 _QZOP_BACKUP_LOADED=1
 
 : "${QZOP_BACKUP_KEEP:=15}"
+: "${QZOP_GUARD_KEEP:=10}" # automatic ones: guardian, emergency, pre-rollback
+# who takes the snapshot: "" (an admin's command) or "guardian"
+QZOP_BK_ORIGIN=""
 QZOP_LAST_SNAPSHOT=""
 QZOP_BK_PROTECT=""   # snapshot id that pruning must never delete (rollback source)
 
@@ -265,35 +268,6 @@ _bk_capture_sysctl() {
 	_bk_entry sysctl "(runtime)" sysctl/runtime.conf "$(_bk_sha "$_bk_staging/sysctl/runtime.conf")" - - 0 - "keys=$n"
 }
 
-# Root qdisc of an interface as "kind", or "mq:<child-kind>" for multiqueue
-# roots (the per-queue children are what default_qdisc actually changes).
-bk_root_qdisc() {
-	run_to 5 tc qdisc show dev "$1" 2>/dev/null | bk_parse_root_qdisc || echo "-"
-}
-
-# stdin: `tc qdisc show [dev X]` -> "kind" | "mq:<child>" | "-"
-# Children of the default root (handle 0:) are printed as "parent :1".
-bk_parse_root_qdisc() {
-	awk '
-		# "qdisc KIND HANDLE [dev IFACE] root|parent X ..." (dev is omitted with "show dev")
-		$1 == "qdisc" {
-			for (i = 4; i <= NF; i++) {
-				if ($i == "root") { kind = $2; h = $3; break }
-				if ($i == "parent") { child[++n] = $2; par[n] = $(i + 1); break }
-			}
-		}
-		END {
-			if (kind == "") { print "-"; exit }
-			if (kind == "mq") {
-				c = "-"
-				for (i = 1; i <= n; i++)
-					if (index(par[i], h) == 1 || (h == "0:" && substr(par[i], 1, 1) == ":")) { c = child[i]; break }
-				print "mq:" c; exit
-			}
-			print kind
-		}'
-}
-
 # Runtime per-interface state that lives only in the kernel (not in files):
 # "iface<TAB>txqueuelen<TAB>root-qdisc (kind | mq:child)<TAB>rps masks (rx-0=..;rx-1=..)"
 bk_netdev_state() {
@@ -492,6 +466,7 @@ backup_create() {
 		_bk_meta_line KERNEL "$(uname -r)"
 		_bk_meta_line QZOP_VERSION "$QZOP_VERSION"
 		_bk_meta_line REASON "$reason"
+		_bk_meta_line ORIGIN "${QZOP_BK_ORIGIN:-admin}"
 		_bk_meta_line ENTRIES "$entries"
 		printf 'COMPLETE=1\n'
 	} >"$_bk_staging/meta.env"
@@ -507,25 +482,48 @@ backup_create() {
 	printf '%s\n' "$id"
 }
 
-# Keep the newest QZOP_BACKUP_KEEP complete snapshots. Baselines (reason
-# "baseline:*") are counted apart: the newest QZOP_BASELINE_KEEP survive any
-# number of guardian/module snapshots, so --compare keeps its reference.
+# Three pools, each pruned on its own, so that automatic snapshots can never
+# push an admin's restore points out:
+#   baseline   "baseline:*"                               QZOP_BASELINE_KEEP (3)
+#   auto       taken by the guardian (ORIGIN=guardian, "phase5:guardian-*"),
+#              and every "pre-rollback:*" safety copy     QZOP_GUARD_KEEP (10)
+#   user       everything else                            QZOP_BACKUP_KEEP (15)
 : "${QZOP_BASELINE_KEEP:=3}"
-_bk_is_baseline() { [[ "$(bk_meta "$1" REASON 2>/dev/null || true)" == baseline:* ]]; }
+# bk_pool ID -> baseline | auto | user
+bk_pool() {
+	local reason
+	reason=$(bk_meta "$1" REASON 2>/dev/null || true)
+	case "$reason" in
+	baseline:*) echo baseline ;;
+	pre-rollback:* | phase5:guardian-*) echo auto ;;
+	*) if [[ "$(bk_meta "$1" ORIGIN 2>/dev/null || true)" == guardian ]]; then echo auto; else echo user; fi ;;
+	esac
+}
 _bk_prune() {
-	local -a regular=() bases=()
+	local -a user=() bases=() auto=()
 	local id
 	for id in $(bk_list_ids); do
-		if _bk_is_baseline "$id"; then bases+=("$id"); else regular+=("$id"); fi
+		case "$(bk_pool "$id")" in
+		baseline) bases+=("$id") ;;
+		auto) auto+=("$id") ;;
+		*) user+=("$id") ;;
+		esac
 	done
 	if is_uint "$QZOP_BASELINE_KEEP" && ((${#bases[@]} > QZOP_BASELINE_KEEP)); then
 		_bk_prune_ids "$((${#bases[@]} - QZOP_BASELINE_KEEP))" "${bases[@]}"
 	fi
-	if is_uint "$QZOP_BACKUP_KEEP" && ((${#regular[@]} > QZOP_BACKUP_KEEP)); then
-		_bk_prune_ids "$((${#regular[@]} - QZOP_BACKUP_KEEP))" "${regular[@]}"
+	if is_uint "$QZOP_GUARD_KEEP" && ((${#auto[@]} > QZOP_GUARD_KEEP)); then
+		_bk_prune_ids "$((${#auto[@]} - QZOP_GUARD_KEEP))" "${auto[@]}"
+	fi
+	if is_uint "$QZOP_BACKUP_KEEP" && ((${#user[@]} > QZOP_BACKUP_KEEP)); then
+		_bk_prune_ids "$((${#user[@]} - QZOP_BACKUP_KEEP))" "${user[@]}"
 	fi
 	return 0
 }
+
+# rc 0 when the guardian froze a resource on this snapshot: its rollback did
+# not complete and an admin was told to run it again
+_bk_awaited() { grep -qF -- "qzop --rollback $1" "${QZOP_GD_STATE_DIR:-/var/lib/qzop/guardian}/state.tsv" 2>/dev/null; }
 
 # _bk_prune_ids COUNT ID... : delete the first COUNT ids (given oldest first)
 _bk_prune_ids() {
@@ -536,7 +534,8 @@ _bk_prune_ids() {
 		i=$((i + 1))
 		[[ "$id" == "$QZOP_LAST_SNAPSHOT" || "$id" == "$QZOP_BK_PROTECT" ]] && continue
 		_bk_valid_id "$id" || continue
-		log_info "pruning old snapshot $id (keep=$QZOP_BACKUP_KEEP, baselines=$QZOP_BASELINE_KEEP)"
+		_bk_awaited "$id" && continue
+		log_info "pruning old snapshot $id (keep: user $QZOP_BACKUP_KEEP, automatic $QZOP_GUARD_KEEP, baselines $QZOP_BASELINE_KEEP)"
 		rm -rf -- "${QZOP_BACKUP_ROOT:?}/$id"
 		printf '%s\t%s\tpruned\t-\n' "$(date -Is)" "$id" >>"$QZOP_BACKUP_ROOT/history.log"
 	done
@@ -585,9 +584,9 @@ backup_list() {
 	for id in "${ids[@]}"; do
 		printf '%-20s %-26s %7s %8s  %s\n' "$id" "$(bk_meta "$id" CREATED_AT || echo '?')" \
 			"$(bk_meta "$id" ENTRIES || echo '?')" "$(du -sh -- "$QZOP_BACKUP_ROOT/$id" 2>/dev/null | awk '{print $1}')" \
-			"$(bk_meta "$id" REASON || echo '?')"
+			"$(bk_meta "$id" REASON || echo '?')$([[ "$(bk_pool "$id")" == auto ]] && echo ' [auto]')"
 	done
-	printf '\n%slatest = newest non-"pre-rollback" snapshot; undo = newest pre-rollback snapshot%s\n' "$C_DIM" "$C_RESET"
+	printf '\n%slatest = newest snapshot of your own runs (not the [auto] ones); undo = newest pre-rollback snapshot%s\n' "$C_DIM" "$C_RESET"
 }
 
 # bk_resolve latest|undo|baseline|<id>|<unique prefix>  -> id
@@ -601,7 +600,9 @@ bk_resolve() {
 		local i
 		for ((i = ${#ids[@]} - 1; i >= 0; i--)); do
 			reason=$(bk_meta "${ids[i]}" REASON || true)
-			if [[ "$spec" == latest && "$reason" != pre-rollback* ]] ||
+			# "latest" undoes the admin's last change. A guardian snapshot
+			# holds the drift it repaired: going back there needs its id.
+			if [[ "$spec" == latest && "$(bk_pool "${ids[i]}")" != auto ]] ||
 				[[ "$spec" == undo && "$reason" == pre-rollback* ]]; then
 				printf '%s\n' "${ids[i]}"
 				return 0
@@ -1153,6 +1154,34 @@ _rb_restart_live() { # UNIT
 	run_to "$QZOP_SVC_WAIT" systemctl try-restart "$1"
 }
 
+# A full rollback to a snapshot that does not hold /etc/hosts (every one
+# before v1.1.0): only the line qzop appended goes, the admin's stay.
+_rb_strip_hosts() { # SNAP
+	local f=/etc/hosts tmp
+	grep -qF -- "$QZ_HOSTS_MARK" "$f" 2>/dev/null || return 0
+	awk -F'\t' '$2 == "/etc/hosts" { f = 1 } END { exit !f }' "$QZOP_BACKUP_ROOT/$1/manifest.tsv" && return 0
+	tmp=$(mktemp)
+	grep -vF -- "$QZ_HOSTS_MARK" "$f" >"$tmp" || true
+	if qz_replace_content "$f" "$tmp"; then log_ok "removed qzop's line from $f"; else log_warn "could not remove qzop's line from $f"; fi
+	rm -f -- "$tmp"
+	return 0
+}
+
+# A full rollback to a snapshot of an older qzop: units that version did not
+# know (so they are not among the snapshot's paths) are qzop's and go as well.
+_rb_drop_newer() { # SNAP
+	local u d=/etc/systemd/system
+	for u in "$RA_TEMPLATE" qzop-dnsmasq-boot.service; do
+		[[ -f "$d/$u" ]] || continue
+		awk -F'\t' -v p="$d/$u" '$2 == p { f = 1 } END { exit !f }' "$QZOP_BACKUP_ROOT/$1/roots.tsv" 2>/dev/null && continue
+		if [[ "$u" != *@* ]] && has_systemd; then run_to 30 systemctl disable --quiet "$u" 2>/dev/null || true; fi
+		rm -f -- "$d/$u"
+		RB_DAEMON_RELOAD=1
+		log_ok "removed $d/$u (newer than this snapshot)"
+	done
+	return 0
+}
+
 rollback_usage() {
 	cat <<EOF
 Usage: qzop --rollback [latest|undo|baseline|SNAPSHOT_ID|PREFIX] [--dry-run] [--diff] [--yes]
@@ -1252,6 +1281,9 @@ rollback_main() {
 		errors=$((errors + perr))
 	fi
 
+	# the sysctl file and the live keys change together from here on: a tunnel
+	# that restarts now must not have its hook write the old file's values back
+	qz_kstate_lock 10 || log_warn "the kernel-state lock is still held: continuing"
 	for ((i = 0; i < ${#RB_ACT[@]}; i++)); do
 		local p=${RB_PATH[i]}
 		case "${RB_ACT[i]}" in
@@ -1344,6 +1376,10 @@ rollback_main() {
 		_rb_restore_netdev || nerr=$?
 		errors=$((errors + nerr))
 	fi
+	qz_kstate_unlock
+	if ((!RB_SCOPED)); then _rb_strip_hosts "$snap"; fi
+
+	if ((!RB_SCOPED)); then _rb_drop_newer "$snap"; fi
 
 	# Services
 	if has_systemd && ((RB_DAEMON_RELOAD)); then
@@ -1351,6 +1387,11 @@ rollback_main() {
 			log_ok "systemd daemon-reload"
 		else
 			errors=$((errors + 1))
+		fi
+		# the tunnel start hook went with its template: end what still runs of
+		# it (a cgroup of its own, no tunnel is in there)
+		if [[ ! -e "$RA_UNIT_DIR/$RA_TEMPLATE" ]]; then
+			run_to 15 systemctl stop 'qzop-reassert@*.service' >/dev/null 2>&1 || true
 		fi
 	fi
 	# qzop-managed units back to their snapshot run state (after the files,

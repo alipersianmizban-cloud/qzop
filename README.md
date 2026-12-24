@@ -8,7 +8,7 @@ qzop never applies static templates. Every finding and (from Phase 2 on) every
 change is derived from live measurements taken on the server itself. Every
 state-changing action is snapshotted first and can be rolled back.
 
-> **Status: v1.0.5 (module-scoped rollback, multi-Backhaul isolation, dnsmasq on Ubuntu 26.04).** Deep read-only profiler with a
+> **Status: v1.1.0 (zero-drift self-healing: per-tunnel re-assert hook, guardian fast path).** Deep read-only profiler with a
 > health score; snapshots and rollback; an adaptive kernel / socket / conntrack /
 > NIC+TUN tuner (`--tune-kernel`); a measured local DNS cache that xray uses
 > through the OS resolver (`--tune-dns`); a Backhaul tunnel optimizer
@@ -38,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/in
 Options go after `bash -s --`, for example to install a specific branch or tag:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash -s -- --ref v1.0.5
+curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash -s -- --ref v1.1.0
 ```
 
 The installer puts qzop in `/opt/qzop`, links `/usr/local/bin/qzop`, installs
@@ -46,8 +46,9 @@ only missing lightweight diagnostic packages (`iproute2`, `dnsutils`, `jq`,
 `iputils-ping`, `ethtool`; skip with `--no-deps`), checks every file with
 `bash -n`, swaps the install directory with renames, and verifies the result.
 Uninstall with `sudo bash /opt/qzop/install.sh --uninstall`: the command, `/opt/qzop`
-and the qzop-guardian/qzop-logrotate timers go (a running guardian tick is
-waited for, never killed half way); snapshots and logs are kept, and tuning
+the qzop-guardian/qzop-logrotate timers, the tunnel start hook and the opt-in
+units go, without restarting a tunnel (a running guardian tick is waited for,
+never killed half way); snapshots and logs are kept, and tuning
 stays in effect. `--uninstall --purge` first runs `qzop --rollback baseline --yes`
 (every qzop change undone, resolv.conf back to what it was), then removes qzop.
 Either way it warns if `/etc/resolv.conf` would point at a silent `127.0.0.1`.
@@ -56,7 +57,7 @@ Each release (`vX.Y.Z` tag) also publishes `qzop-vX.Y.Z.tar.gz`, `install.sh` an
 `SHA256SUMS` on the GitHub release page, for offline installs:
 
 ```bash
-sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v1.0.5.tar.gz
+sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v1.1.0.tar.gz
 ```
 
 ### Updating
@@ -64,7 +65,7 @@ sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v1.0.5.tar.gz
 ```bash
 sudo qzop --update                 # same ref as installed (or QZOP_UPDATE_REF), atomic swap
 sudo qzop --update --check         # is there a newer commit? (rc 10 = yes)
-sudo qzop --update --ref v1.0.5    # a specific branch / tag / commit
+sudo qzop --update --ref v1.1.0    # a specific branch / tag / commit
 sudo qzop --update --from qzop.tar.gz   # offline / air-gapped servers
 sudo qzop --update --revert        # swap back to the previous install
 ```
@@ -84,7 +85,8 @@ A failed download or a bad archive leaves the installed version byte-for-byte in
 keys are accepted, with safe characters only, and environment variables win:
 `QZOP_ROLE` (`iran`|`kharej`), `QZOP_BACKUP_KEEP`, `QZOP_DNS_TEST_DOMAIN`,
 `QZOP_LIVE_BPS`, `QZOP_IDLE_BURN_CPU`, `QZOP_REPO`, `QZOP_UPDATE_REF`, `QZOP_TXQUEUELEN`,
-`QZOP_BASELINE_KEEP`, `QZOP_LOCK_WAIT`, and the guardian's `QZOP_GUARD_*` keys (see
+`QZOP_BASELINE_KEEP`, `QZOP_GUARD_KEEP`, `QZOP_REASSERT_HOOK` (`0` = no start hook),
+`QZOP_REASSERT_SECS` (30), `QZOP_LOCK_WAIT`, and the guardian's `QZOP_GUARD_*` keys (see
 below). Numeric keys accept whole numbers only; anything else is reported and
 ignored.
 
@@ -191,8 +193,8 @@ Each run first measures the host with the same code as `--audit` (silently,
 | BBR target or live | `tcp_notsent_lowat=131072` (only replaces the kernel's "unlimited" default) |
 | kharej-exit role with ≥ 1000 established + TIME_WAIT sockets (`--port-range` / `--no-port-range`) | `ip_local_port_range` widened to `10240 65535` (never narrowed); the **static** service ports in the new range go into `ip_local_reserved_ports` first: TCP listeners, UDP sockets bound outside the current ephemeral range, inbound ports from xray `config.json` / `x-ui.db`, backhaul `bind_addr`, WireGuard. The thousands of unconnected UDP sockets xray holds for outbound traffic are never reserved (that would starve the pool being widened). Existing reservations are kept and recorded (`# qzop-reserved-before:`); the list is written in the kernel's compacted `a-b` form and compared as a port set, so compaction or ports reserved later by others never fail verify. A list over 3800 bytes (one procfs page) leaves the range alone |
 | `tcp_available_congestion_control`, module tree | `bbr` + `fq`; `modprobe tcp_bbr` and `/etc/modules-load.d/99-qzop-bbr.conf` when BBR is a module; current algorithm kept when the kernel has no BBR |
-| softnet drops / `time_squeeze` in the window | `netdev_max_backlog` (doubled when dropping), `netdev_budget`/`_usecs` only when squeezed |
-| conntrack fill and drops | `nf_conntrack_max` ≈ 5 % of RAM (≥ 2× live count), buckets = max/4 rounded up to the kernel's hash step (PAGE_SIZE/8 = 512 buckets on 4 KiB pages, so the value written is the value read back; a kernel-rounded live value up to max(4096, one step) above the target is accepted by verify, the guardian and the post-restart re-assert, never a false drift or rollback) (also as a module option), `tcp_timeout_established` 7200 only when ≥ 50 % full or dropping |
+| softnet drops / `time_squeeze` in the window | `netdev_max_backlog` (doubled when dropping); `netdev_budget`/`_usecs` when squeezes are frequent in the window, between two guardian ticks or on average since boot, **and** the CPU has headroom; once saved, a quiet re-run keeps them |
+| conntrack fill and drops | `nf_conntrack_max` ≈ 5 % of RAM (≥ 2× live count), buckets = max/4 rounded up to the kernel's hash step (PAGE_SIZE/8 = 512 buckets on 4 KiB pages, so the value written is the value read back; a kernel-rounded live value up to max(4096, one step) above the target is accepted by verify, the guardian and the post-restart re-assert, never a false drift or rollback) (also as a module option), `tcp_timeout_established` 7200 only when ≥ 50 % full or dropping (once saved, a quiet re-run keeps it) |
 | NET_RX softirq share, ksoftirqd CPU, RX queues | RPS/RFS only with ≥ 2 vCPU, fewer RX queues than CPUs and a measured single-core hotspot (`--no-rps`/`--force-rps`) |
 | TX drops per interface, tunnel verdict | `txqueuelen` 2000 (4000 when dropping) on the default NIC and active `backhaul*`/`tun*`/`gre*` interfaces; never on a STALLED tunnel; persisted with udev for re-created TUNs |
 | `/proc/sys` writability, capabilities | host-locked keys (LXC/OpenVZ/Docker) are skipped and not persisted, so boot-time `sysctl --system` stays clean |
@@ -276,6 +278,17 @@ Files it may create: `/etc/dnsmasq.d/99-qzop-dns.conf`,
 `/etc/dhcp/dhclient-enter-hooks.d/99-qzop-dns`. Edited (snapshotted):
 `/etc/resolv.conf`, `/etc/dnsmasq.conf`, `/etc/x-ui/x-ui.db`.
 
+**`/etc/hosts`**: when the server's own hostname resolves nowhere (sudo and sshd
+then wait for DNS), one line `127.0.1.1 <hostname> # added by qzop` is appended;
+nothing else in the file changes. If cloud-init manages the file
+(`manage_etc_hosts`), it is only reported: an edit would be gone at the next boot.
+
+**Opt-in `--fast-boot`** (Ubuntu 26.04, canary): its `dnsmasq.service` waits for
+`network-online.target`, up to 120 s without DNS at boot. `sudo qzop --tune-dns
+--fast-boot` adds `qzop-dnsmasq-boot.service`, which starts dnsmasq without that
+wait; dnsmasq's own unit is unchanged and nothing restarts now. `--no-fast-boot`
+removes it.
+
 ## Phase 4a: Backhaul tunnel optimizer (`--tune-tunnels`)
 
 | Evidence | Decision |
@@ -309,7 +322,44 @@ starts or restarts a Backhaul unit (this module, its revert, a rollback, the
 guardian's tunnel heal) and `/etc/sysctl.d/99-qzop-net.conf` exists, it runs
 `sysctl -p` on that file as soon as the unit is up and again after the settle
 window, and logs which keys the tunnel had overwritten. A restart outside qzop
-(systemd `Restart=`) is caught by the guardian's kernel drift check.
+(systemd `Restart=`, `systemctl restart`, a crash loop) is covered by the
+**start hook** below, and by the guardian's fast path on its next tick.
+
+### Zero drift: the start hook (`qzop-reassert@<unit>.service`)
+
+`--tune-kernel`, `--tune-tunnels` and `--apply` write one more line into each
+tunnel's `99-qzop.conf` drop-in, and one template unit per host. Rolling it out
+needs a `daemon-reload` only: no tunnel is restarted, and it works from the
+tunnel's next start on.
+
+```ini
+ExecStartPost=-+/usr/bin/systemctl --no-block restart qzop-reassert@%N.service
+```
+
+For ~30 s after every start the hook compares the saved sysctls with the live
+ones (4×/s for the first 10 s, then 1×/s), writes back **only what drifted**, and
+sets `txqueuelen` / the qdisc of the device that unit's own processes hold open.
+Each repair is a line in `guardian.jsonl`.
+
+- The tunnel is active at once (`--no-block`); a missing, failing or killed hook
+  never fails it (`-`), and the hook's unit is bound to nothing.
+- Isolation: a hook never looks up another unit's process, interface, queue or
+  MSS rule. The sysctls are host-wide, with one saved value for all tunnels.
+- `--tune-kernel` and a rollback hold a short lock while they change the saved
+  file and the live values together, so a hook never writes an old value back.
+- Off: `QZOP_REASSERT_HOOK=0` in `/etc/qzop/qzop.conf`, then `qzop --tune-kernel`.
+
+### Opt-in: `--lock-sysctl` (canary, one tunnel at a time)
+
+`sudo qzop --tune-tunnels --only UNIT --lock-sysctl` stops the overwrite at its
+source: `ReadOnlyPaths=` in that unit's own `99-qzop-lock.conf` makes
+`tcp_congestion_control`, `rmem_max` and `wmem_max` read-only for that unit's
+processes. It costs **one restart of that tunnel**. If the tunnel does not pass
+its health gate (a binary may treat the refused write as fatal), the lock is
+removed and the tunnel restarted without it. `--unlock-sysctl` removes it
+without a restart (the process drops it at its next one). The documented
+alternative stays `auto_tuning = false` in the tunnel's config.
+
 `--verify` checks units, interfaces (UP, MTU, txqueuelen),
 the mtu qzop set (drift = FAIL), traffic, `LimitNOFILE` (loaded and live) and
 units qzop disabled; state lives in `/etc/qzop/99-qzop-tunnels.tsv`.
@@ -345,7 +395,8 @@ pass is **Detect → Snapshot → Act → Verify live → Confirm or Roll back**
 
 | Check | Detects | Acts (each through the module runner: snapshot, verify, auto-rollback) |
 |---|---|---|
-| kernel | `--tune-kernel --verify` drift: BBR, fq, `tcp_slow_start_after_idle=0`, buffers, conntrack, txqueuelen | re-applies the kernel module (no tunnel restart) |
+| kernel, fast path | first thing in every tick, before the audit: saved sysctls, txqueuelen and qdisc that something overwrote | writes them back and reads them back in milliseconds, **no snapshot** (the saved file is the reference and does not change). `QZOP_GUARD_OVERWRITE` (3) repairs within an hour are reported as `REPEATED OVERWRITE`, with the tunnels that have `auto_tuning = true`. Off: `QZOP_GUARD_FAST=0` |
+| kernel | what is left: `--tune-kernel --verify` drift: BBR, fq, `tcp_slow_start_after_idle=0`, buffers, conntrack, txqueuelen | re-applies the kernel module (no tunnel restart) |
 | dns | dnsmasq down or `127.0.0.1` silent, resolv.conf not on 127.0.0.1 (every tick, journal-silent); full closed-loop verify (x-ui.db / xray `config.json` drift, cache MISS→HIT, counters) every `QZOP_GUARD_DNS_VERIFY`=30 min or at once when the light check fails | restarts dnsmasq (not running: at once; running but silent: after a confirming tick; start job still queued at boot: left to systemd). Liveness is asked from dnsmasq's own memory, so dead upstreams never cause a restart. Heals drift seen on 2 consecutive ticks with `--tune-dns --keep-upstreams`; every 6 h re-benchmarks upstreams and switches only when **2 of the last 3** benchmarks agree (cache flushed) |
 | dns emergency | dnsmasq cannot come back | **fail-safe**: resolv.conf → the fastest healthy upstream immediately (snapshotted, `getent` checked, else rolled back); back to the cache once dnsmasq answers |
 | tunnels | unit failed, auto-restart loop, NRestarts jump between ticks (≥ 3), STALLED for 2 consecutive ticks | `reset-failed` + restart, proven by a stable PID and a draining queue; units the admin disabled are never touched, nor a failed leftover unit whose interface or config a running tunnel uses (reported once) |
@@ -361,7 +412,8 @@ Guards against flapping and runaway automation:
   for 6 h with the reason recorded, then gets one half-open trial (a failure
   re-freezes at once). A drift for which the module finds nothing to change is
   not a failure: the next look is put off (2 min … 1 h), the breaker stays
-  closed. A rollback that did not complete freezes at once. A healthy full
+  closed. A rollback that did not complete freezes at once. A half-open DNS
+  breaker is tested on the next tick, not at the next scheduled full verify. A healthy full
   verify resets the counters. `qzop --guardian-unfreeze KEY|all` resets it.
 - **SSH dead-man switch**: the SSH ports listening before the tick (sshd,
   dropbear, socket-activated `ssh.socket`) must still listen after every
@@ -439,6 +491,11 @@ SQLite online-backup API, integrity-checked), and every
 backhaul unit file, drop-in directory and config file. (Not xray's
 `config.json`: x-ui regenerates it from `x-ui.db` at every start.)
 
+- Three pools, pruned separately, so automatic snapshots never evict yours:
+  your own runs (`QZOP_BACKUP_KEEP`, 15), baselines (`QZOP_BASELINE_KEEP`, 3), and
+  automatic ones, marked `[auto]` in `--list-backups` (guardian, DNS emergency,
+  pre-rollback; `QZOP_GUARD_KEEP`, 10). `--rollback` / `latest` picks your newest
+  own snapshot, never a guardian's; `undo` picks the newest pre-rollback one.
 - Snapshots are built in a hidden staging directory and published with one `rename(2)`.
 - Rollback verifies `SHA256SUMS` first and refuses a corrupted snapshot.
 - It shows a plan (`--dry-run --diff`), asks for confirmation (`--yes` to skip),
@@ -493,8 +550,10 @@ tests/unit_disk.sh         # journald cap, swap decision table, logrotate covera
 sudo tests/unit_guardian.sh  # backoff, rate limit, breaker + half-open, 2-of-3, stall hysteresis, SSH dead-man, JSON trail
 sudo tests/unit_compare.sh   # compare verdicts/tolerances, baseline pruning, MSS table (nft -c)
 sudo tests/test_update.sh  # updater: staging, corrupt/truncated archives, revert (QZOP_TEST_NETWORK=1 for GitHub)
+tests/unit_drift.sh        # re-assert engine, fast path, snapshot pools, sticky keys, /etc/hosts, opt-ins
 sudo tests/test_systemd.sh # test VM / CI only: 125 s network-online.target, x-ui untouched by foreign
-                           # rollbacks, two tunnels + leftover units, dead upstreams
+                           # rollbacks, two tunnels + leftover units, dead upstreams, start hook with
+                           # two tunnels + crash loop, renamed TUN, uninstall, opt-in lock + boot unit
 sudo tests/smoke.sh        # test VM / CI only: really applies and rolls back Phases 2-5
                            # (fake TUN tunnels + a veth peer in a netns for --tune-tunnels,
                            #  --apply, guardian drift heal / breaker / dead-man / DNS fail-safe)
@@ -503,11 +562,11 @@ sudo tests/smoke.sh        # test VM / CI only: really applies and rolls back Ph
 ### Releasing
 
 ```bash
-git tag -a v1.0.5 -m "qzop v1.0.5" && git push origin v1.0.5
+git tag -a v1.1.0 -m "qzop v1.1.0" && git push origin v1.1.0
 ```
 
 The `release` workflow re-runs ShellCheck and the unit tests, checks that the
-tag equals `QZOP_VERSION`, and publishes `qzop-v1.0.5.tar.gz`, `install.sh` and
+tag equals `QZOP_VERSION`, and publishes `qzop-v1.1.0.tar.gz`, `install.sh` and
 `SHA256SUMS` on the GitHub release.
 ```
 

@@ -34,7 +34,9 @@
 #   /etc/udev/rules.d/99-qzop-rps.rules          RPS/RFS masks on the default NIC
 #   /etc/security/limits.d/99-qzop-nofile.conf   PAM sessions
 #   /etc/systemd/system.conf.d/99-qzop-nofile.conf  DefaultLimitNOFILE
-#   /etc/systemd/system/<unit>.service.d/99-qzop.conf  LimitNOFILE (x-ui, backhaul*)
+#   /etc/systemd/system/<unit>.service.d/99-qzop.conf  LimitNOFILE (x-ui, backhaul*),
+#                                                and for tunnels the start hook
+#   /etc/systemd/system/qzop-reassert@.service   that hook (lib/reassert.sh)
 # ---------------------------------------------------------------------------
 qz_module_register kernel 2 --tune-kernel ready "Adaptive kernel / socket / conntrack / limits / NIC+TUN tuner"
 
@@ -562,6 +564,26 @@ _kz_want() {
 
 _kz_note() { KZ_NOTES+=("$*"); }
 
+# _kz_saved KEY -> the value an earlier run persisted for it (nothing if none).
+# Some targets are chosen from evidence that disappears once they are in
+# effect, or in a quiet hour (softirq squeezes, conntrack pressure, socket
+# counts). Left out of a re-rendered 99-qzop-net.conf, such a key would stay
+# right until the next reboot and then silently fall back to the default:
+# what is saved stays saved.
+_kz_saved() {
+	local f
+	f=$(kz_path "$KZ_F_SYSCTL")
+	[[ -r "$f" ]] || return 0
+	awk -v k="$1" '
+		/^[[:space:]]*#/ { next }
+		{ i = index($0, "="); if (!i) next
+		  n = substr($0, 1, i - 1); v = substr($0, i + 1)
+		  gsub(/[[:space:]]/, "", n); sub(/^-/, "", n)
+		  gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+		  if (n == k) r = v }
+		END { if (r != "") print r }' "$f"
+}
+
 # Keys this kernel rejected on an earlier run (same kernel release): we do not
 # retry them on every run, which keeps re-runs idempotent.
 _kz_known_unsupported() {
@@ -993,7 +1015,9 @@ _kz_plan_ports() {
 	est=$(_kz_num sockets/tcp_estab)
 	tw=$(_kz_num sockets/tcp_timewait)
 	conc=$((est + tw))
-	if ((KZ_PORTS_FORCE == 0)); then
+	local kept=""
+	kept=$(_kz_saved net.ipv4.ip_local_port_range)
+	if ((KZ_PORTS_FORCE == 0)) && [[ -z "$kept" ]]; then
 		[[ "$role" == kharej-exit ]] || return 0
 		if ((conc < KZ_PORTS_MIN_CONC)); then
 			_kz_note "ephemeral port range left alone: $conc estab+timewait sockets (< $KZ_PORTS_MIN_CONC); --port-range forces it"
@@ -1003,7 +1027,10 @@ _kz_plan_ports() {
 	cur=$(kz_live net.ipv4.ip_local_port_range) || return 0
 	read -r lo hi <<<"$cur"
 	is_uint "${lo:-}" && is_uint "${hi:-}" || return 0
+	# a range saved by an earlier run is the target, however quiet it is now
+	# (live has it already, unless the key drifted)
 	nlo=$lo nhi=65535
+	if [[ "$kept" =~ ^[0-9]+[[:space:]]+[0-9]+$ ]] && ((${kept%%[[:space:]]*} < nlo)); then nlo=${kept%%[[:space:]]*}; fi
 	((nlo > KZ_PORTS_LO)) && nlo=$KZ_PORTS_LO
 	((hi > nhi)) && nhi=$hi
 
@@ -1094,13 +1121,83 @@ _kz_plan_queues() {
 		t=$(kz_max "$t" "$d")
 	fi
 	_kz_want net.core.netdev_max_backlog "$t" "per-CPU ingress backlog; window drops=$drops (RAM tier ${KZ_TIER_LABEL[KZ_TIER]}, $KZ_CPUS vCPU)"
-	if ((sq > 0)); then
+	# netdev_budget: how often softirq stopped with packets still waiting
+	# (time_squeeze), as a rate over the best evidence there is: this window,
+	# the busiest stretch between two guardian ticks, the average since boot.
+	local rate why saved saved_us head=1
+	IFS=$'\t' read -r rate why <<<"$(kz_squeeze_judge "$sq" "$KZ_WINDOW" "$(_kz_softnet_now)" "$(kz_softnet_file)")"
+	saved=$(_kz_saved net.core.netdev_budget)
+	saved_us=$(_kz_saved net.core.netdev_budget_usecs)
+	kz_cpu_headroom "$(m_get cpu/idle_pct)" "$(m_get cpu/steal_pct)" || head=0
+	if [[ "$rate" == raise ]] && ((!head)) && [[ -z "$saved" ]]; then
+		# a longer softirq turn takes its time from the tunnel/xray processes
+		_kz_note "netdev_budget left alone: $why, but the CPU has no headroom for longer softirq turns (idle $(m_get cpu/idle_pct)%, steal $(m_get cpu/steal_pct)%)"
+	elif [[ "$rate" == raise || -n "$saved" ]]; then
+		[[ "$rate" == raise ]] || why="kept from an earlier run ($why now)"
 		cur=$(kz_live net.core.netdev_budget || echo 300)
-		_kz_want net.core.netdev_budget "$(kz_max "$cur" 600)" "softirq ran out of budget $sq time(s) in the window"
+		if [[ -n "$saved" ]]; then t=$saved; else t=$(kz_max "$cur" 600); fi
+		_kz_want net.core.netdev_budget "$t" "softirq ran out of budget: $why"
 		cur=$(kz_live net.core.netdev_budget_usecs || echo 2000)
-		_kz_want net.core.netdev_budget_usecs "$(kz_max "$cur" 8000)" "same evidence (time_squeeze)"
+		if [[ -n "$saved_us" ]]; then t=$saved_us; else t=$(kz_max "$cur" 8000); fi
+		_kz_want net.core.netdev_budget_usecs "$t" "same evidence (time_squeeze)"
 	fi
 	return 0
+}
+
+# --- time_squeeze evidence ---------------------------------------------------
+KZ_SQ_DELTA=0.2  # squeezes/s in a window or between two samples (1 in 5 s)
+KZ_SQ_BOOT=0.05  # squeezes/s on average since boot (about 4300 a day)
+KZ_SQ_KEEP=40    # samples kept (2 h of 3-minute guardian ticks)
+: "${QZOP_KZ_SOFTNET:=/var/lib/qzop/qzop-softnet.tsv}"
+kz_softnet_file() { kz_path "$QZOP_KZ_SOFTNET"; }
+
+# "boot-id epoch uptime squeezes drops" right now
+_kz_softnet_now() {
+	local d q up boot
+	read -r d q <<<"$(mx_softnet_snapshot)"
+	read -r up _ </proc/uptime
+	boot=$(read_first_line /proc/sys/kernel/random/boot_id 2>/dev/null || echo -)
+	printf '%s %s %s %s %s\n' "$boot" "$(date +%s)" "${up%%.*}" "$q" "$d"
+}
+
+# One sample per guardian tick, so that a tuning run in a quiet minute still
+# knows about the busy hour
+kz_softnet_record() {
+	local f
+	f=$(kz_softnet_file)
+	mkdir -p -- "${f%/*}" 2>/dev/null || return 0
+	{
+		tail -n "$((KZ_SQ_KEEP - 1))" -- "$f" 2>/dev/null || true
+		_kz_softnet_now
+	} | qz_write_file "$f" 0644 || true
+	return 0
+}
+
+# kz_squeeze_judge WINDOW_SQUEEZES WINDOW_S "BOOT EPOCH UPTIME SQ DROPS" FILE
+#   -> "raise|ok<TAB>evidence"
+kz_squeeze_judge() {
+	local f=$4
+	[[ -r "$f" ]] || f=/dev/null
+	awk -v wsq="$1" -v win="$2" -v now="$3" -v lim="$KZ_SQ_DELTA" -v blim="$KZ_SQ_BOOT" '
+		BEGIN { split(now, n, " "); have = 0; peak = 0 }
+		function step(e, q,   r) {
+			if (have && e - pe >= 60 && q >= pq) { r = (q - pq) / (e - pe); if (r > peak) peak = r }
+			if (!have || e - pe >= 60) { pe = e; pq = q; have = 1 }
+		}
+		NF >= 4 && $1 == n[1] && $2 + 0 <= n[2] + 0 { step($2 + 0, $4 + 0) }
+		END {
+			step(n[2] + 0, n[4] + 0)
+			w = (win > 0 ? wsq / win : 0)
+			b = (n[3] > 0 ? n[4] / n[3] : 0)
+			s = (w >= lim || peak >= lim || (b >= blim && n[3] >= 600)) ? "raise" : "ok"
+			printf "%s\t%d squeeze(s) in %d s, busiest recent stretch %.2f/s, %d since boot (%.3f/s)\n", s, wsq, win, peak, n[4], b
+		}' "$f"
+}
+
+# kz_cpu_headroom IDLE_PCT STEAL_PCT -> rc 0 when softirq may take longer turns
+kz_cpu_headroom() {
+	is_num "${1:-}" || return 0 # not measured: no reason to refuse
+	fcmp "$1" ">=" 10 && fcmp "${2:-0}" "<" 15
 }
 
 _kz_plan_conntrack() {
@@ -1132,7 +1229,10 @@ _kz_plan_conntrack() {
 	((KZ_CT_MODULE)) && KZ_CT_HASH=${KZ_CT_HASH:-$hb}
 	drops=$(($(_kz_num kernel/conntrack_drop) + $(_kz_num kernel/conntrack_early_drop)))
 	cur=$(kz_live net.netfilter.nf_conntrack_tcp_timeout_established || echo 0)
-	if is_uint "$cur" && ((cur > 7200)) && { fcmp "${pct:-0}" ">=" 50 || ((drops > 0)); }; then
+	t=$(_kz_saved net.netfilter.nf_conntrack_tcp_timeout_established)
+	if [[ -n "$t" ]]; then
+		_kz_want net.netfilter.nf_conntrack_tcp_timeout_established "$t" "kept from an earlier run (table ${pct:-0}% full / $drops drops now): expire dead flows after $((t / 3600))h, not 5 days" -
+	elif is_uint "$cur" && ((cur > 7200)) && { fcmp "${pct:-0}" ">=" 50 || ((drops > 0)); }; then
 		_kz_want net.netfilter.nf_conntrack_tcp_timeout_established 7200 "table ${pct}% full / $drops drops: expire dead flows after 2h, not 5 days" -
 	fi
 	return 0
@@ -1232,7 +1332,9 @@ _kz_plan_netdev() {
 			fi
 		fi
 		# qdisc: only replace kernel defaults, never an admin's shaping setup.
-		if have tc && [[ "$KZ_FQ" == yes && "${KZ_STATE[net.core.default_qdisc]:-}" != locked ]]; then
+		# Not where default_qdisc is locked or not visible (LXC): the apply step
+		# leaves queues alone there, so verify must not expect fq either.
+		if have tc && [[ "$KZ_FQ" == yes && ! "${KZ_STATE[net.core.default_qdisc]:-}" =~ ^(locked|absent)$ ]]; then
 			case "$qd" in
 			fq | mq:fq) KZ_QDISC_IFACES+=("$i") ;;
 			pfifo_fast | fq_codel | pfifo | mq:pfifo_fast | mq:fq_codel | mq:pfifo | mq:-) KZ_QDISC_IFACES+=("$i") ;;
@@ -1296,7 +1398,8 @@ _kz_plan_limits() {
 	while IFS= read -r u; do
 		v=$(_kz_unit_nofile "$u")
 		KZ_UNIT_BEFORE[$u]=$v
-		if [[ -f "$(kz_path "$KZ_UNIT_DIR/$u.d/$KZ_DROPIN")" ]] || ! kz_nofile_ok "$v"; then
+		if [[ -f "$(kz_path "$KZ_UNIT_DIR/$u.d/$KZ_DROPIN")" ]] || ! kz_nofile_ok "$v" ||
+			{ [[ "$u" != x-ui.service && "${BH[$u/enabled]:-}" != masked* ]] && ra_hook_wanted; }; then
 			KZ_UNITS+=("$u")
 		fi
 	done < <(_kz_units)
@@ -1392,7 +1495,7 @@ _kz_render_txq() {
 	local -A seen=()
 	for i in "${!KZ_TXQ[@]}"; do
 		meta+=" $i=${KZ_TXQ[$i]}"
-		body+="ACTION==\"add\", SUBSYSTEM==\"net\", $(_kz_udev_match "$i"), ATTR{tx_queue_len}=\"${KZ_TXQ[$i]}\""
+		body+="ACTION==\"add|move|change\", SUBSYSTEM==\"net\", $(_kz_udev_match "$i"), ATTR{tx_queue_len}=\"${KZ_TXQ[$i]}\""
 		body+=$'\n'
 		seen[$i]=1
 	done
@@ -1403,13 +1506,14 @@ _kz_render_txq() {
 		iface_exists "$n" && continue
 		is_uint "$v" || continue
 		meta+=" $n=$v"
-		body+="ACTION==\"add\", SUBSYSTEM==\"net\", KERNEL==\"$n\", ATTR{tx_queue_len}=\"$v\""
+		body+="ACTION==\"add|move|change\", SUBSYSTEM==\"net\", KERNEL==\"$n\", ATTR{tx_queue_len}=\"$v\""
 		body+=$'\n'
 	done < <(_kz_txq_existing)
 	_kz_hdr "Persistent txqueuelen: applied whenever the NIC or a tunnel interface (re)appears," \
-		"e.g. when backhaul recreates its TUN. Exact-interface rules come after the glob and win."
+		"e.g. when backhaul recreates its TUN. Exact-interface rules come after the glob and win." \
+		"add = created with its final name, move = created as tun0 and renamed, change = re-triggered."
 	printf '# qzop-txq: %s\n' "$meta"
-	printf 'ACTION=="add", SUBSYSTEM=="net", KERNEL=="tun*|gre*|backhaul*", ATTR{tx_queue_len}="%s"\n' "$KZ_TXQ_BASE"
+	printf 'ACTION=="add|move|change", SUBSYSTEM=="net", KERNEL=="tun*|gre*|backhaul*", ATTR{tx_queue_len}="%s"\n' "$KZ_TXQ_BASE"
 	printf '%s' "$body" | LC_ALL=C sort
 }
 
@@ -1429,7 +1533,7 @@ _kz_render_rps() {
 }
 
 _kz_render() {
-	local u
+	local u tun=0
 	_kz_set_file "$KZ_F_SYSCTL" "$(_kz_render_sysctl)"
 	if [[ "$KZ_BBR_MOD" == available || "$KZ_BBR_MOD" == loaded ]] && [[ "$KZ_BBR" != none ]]; then
 		_kz_set_file "$KZ_F_BBR" "$(_kz_hdr "tcp_bbr is a module on this kernel: load it at boot before sysctl runs.")
@@ -1462,9 +1566,13 @@ DefaultLimitNOFILE=$KZ_SD_SOFT:$KZ_NOFILE"
 	for u in "${KZ_UNITS[@]}"; do
 		_kz_set_file "$KZ_UNIT_DIR/$u.d/$KZ_DROPIN" "$(_kz_hdr "Open-file limit for $u (was: ${KZ_UNIT_BEFORE[$u]:-unset})." \
 			"Takes effect at the unit's next (re)start; qzop raised the running processes live with prlimit.")
-[Service]
-LimitNOFILE=$KZ_NOFILE"
+$(if [[ "$u" == x-ui.service ]]; then printf '[Service]\nLimitNOFILE=%s\n' "$KZ_NOFILE"; else ra_tunnel_dropin "$KZ_NOFILE"; fi)"
+		[[ "$u" == x-ui.service ]] || tun=1
 	done
+	# the hook those drop-ins start, once per host
+	if ((tun)) && ra_hook_wanted; then
+		_kz_set_file "$RA_UNIT_DIR/$RA_TEMPLATE" "$(ra_template_text "$(qz_bin)")"
+	fi
 	return 0
 }
 
@@ -1485,7 +1593,7 @@ _kz_file_differs() { # PATH CONTENT
 kernel_backup_roots() {
 	local p u
 	for p in "$KZ_F_SYSCTL" "$KZ_F_BBR" "$KZ_F_CTMOD" "$KZ_F_CTUDEV" "$KZ_F_TXQ" "$KZ_F_RPS" \
-		"$KZ_F_LIMITS" "$KZ_F_SYSTEMD"; do
+		"$KZ_F_LIMITS" "$KZ_F_SYSTEMD" "$RA_UNIT_DIR/$RA_TEMPLATE"; do
 		printf 'auto\t%s\t-\n' "$p"
 	done
 	for u in "${KZ_UNITS[@]}"; do
@@ -1870,9 +1978,13 @@ kernel_apply() {
 	((KZ_PLANNED)) || die "kernel_apply without a plan"
 	_kz_apply_cc
 	_kz_apply_conflicts || return 1
-	_kz_apply_files || return 1
-	_kz_apply_sysctl || return 1
-	_kz_apply_netdev || return 1
+	# file and live values change together: a tunnel restarting right now must
+	# not have its hook write the previous file's values back in between
+	qz_kstate_lock 10 || log_warn "the kernel-state lock is still held: continuing"
+	local rc=0
+	{ _kz_apply_files && _kz_apply_sysctl && _kz_apply_netdev; } || rc=1
+	qz_kstate_unlock
+	((rc == 0)) || return 1
 	_kz_apply_services
 	return 0
 }
@@ -2017,7 +2129,7 @@ _kz_v_udev_syntax() {
 		bad=0
 		while IFS= read -r l; do
 			[[ -z "$l" || "$l" == \#* ]] && continue
-			[[ "$l" =~ ^ACTION==\"add\",\ SUBSYSTEM==\"[a-z]+\",\ .*(ATTR\{[a-z_]+\}=\"[^\"]+\"|RUN\+=\"[^\"]+\")$ ]] || bad=1
+			[[ "$l" =~ ^ACTION==\"add(\|move\|change)?\",\ SUBSYSTEM==\"[a-z]+\",\ .*(ATTR\{[a-z_]+\}=\"[^\"]+\"|RUN\+=\"[^\"]+\")$ ]] || bad=1
 		done <"$f"
 		if ((bad == 0)) && have udevadm && udevadm verify --help >/dev/null 2>&1; then
 			local vout
@@ -2076,6 +2188,7 @@ _kz_v_limits() {
 			_kz_vrow "LimitNOFILE ${u%.service}" "${KZ_UNIT_BEFORE[$u]:--}" "drop-in" "file" SKIP "systemd not running"
 		fi
 	done
+	_kz_v_hook
 	# live processes (raised with prlimit; a restart would also pick it up)
 	local -a pids=()
 	mapfile -t pids < <({
@@ -2091,6 +2204,29 @@ _kz_v_limits() {
 			_kz_vrow "nofile $(mx_pid_comm "$p") ($p)" "${KZ_PID_BEFORE[$p]:--}" "$soft/$hard" "-" OK
 		else
 			_kz_vrow "nofile $(mx_pid_comm "$p") ($p)" "${KZ_PID_BEFORE[$p]:--}" "$soft/$hard" "-" WARN "raised at the next service restart"
+		fi
+	done
+	return 0
+}
+
+# The start hook, per tunnel: on disk and known to systemd. Never a FAIL: a
+# host updated from v1.0.x simply does not have it before the next --apply
+# (or --tune-kernel), and the guardian covers it in the meantime.
+_kz_v_hook() {
+	local id u n
+	ra_hook_wanted || return 0
+	for id in "${BH_IDS[@]}"; do
+		u=${BH[$id/unit]:-}
+		[[ "$u" == *.service && "${BH[$id/enabled]:-}" != masked* ]] || continue
+		n="start hook ${u%.service}"
+		if ! ra_unit_has_hook "$u" || [[ ! -f "$QZOP_RA_ROOT$RA_UNIT_DIR/$RA_TEMPLATE" ]]; then
+			_kz_vrow "$n" "-" "none" "-" WARN "qzop --tune-kernel adds it (daemon-reload only)"
+		elif ! has_systemd || [[ -n "$QZOP_KZ_ROOT" ]]; then
+			_kz_vrow "$n" "-" "drop-in" "file" SKIP "systemd not running"
+		elif [[ "$(run_to 5 systemctl show "$u" -p ExecStartPost --value 2>/dev/null || true)" == *qzop-reassert@* ]]; then
+			_kz_vrow "$n" "-" "loaded" "file" OK
+		else
+			_kz_vrow "$n" "-" "not loaded" "file" WARN "another drop-in clears ExecStartPost= (systemctl cat $u)"
 		fi
 	done
 	return 0

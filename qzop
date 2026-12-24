@@ -9,6 +9,7 @@
 # Phase 4: Backhaul tunnel optimizer (PMTU-sized mtu) + disk/logrotate/swap guardian.
 # Phase 5: qzop-guardian (closed-loop self-healing), --status dashboard,
 #          --audit --compare, unified --apply, opt-in MSS clamping.
+# v1.1.0:  zero-drift self-healing (qzop-reassert@ hook, guardian fast path).
 # https://github.com/alipersianmizban-cloud/qzop    License: MIT
 #
 set -euo pipefail
@@ -26,6 +27,16 @@ source "$QZOP_HOME/lib/common.sh"
 qz_load_config "$QZOP_CONFIG"
 # shellcheck source=lib/metrics.sh
 source "$QZOP_HOME/lib/metrics.sh"
+# shellcheck source=lib/reassert.sh
+source "$QZOP_HOME/lib/reassert.sh"
+# The per-tunnel hook (qzop-reassert@UNIT.service) runs next to a starting
+# tunnel on a 1-vCPU host: it needs the three files above and nothing else.
+if [[ "${1:-}" == --reassert ]]; then
+	require_bash
+	qz_init_colors
+	reassert_main "${@:2}"
+	exit 0
+fi
 # shellcheck source=lib/profiler.sh
 source "$QZOP_HOME/lib/profiler.sh"
 # shellcheck source=lib/backup.sh

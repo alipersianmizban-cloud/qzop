@@ -2393,3 +2393,41 @@ audit_main() {
 	fi
 	return 0
 }
+
+# bh_tally: the one place that counts tunnels (guardian, --status), after
+# audit_collect. Sets BH_N_LIVE BH_N_IDLE BH_N_BURN BH_N_DOWN BH_N_LEFT BH_N_OFF.
+#   burn = idle, but burning CPU (also counted in idle)
+#   left = a leftover unit whose interface/config a running tunnel owns
+#   off  = disabled or masked by the admin and not running
+# A CRASH-LOOP verdict also means ">= 5 restarts since boot": a unit that runs
+# now is counted by what its interface does.
+bh_tally() {
+	local id v
+	BH_N_LIVE=0 BH_N_IDLE=0 BH_N_BURN=0 BH_N_DOWN=0 BH_N_LEFT=0 BH_N_OFF=0
+	for id in "${BH_IDS[@]}"; do
+		v=$(m_get "backhaul/$id/verdict")
+		if [[ "${BH[$id/enabled]:-}" =~ ^(disabled|masked) && -z "${BH[$id/pid]:-}" ]]; then
+			BH_N_OFF=$((BH_N_OFF + 1))
+			continue
+		fi
+		if [[ "$v" == CRASH-LOOP && "${BH[$id/active]:-}" == active && "${BH[$id/sub]:-}" == running ]]; then
+			v=$(m_get "backhaul/$id/iface_bps")
+			if is_uint "${v%%.*}" && ((${v%%.*} > 0)); then v=LIVE; else v=IDLE; fi
+		fi
+		case "$v" in
+		LIVE) BH_N_LIVE=$((BH_N_LIVE + 1)) ;;
+		IDLE | UNKNOWN) BH_N_IDLE=$((BH_N_IDLE + 1)) ;;
+		IDLE-BURNING) BH_N_IDLE=$((BH_N_IDLE + 1)) BH_N_BURN=$((BH_N_BURN + 1)) ;;
+		*)
+			if [[ -n "${BH[$id/collides]:-}" ]]; then BH_N_LEFT=$((BH_N_LEFT + 1)); else BH_N_DOWN=$((BH_N_DOWN + 1)); fi
+			;;
+		esac
+	done
+	return 0
+}
+# "2 LIVE, 1 idle, 0 down, 1 disabled (of 4)"
+bh_tally_text() {
+	printf '%d LIVE, %d idle%s, %d down%s%s (of %d)\n' "$BH_N_LIVE" "$BH_N_IDLE" \
+		"$( ((BH_N_BURN)) && echo " ($BH_N_BURN burning CPU)")" "$BH_N_DOWN" \
+		"$( ((BH_N_LEFT)) && echo ", $BH_N_LEFT leftover")" "$( ((BH_N_OFF)) && echo ", $BH_N_OFF disabled")" "${#BH_IDS[@]}"
+}

@@ -130,6 +130,15 @@ _qz_up_validate_tree() {
 			return 1
 		}
 	done
+	# files newer versions added: required only when that version loads them,
+	# so that `--update --ref <older release>` keeps working
+	# shellcheck disable=SC2016  # the literal text of qzop's source lines
+	while IFS= read -r f; do
+		[[ -f "$tree/$f" ]] || {
+			log_error "update is missing $f: refusing"
+			return 1
+		}
+	done < <(sed -n 's#^source "$QZOP_HOME/\(lib/[a-z]*\.sh\)"$#\1#p' "$tree/qzop")
 	while IFS= read -r -d '' f; do
 		if ! out=$(bash -n -- "$f" 2>&1); then
 			log_error "syntax error in ${f#"$tree"/}: $out"

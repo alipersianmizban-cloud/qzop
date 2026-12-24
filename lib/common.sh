@@ -22,7 +22,7 @@ _QZOP_COMMON_LOADED=1
 # ---------------------------------------------------------------------------
 # Constants & tunables (all overridable through the environment)
 # ---------------------------------------------------------------------------
-QZOP_VERSION="1.0.5"
+QZOP_VERSION="1.1.0"
 QZOP_PHASE="5"
 : "${QZOP_CONFIG:=/etc/qzop/qzop.conf}"
 : "${QZOP_HOME:=/opt/qzop}"
@@ -119,11 +119,11 @@ qz_enable_file_log() {
 # ---------------------------------------------------------------------------
 # Never `source`d: only KEY=VALUE lines for whitelisted keys are accepted, and
 # a variable already set in the environment always wins over the file.
-_QZ_CONFIG_KEYS=" QZOP_ROLE QZOP_BACKUP_KEEP QZOP_BASELINE_KEEP QZOP_DNS_TEST_DOMAIN QZOP_LIVE_BPS QZOP_IDLE_BURN_CPU QZOP_REPO QZOP_UPDATE_REF QZOP_TXQUEUELEN QZOP_GUARD_INTERVAL QZOP_GUARD_RATE QZOP_GUARD_BREAKER QZOP_GUARD_BACKOFF QZOP_GUARD_BACKOFF_MAX QZOP_GUARD_FREEZE QZOP_GUARD_DISK_PCT QZOP_GUARD_DISK_CLEAR QZOP_GUARD_DNS_BENCH QZOP_GUARD_DNS_VERIFY QZOP_GUARD_PMTU QZOP_GUARD_CONFIRM QZOP_GUARD_CHECKS QZOP_LOCK_WAIT "
+_QZ_CONFIG_KEYS=" QZOP_ROLE QZOP_BACKUP_KEEP QZOP_BASELINE_KEEP QZOP_GUARD_KEEP QZOP_REASSERT_HOOK QZOP_REASSERT_SECS QZOP_GUARD_FAST QZOP_GUARD_OVERWRITE QZOP_DNS_TEST_DOMAIN QZOP_LIVE_BPS QZOP_IDLE_BURN_CPU QZOP_REPO QZOP_UPDATE_REF QZOP_TXQUEUELEN QZOP_GUARD_INTERVAL QZOP_GUARD_RATE QZOP_GUARD_BREAKER QZOP_GUARD_BACKOFF QZOP_GUARD_BACKOFF_MAX QZOP_GUARD_FREEZE QZOP_GUARD_DISK_PCT QZOP_GUARD_DISK_CLEAR QZOP_GUARD_DNS_BENCH QZOP_GUARD_DNS_VERIFY QZOP_GUARD_PMTU QZOP_GUARD_CONFIRM QZOP_GUARD_CHECKS QZOP_LOCK_WAIT "
 
 # keys used in shell arithmetic: anything but digits is refused (`1.5` would
 # abort a run under set -e, a name would silently evaluate to 0)
-_QZ_CONFIG_INTS=" QZOP_BACKUP_KEEP QZOP_BASELINE_KEEP QZOP_LIVE_BPS QZOP_TXQUEUELEN QZOP_GUARD_INTERVAL QZOP_GUARD_RATE QZOP_GUARD_BREAKER QZOP_GUARD_BACKOFF QZOP_GUARD_BACKOFF_MAX QZOP_GUARD_FREEZE QZOP_GUARD_DISK_PCT QZOP_GUARD_DISK_CLEAR QZOP_GUARD_DNS_BENCH QZOP_GUARD_DNS_VERIFY QZOP_GUARD_PMTU QZOP_GUARD_CONFIRM QZOP_LOCK_WAIT "
+_QZ_CONFIG_INTS=" QZOP_BACKUP_KEEP QZOP_BASELINE_KEEP QZOP_GUARD_KEEP QZOP_REASSERT_HOOK QZOP_REASSERT_SECS QZOP_GUARD_FAST QZOP_GUARD_OVERWRITE QZOP_LIVE_BPS QZOP_TXQUEUELEN QZOP_GUARD_INTERVAL QZOP_GUARD_RATE QZOP_GUARD_BREAKER QZOP_GUARD_BACKOFF QZOP_GUARD_BACKOFF_MAX QZOP_GUARD_FREEZE QZOP_GUARD_DISK_PCT QZOP_GUARD_DISK_CLEAR QZOP_GUARD_DNS_BENCH QZOP_GUARD_DNS_VERIFY QZOP_GUARD_PMTU QZOP_GUARD_CONFIRM QZOP_LOCK_WAIT "
 
 qz_load_config() {
 	local f=${1:-$QZOP_CONFIG} line key val
@@ -174,6 +174,27 @@ qz_write_file() {
 	sync -f "$tmp" 2>/dev/null || true
 	mv -fT -- "$tmp" "$path"
 }
+
+# qz_replace_content FILE NEW: put NEW's content into FILE, keeping its mode
+# and owner: rename(2) in the same directory, or in place for a bind-mounted
+# file (/etc/hosts and /etc/resolv.conf in containers).
+qz_replace_content() {
+	local f=$1 src=$2 tmp
+	if qz_is_mountpoint "$f"; then
+		cat -- "$src" >"$f"
+		return
+	fi
+	tmp="${f%/*}/.${f##*/}.qzop-tmp.$$"
+	cp -p -- "$f" "$tmp" || return 1
+	if ! cat -- "$src" >"$tmp"; then
+		rm -f -- "$tmp"
+		return 1
+	fi
+	sync -f "$tmp" 2>/dev/null || true
+	mv -fT -- "$tmp" "$f"
+}
+# marks the one line qzop may add to /etc/hosts
+QZ_HOSTS_MARK="# added by qzop"
 
 # ---------------------------------------------------------------------------
 # Exit-hook registry
@@ -468,6 +489,14 @@ require_bash() {
 		printf 'qzop requires bash >= 4.4 (found %s)\n' "$BASH_VERSION" >&2
 		exit 1
 	fi
+}
+
+# The qzop command that unit files call
+qz_bin() {
+	local b
+	b=$(command -v qzop 2>/dev/null || true)
+	[[ -n "$b" ]] || b="$QZOP_HOME/qzop"
+	printf '%s\n' "$b"
 }
 
 is_root() { [[ "${EUID:-$(id -u)}" -eq 0 ]]; }
@@ -765,12 +794,43 @@ qz_apt_install() { # PKG...
 	qz_detached_run 1800 "${env[@]}" "${apt[@]}" install "$@"
 }
 
-# qz_nolock CMD...: run CMD without the lock fd, for anything that may leave
+# ---------------------------------------------------------------------------
+# Kernel-state lock (/run/qzop-kstate.lock): "99-qzop-net.conf and the live
+# sysctls are being changed together". Held for that moment by --tune-kernel
+# and by a rollback, and tried by the re-assert hook, which does not take
+# qzop's main lock (a tunnel can restart in the middle of any long run) but
+# must not write a value back that such a run is just replacing.
+# ---------------------------------------------------------------------------
+: "${QZOP_KSTATE_LOCK:=/run/qzop-kstate.lock}"
+QZOP_KSTATE_FD=""
+# qz_kstate_lock SECS -> rc 1 when still held elsewhere after SECS (0: try).
+# Re-entrant; released by the kernel if this process dies.
+qz_kstate_lock() {
+	[[ -n "$QZOP_KSTATE_FD" ]] && return 0
+	have flock || return 0
+	{ exec {QZOP_KSTATE_FD}<>"$QZOP_KSTATE_LOCK"; } 2>/dev/null || {
+		QZOP_KSTATE_FD=""
+		return 0
+	}
+	flock -w "$1" "$QZOP_KSTATE_FD" && return 0
+	{ exec {QZOP_KSTATE_FD}>&-; } 2>/dev/null || true
+	QZOP_KSTATE_FD=""
+	return 1
+}
+qz_kstate_unlock() {
+	[[ -n "$QZOP_KSTATE_FD" ]] || return 0
+	{ exec {QZOP_KSTATE_FD}>&-; } 2>/dev/null || true
+	QZOP_KSTATE_FD=""
+	return 0
+}
+
+# qz_nolock CMD...: run CMD without the lock fds, for anything that may leave
 # a long-lived process behind (a daemon would otherwise hold the lock forever)
 qz_nolock() {
-	if [[ -n "$QZOP_LOCK_FD" ]]; then
+	if [[ -n "$QZOP_LOCK_FD" || -n "$QZOP_KSTATE_FD" ]]; then
 		(
-			exec {QZOP_LOCK_FD}>&-
+			[[ -n "$QZOP_LOCK_FD" ]] && exec {QZOP_LOCK_FD}>&-
+			[[ -n "$QZOP_KSTATE_FD" ]] && exec {QZOP_KSTATE_FD}>&-
 			"$@"
 		)
 	else

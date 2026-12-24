@@ -85,6 +85,8 @@ qz_module_register guardian 5 --guardian ready "qzop-guardian: closed-loop self-
 : "${QZOP_GUARD_DNS_VERIFY:=1800}"  # s between full DNS verifies (light check every tick)
 : "${QZOP_GUARD_PMTU:=1800}"         # s between PMTU re-probes
 : "${QZOP_GUARD_CONFIRM:=2}"         # consecutive ticks a soft symptom must last
+: "${QZOP_GUARD_FAST:=1}"            # 0 = no fast path: every kernel drift takes the full transaction
+: "${QZOP_GUARD_OVERWRITE:=3}"       # fast-path repairs per hour before it is called a fight
 : "${QZOP_GUARD_DNS_PROBES:=1.1.1.1 8.8.8.8 9.9.9.9}" # is any resolver reachable?
 : "${QZOP_GUARD_CHECKS:=kernel,dns,tunnels,disk}"
 
@@ -511,6 +513,7 @@ _gd_txn() {
 		QZOP_RUN_RESULT_FILE=$rf
 		QZ_POST_VERIFY_HOOK=_gd_deadman_hook
 		QZOP_ASSUME_YES=1
+		QZOP_BK_ORIGIN=guardian # its own retention pool (lib/backup.sh)
 		qz_module_run "$id" --yes "$@"
 	) >>"$(gd_runlog_file)" 2>&1 || rc=$?
 	read -r res snap <"$rf" 2>/dev/null || res=failed
@@ -573,18 +576,87 @@ _gd_verify() { # MODULE_ID [ARGS...] -> prints the first failing rows
 # ===========================================================================
 # Checks
 # ===========================================================================
+# Fast path (v1.1.0): the first thing a tick does, before its ~3 s audit. A
+# saved value that something overwrote is simply written back and read back:
+# no measurement, no module run, no snapshot (the saved file is the reference,
+# and it does not change). Everything else - a refused write, another file's
+# conflicting line, a missing rule or drop-in - is still found by
+# _gd_check_kernel afterwards and goes through the full transaction.
+GD_FAST=""
+_gd_ms() { local t=${EPOCHREALTIME/[.,]/}; echo $((t / 1000)); }
+_gd_kernel_fast() {
+	GD_FAST=""
+	[[ "$QZOP_GUARD_FAST" == 1 ]] || return 0
+	[[ -f "$(kz_path "$KZ_F_SYSCTL")" ]] || return 0
+	# an open breaker or a tripped dead-man switch means: hands off
+	if [[ -n "$(gd_x_get global deadman)" ]] || ((${GD_FROZEN[kernel]:-0} > 0)); then return 0; fi
+	local t0 ms i d
+	t0=$(_gd_ms)
+	ra_load || return 0
+	RA_FIXED=() RA_LEFT=() RA_BAD=() RA_DRY=$GD_DRY
+	qz_kstate_lock 2 || return 0
+	ra_pass_sysctl
+	for i in "${!RA_TXQ[@]}"; do ra_pass_txq "$i"; done
+	if is_uint "$RA_TXQ_ANY"; then
+		for d in "$QZOP_RA_SYSNET"/{tun,gre,backhaul}*; do
+			i=${d##*/}
+			[[ -e "$d" && -z "${RA_TXQ[$i]+x}" ]] && ra_pass_txq "$i" "$RA_TXQ_ANY"
+		done
+	fi
+	for i in "${RA_QDISC[@]}"; do ra_pass_qdisc "$i"; done
+	qz_kstate_unlock
+	RA_DRY=0
+	((${#RA_FIXED[@]})) || return 0
+	ms=$(($(_gd_ms) - t0))
+	if ((GD_DRY)); then
+		gd_event kernel fastpath drift "would put back ${RA_FIXED[*]}"
+		return 0
+	fi
+	GD_FAST="${RA_FIXED[*]}"
+	_gd_key_add kernel.fast
+	GD_ACTS[kernel.fast]="${GD_ACTS[kernel.fast]:+${GD_ACTS[kernel.fast]},}$GD_NOW"
+	gd_event kernel fastpath healed "put back ${RA_FIXED[*]} in ${ms} ms, read back, no snapshot needed$( ((${#RA_LEFT[@]})) && echo "; refused: ${RA_LEFT[*]}")"
+	return 0
+}
+
+# After the audit: say so when the same thing keeps happening. Repairing it
+# every tick works, but the cause is a program somebody should configure.
+_gd_overwrites() { # -> "overwritten Nx in the last hour ..." or nothing
+	local n id who=""
+	n=$(gd_count "$(gd_recent "${GD_ACTS[kernel.fast]:-}" "$GD_NOW")")
+	((n >= QZOP_GUARD_OVERWRITE)) || return 0
+	for id in "${BH_IDS[@]}"; do
+		[[ -r "${BH[$id/config]:-}" ]] && grep -Eq '^[[:space:]]*auto_tuning[[:space:]]*=[[:space:]]*true' "${BH[$id/config]}" && who+=" ${BH[$id/unit]:-$id}"
+	done
+	printf 'REPEATED OVERWRITE: %sx in the last hour, something keeps changing the saved kernel settings%s' "$n" \
+		"${who:+ (auto_tuning = true in:$who; set it to false there)}"
+}
+
 _gd_check_kernel() {
 	if [[ ! -f "$(kz_path "$KZ_F_SYSCTL")" ]]; then
 		gd_last kernel - "not managed by qzop"
 		return 0
 	fi
-	local rc=0 why g
+	local rc=0 why g over
+	over=$(_gd_overwrites)
+	if [[ -z "$over" ]]; then
+		gd_x_set kernel.fast told ""
+	elif ((!GD_DRY)) && [[ -z "$(gd_x_get kernel.fast told)" ]]; then
+		gd_x_set kernel.fast told 1
+		gd_event kernel overwrite observe "$over"
+	fi
 	why=$(_gd_verify kernel) || rc=$?
 	case "$rc" in
 	0)
 		GD_STREAK[kernel]=0
 		_gd_healthy kernel
-		gd_last kernel ok "kernel targets in effect"
+		if [[ -n "$over" ]]; then
+			gd_last kernel drift "$over${GD_FAST:+; put back now: $GD_FAST}"
+		elif [[ -n "$GD_FAST" ]]; then
+			gd_last kernel healed "fast path put back $GD_FAST"
+		else
+			gd_last kernel ok "kernel targets in effect"
+		fi
 		return 0
 		;;
 	1) ;;
@@ -793,7 +865,11 @@ _gd_check_dns() {
 	# light check sees a problem.
 	local vat light="" okmsg="cache answers, resolv.conf/x-ui in sync"
 	vat=$(gd_x_get dns.verify at)
-	if ((${GD_STREAK[dns]:-0} == 0 && GD_NOW - ${vat:-0} < QZOP_GUARD_DNS_VERIFY)) && light=$(_gd_dns_light); then
+	# a half-open breaker is waiting for exactly this answer: look now, not
+	# up to half an hour later
+	local half=0
+	((${GD_FROZEN[dns]:-0} > 0 && ${GD_FROZEN[dns]:-0} <= GD_NOW)) && half=1
+	if ((!half && ${GD_STREAK[dns]:-0} == 0 && GD_NOW - ${vat:-0} < QZOP_GUARD_DNS_VERIFY)) && light=$(_gd_dns_light); then
 		okmsg="cache answers, resolv.conf -> 127.0.0.1 (full verify every $((QZOP_GUARD_DNS_VERIFY / 60)) min)"
 	else
 		[[ -n "$light" ]] && log_debug "guardian: dns light check: $light"
@@ -962,12 +1038,17 @@ _gd_check_tunnels() {
 	done
 	_gd_check_pmtu
 	((orphans)) && onote="; $orphans leftover unit(s) left alone (name collides with a running tunnel)"
+	# the same count --status shows (bh_tally); it was measured before any
+	# repair of this tick
+	local tally
+	bh_tally
+	tally=$(bh_tally_text)
 	if ((n == 0)); then
 		gd_last tunnels - "no backhaul units"
 	elif ((bad == 0)); then
-		gd_last tunnels ok "$((n - orphans)) tunnel(s) healthy$onote"
+		gd_last tunnels ok "$tally$onote"
 	else
-		gd_last tunnels "$([[ $healed == "$bad" ]] && echo healed || echo fail)" "$bad of $n unhealthy, $healed healed$onote"
+		gd_last tunnels "$([[ $healed == "$bad" ]] && echo healed || echo fail)" "$tally; $bad needed attention, $healed healed$onote"
 	fi
 }
 
@@ -1137,6 +1218,10 @@ guardian_tick_main() {
 		gd_event dns.svc heal policy-rc.d "removed a stale $DZ_POLICY_RC left by an interrupted --tune-dns"
 	fi
 	GD_SSH0=$(gd_ssh_ports)
+	if [[ ",$only," == *,kernel,* ]]; then
+		_gd_kernel_fast
+		((GD_DRY)) || kz_softnet_record
+	fi
 	AUDIT_SILENT=1
 	audit_collect 2 >/dev/null 2>&1
 	printf '\n=== tick %s (%s) ===\n' "$GD_TICK" "$(date -Is)" >>"$(gd_runlog_file)" 2>/dev/null || true
@@ -1269,16 +1354,9 @@ _gd_args() {
 	return 0
 }
 
-_gd_qzop_bin() {
-	local b
-	b=$(command -v qzop 2>/dev/null || true)
-	[[ -n "$b" ]] || b="$QZOP_HOME/qzop"
-	printf '%s\n' "$b"
-}
-
 _gd_render_units() {
 	local bin lr
-	bin=$(_gd_qzop_bin)
+	bin=$(qz_bin)
 	lr=$(command -v logrotate 2>/dev/null || echo /usr/sbin/logrotate)
 	GD_FILE=() GD_FILE_ORDER=()
 	GD_FILE[$GD_UNIT_DIR/$GD_SVC]="# Generated by qzop $QZOP_VERSION (Phase 5). Undo: qzop --rollback / qzop --guardian --remove

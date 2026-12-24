@@ -13,6 +13,9 @@
 # that does not survive the new mtu).
 # auto_tuning = true (any section) behaves like Backhaul_Premium's BALANCED
 # profile: at every start it writes its own kernel sysctls over the host's.
+#   late = N        writes them a second time N seconds after the start
+#   strict = true   exits when the kernel refuses such a write
+# rename = true: the TUN is created as qzren%d and then renamed (udev "move").
 import fcntl
 import os
 import re
@@ -21,6 +24,7 @@ import signal
 import struct
 import subprocess
 import sys
+import threading
 
 TUNSETIFF = 0x400454CA
 IFF_TUN, IFF_NO_PI = 0x0001, 0x1000
@@ -52,6 +56,21 @@ def load(path):
     return conf
 
 
+PROFILE = (("net/core/rmem_max", "268435456"), ("net/core/wmem_max", "268435456"),
+           ("net/ipv4/tcp_congestion_control", "reno"))
+
+
+def auto_tune(strict):
+    for key, val in PROFILE:
+        try:
+            with open("/proc/sys/" + key, "w") as f:
+                f.write(val)
+        except OSError as e:
+            print("auto_tuning: %s: %s" % (key, e), flush=True)
+            if strict:
+                sys.exit("fatal: cannot apply the kernel profile")
+
+
 def csum(data):
     if len(data) % 2:
         data += b"\0"
@@ -68,19 +87,19 @@ def main():
     burn = cfg.get("burn", "false") == "true"
     if cfg.get("auto_tuning", "false") == "true":
         print("Applying kernel tuning profile: BALANCED", flush=True)
-        for key, val in (("net/core/rmem_max", "268435456"), ("net/core/wmem_max", "268435456")):
-            try:
-                with open("/proc/sys/" + key, "w") as f:
-                    f.write(val)
-            except OSError:
-                pass
+        auto_tune(cfg.get("strict") == "true")
+        if cfg.get("late"):
+            threading.Timer(float(cfg["late"]), auto_tune, (False,)).start()
     if cfg.get("fail_mtu") and cfg.get("fail_mtu") == cfg.get("mtu"):
         sys.exit("fatal: tunnel handshake failed (mtu %s)" % cfg["mtu"])
     fd = os.open("/dev/net/tun", os.O_RDWR)
-    fcntl.ioctl(fd, TUNSETIFF, struct.pack("16sH", name.encode(), IFF_TUN | IFF_NO_PI))
+    first = "qzren%d" % os.getpid() if cfg.get("rename") == "true" else name
+    fcntl.ioctl(fd, TUNSETIFF, struct.pack("16sH", first.encode(), IFF_TUN | IFF_NO_PI))
+    if first != name:
+        subprocess.run(["ip", "link", "set", "dev", first, "name", name], check=True)
     subprocess.run(["ip", "link", "set", "dev", name, "mtu", cfg.get("mtu", "1500"), "up"], check=True)
     subprocess.run(["ip", "addr", "add", cfg.get("tun_local", "10.77.0.1/30"), "dev", name], check=True)
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
     while True:
         ready, _, _ = select.select([fd], [], [], 0 if burn else 1.0)
         if burn:

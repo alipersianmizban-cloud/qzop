@@ -44,6 +44,8 @@ export QZOP_HOME=$REPO NO_COLOR=1
 source "$REPO/lib/common.sh"
 # shellcheck source=lib/metrics.sh
 source "$REPO/lib/metrics.sh"
+# shellcheck source=lib/reassert.sh
+source "$REPO/lib/reassert.sh"
 # shellcheck source=lib/profiler.sh
 source "$REPO/lib/profiler.sh"
 # shellcheck source=lib/backup.sh
@@ -297,17 +299,17 @@ KZ_TXQ=([qzoptest0]=2000) KZ_TXQ_BEFORE=([qzoptest0]=500)
 QZOP_KZ_ROOT=$R
 txq=$(_kz_render_txq)
 yes_ "txq meta line" grep -q '^# qzop-txq: \*=2000 qzoptest0=2000$' <<<"$txq"
-yes_ "txq glob rule" grep -qx 'ACTION=="add", SUBSYSTEM=="net", KERNEL=="tun\*|gre\*|backhaul\*", ATTR{tx_queue_len}="2000"' <<<"$txq"
-yes_ "txq exact rule (no MAC -> KERNEL==)" grep -qx 'ACTION=="add", SUBSYSTEM=="net", KERNEL=="qzoptest0", ATTR{tx_queue_len}="2000"' <<<"$txq"
+yes_ "txq glob rule" grep -qx 'ACTION=="add|move|change", SUBSYSTEM=="net", KERNEL=="tun\*|gre\*|backhaul\*", ATTR{tx_queue_len}="2000"' <<<"$txq"
+yes_ "txq exact rule (no MAC -> KERNEL==)" grep -qx 'ACTION=="add|move|change", SUBSYSTEM=="net", KERNEL=="qzoptest0", ATTR{tx_queue_len}="2000"' <<<"$txq"
 mkdir -p "$R/etc/udev/rules.d"
 printf '%s\n' "$txq" >"$R/etc/udev/rules.d/99-qzop-txq.rules"
 # an interface that is gone right now keeps its rule on the next render
 printf '# qzop-txq: *=2000 bhgone0=4000\n' >"$R/etc/udev/rules.d/99-qzop-txq.rules"
-yes_ "txq keeps rules of absent tunnels" grep -qx 'ACTION=="add", SUBSYSTEM=="net", KERNEL=="bhgone0", ATTR{tx_queue_len}="4000"' <<<"$(_kz_render_txq)"
+yes_ "txq keeps rules of absent tunnels" grep -qx 'ACTION=="add|move|change", SUBSYSTEM=="net", KERNEL=="bhgone0", ATTR{tx_queue_len}="4000"' <<<"$(_kz_render_txq)"
 KZ_RPS_DEV=lo KZ_RPS_MASK=f KZ_RPS_FLOW=32768 KZ_RPS_WHY=test KZ_CPUS=4
 rps=$(_kz_render_rps)
 yes_ "rps rule" grep -qx 'ACTION=="add", SUBSYSTEM=="queues", KERNEL=="rx-\*", DEVPATH=="\*/net/lo/queues/rx-\*", ATTR{rps_cpus}="f", ATTR{rps_flow_cnt}="32768"' <<<"$rps"
-syntax_re='^ACTION=="add", SUBSYSTEM=="[a-z]+", .*(ATTR\{[a-z_]+\}="[^"]+"|RUN\+="[^"]+")$'
+syntax_re='^ACTION=="add(\|move\|change)?", SUBSYSTEM=="[a-z]+", .*(ATTR\{[a-z_]+\}="[^"]+"|RUN\+="[^"]+")$'
 while IFS= read -r l; do
 	[[ -z "$l" || "$l" == \#* ]] && continue
 	if [[ "$l" =~ $syntax_re ]]; then ok; else

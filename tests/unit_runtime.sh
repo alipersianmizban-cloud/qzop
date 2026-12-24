@@ -45,6 +45,8 @@ export QZOP_HOME=$REPO NO_COLOR=1 QZOP_LOG_DIR="$T/log" QZOP_LOCK_FILE="$T/qzop.
 source "$REPO/lib/common.sh"
 # shellcheck source=lib/metrics.sh
 source "$REPO/lib/metrics.sh"
+# shellcheck source=lib/reassert.sh
+source "$REPO/lib/reassert.sh"
 # shellcheck source=lib/profiler.sh
 source "$REPO/lib/profiler.sh"
 # shellcheck source=lib/backup.sh

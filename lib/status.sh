@@ -192,12 +192,30 @@ _st_dns() {
 		_st_row DNS FAIL "dnsmasq NOT running; resolv.conf -> ${ns:-none}" "${_ST_GD[dns]:-}"
 		return 0
 	fi
-	r=$(declare -F dz_query >/dev/null && dz_query 127.0.0.1 "${QZOP_DNS_TEST_DOMAIN:-cloudflare.com}" 2 || echo timeout)
+	# two numbers that mean different things: what a client waits for a name
+	# the cache has (asked twice, the second answer counts), and what a miss
+	# costs at the first upstream
+	local dom=${QZOP_DNS_TEST_DOMAIN:-cloudflare.com} urc="" ums="" u1
+	r=timeout
+	if declare -F dz_query >/dev/null; then
+		r=$(dz_query 127.0.0.1 "$dom" 2 || echo timeout)
+		[[ "$r" == "0 "* ]] && r=$(dz_query 127.0.0.1 "$dom" 2 || echo timeout)
+		u1=${up%% *}
+		[[ -n "$u1" ]] && read -r urc ums _ <<<"$(dz_query "$u1" "$dom" 2 || echo timeout)"
+	fi
 	read -r rc ms _ <<<"$r"
 	hit=$(_cmp_cache_hit 2>/dev/null || true)
-	det="dnsmasq up, 127.0.0.1 "
+	det="dnsmasq up, cache "
 	if [[ "$rc" == 0 ]] && is_num "$ms"; then det+="${ms} ms"; else det+="no answer"; st=FAIL; fi
-	det+=", cache hit ${hit:-?}%, upstreams ${up:-?}"
+	if [[ -n "${u1:-}" ]]; then
+		if [[ "$urc" == 0 ]] && is_num "$ums"; then
+			det+=", upstream ${ums} ms ($u1)"
+		else
+			det+=", upstream $u1 no answer"
+			[[ "$st" == OK ]] && st=WARN
+		fi
+	fi
+	det+=", hit ratio ${hit:-?}%, upstreams ${up:-?}"
 	if [[ "$ns" != 127.0.0.1 ]]; then
 		[[ "$st" == OK ]] && st=WARN
 		det+=", resolv.conf -> ${ns:-none} (drift)"
@@ -226,7 +244,7 @@ _st_xui() {
 }
 
 _st_tunnels() {
-	local id u v ifc mtu good=0 bad=0 left=0 st=OK
+	local id u v ifc mtu st=OK
 	local -a lines=()
 	if ((${#BH_IDS[@]} == 0)); then
 		_st_row Tunnels - "no Backhaul units found" "${_ST_GD[tunnels]:-}"
@@ -239,19 +257,14 @@ _st_tunnels() {
 		ifc=${ifc%% *}
 		mtu=""
 		[[ -n "$ifc" && -r "/sys/class/net/$ifc/mtu" ]] && mtu=$(read_first_line "/sys/class/net/$ifc/mtu")
-		case "$v" in
-		LIVE | IDLE) good=$((good + 1)) ;;
-		STALLED | FAILED | CRASH-LOOP | IDLE-BURNING)
-			# a leftover unit on a running tunnel's interface is no outage
-			if [[ -n "${BH[$id/collides]:-}" ]]; then left=$((left + 1)); else bad=$((bad + 1)); fi
-			;;
-		esac
 		lines+=("$(printf '   %-34s %-12s %-10s mtu %-5s RX %-11s TX %s' "${u:0:34}" "${v:-?}" "${ifc:--}" "${mtu:--}" \
 			"$(human_rate "${W_RX_BPS[${ifc:-_}]:-0}")" "$(human_rate "${W_TX_BPS[${ifc:-_}]:-0}")")")
 	done
-	((left)) && st=WARN
-	((bad)) && st=FAIL
-	_st_row Tunnels "$st" "$good healthy, $bad unhealthy$( ((left)) && echo ", $left leftover") (of ${#BH_IDS[@]})" "${_ST_GD[tunnels]:-}"
+	# the same count the guardian reports
+	bh_tally
+	((BH_N_LEFT || BH_N_BURN)) && st=WARN
+	((BH_N_DOWN)) && st=FAIL
+	_st_row Tunnels "$st" "$(bh_tally_text)" "${_ST_GD[tunnels]:-}"
 	printf '%s\n' "${lines[@]}"
 }
 

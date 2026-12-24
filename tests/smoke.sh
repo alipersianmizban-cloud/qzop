@@ -720,6 +720,14 @@ must "audit --baseline records a metrics snapshot" grep -q 'baseline .* recorded
 
 : >"$T0.out"
 if can_drift; then
+	# v1.1.0 fast path: put back without a snapshot or a module run
+	n=$(find /var/backups/qzop -mindepth 1 -maxdepth 1 -type d | wc -l)
+	echo 1 >"$SSK"
+	gd_tick --only kernel
+	must "fast path: drift put back, last.tsv says healed" [ "$(cat "$SSK")/$(gd_last kernel)" == 0/healed ]
+	must "fast path: no snapshot, no transaction" bash -c "[ \"\$(find /var/backups/qzop -mindepth 1 -maxdepth 1 -type d | wc -l)\" == $n ] && ! grep -q '\"res\":\"kernel\",\"event\":\"act\"' $GL"
+	# the full transaction, for what the fast path does not cover
+	export QZOP_GUARD_FAST=0
 	echo 1 >"$SSK"
 	gd_tick --only kernel
 	must "guardian: kernel drift healed live (slow_start_after_idle back to 0)" bash -c "[ \"\$(cat $SSK)\" == 0 ] && [ \"\$(awk -F'\t' '\$1 == \"kernel\" {print \$2}' $GS/last.tsv)\" == healed ]"
@@ -760,6 +768,7 @@ SS
 	QZOP_GUARD_RATE=10 gd_tick --only kernel
 	must "dead-man: unfreeze all -> heals again" [ "$(cat "$SSK")" == 0 ]
 	rm -f "$T0.ss" "$T0.ssn"
+	unset QZOP_GUARD_FAST
 else
 	printf 'SKIP guardian kernel-drift checks: %s not writable or not managed here\n' "$SSK"
 fi

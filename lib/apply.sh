@@ -191,6 +191,11 @@ _ap_detached() { # forwarded args (without --detach)
 	require_root --apply
 	{ has_systemd && have systemd-run; } || die "--detach needs systemd (systemd-run): run qzop --apply --yes inside tmux/screen instead" 2
 	local unit rc=0 jpid="" line
+	# global flags are consumed before --apply sees its arguments, and the
+	# detached run starts from a clean environment: pass on what was given
+	local -a glob=()
+	[[ "${QZOP_ROLE:-}" =~ ^(iran|kharej)$ ]] && glob+=(--role "$QZOP_ROLE")
+	[[ "${QZOP_DEBUG:-0}" == 1 ]] && glob+=(--debug)
 	unit="qzop-apply-$(date +%Y%m%d-%H%M%S)"
 	log_info "starting $unit (re-attach any time: journalctl -fu $unit)"
 	if have journalctl; then
@@ -206,9 +211,10 @@ _ap_detached() { # forwarded args (without --detach)
 		) &
 		jpid=$!
 	fi
+	# shellcheck disable=SC2153  # QZOP_HOME is set by the qzop entry point
 	systemd-run --quiet --wait --collect --unit "$unit" --description "qzop --apply (detached)" \
 		--setenv=NO_COLOR=1 --setenv=QZOP_ASSUME_YES=1 \
-		"$QZOP_HOME/qzop" --apply --yes "$@" || rc=$?
+		"$QZOP_HOME/qzop" --apply --yes "${glob[@]}" "$@" || rc=$?
 	if [[ -n "$jpid" ]]; then
 		local i
 		for ((i = 0; i < 100; i++)); do
