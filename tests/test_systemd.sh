@@ -221,7 +221,7 @@ clamped() {
 untouched() { [[ "$(both)" == "$1" ]] && clamped; } # FINGERPRINT
 
 t_tunnels() {
-	local was rc i w s
+	local was rc i w s p
 	command -v nft >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nftables >/dev/null
 	ip netns add qztpeer
 	ip link add qzt0 type veth peer name qzt1
@@ -256,6 +256,10 @@ t_tunnels() {
 	sed -i 's/^mtu = 1420/mtu = 1400\nfail_mtu = 1420/' "$D/backhaulqb.toml"
 	systemctl restart backhaulqb.service
 	up backhaulqb 1400 || bad "backhaulqb on 1400"
+	# B carries traffic: "idle first, busiest last" restarts A before B
+	ping -q -i 0.2 -s 1000 10.78.1.2 >/dev/null 2>&1 &
+	p=$!
+	sleep 1
 	: >"$T/miss"
 	(while sleep 0.05; do clamped || echo miss >>"$T/miss"; done) &
 	w=$!
@@ -263,6 +267,8 @@ t_tunnels() {
 	"$QZ" --tune-tunnels --yes >"$T/out" 2>&1 || rc=$?
 	kill "$w" 2>/dev/null || true
 	wait "$w" 2>/dev/null || true
+	kill "$p" 2>/dev/null || true
+	wait "$p" 2>/dev/null || true
 	must "one of two tunnels fails its new mtu: rc 1" [ "$rc" -eq 1 ]
 	must "reported as applied in part, naming the tunnel" grep -q 'applied in part: .*backhaulqb' "$T/out"
 	must "the failed one is back on its own mtu 1400" up backhaulqb 1400

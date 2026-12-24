@@ -569,7 +569,9 @@ EOF
 	snapt=$(grep -o 'qzop --rollback [0-9-]*' "$T0.out" | tail -n1 | awk '{print $3}')
 	if ((qzk_made)); then
 		must "auto_tuning: the fake Backhaul_Premium applied BALANCED on restart" bash -c "journalctl -u backhaul-qzlive.service --no-pager -o cat | grep -q 'Applying kernel tuning profile: BALANCED'"
-		must "auto_tuning: overwritten keys logged, 99-qzop-net.conf re-applied" bash -c "grep -q 'backhaul-qzlive.service changed kernel settings qzop measured: net.core.rmem_max(268435456->33554432)' '$T0.out'"
+		# either qzop's own check after the restart saw them, or the unit's
+		# start hook (v1.1.0) had already put them back: one of the two says so
+		must "auto_tuning: overwritten keys logged, saved values re-applied" bash -c "grep -q 'backhaul-qzlive.service changed kernel settings qzop measured: net.core.rmem_max(268435456->33554432)' '$T0.out' || grep '\"res\":\"tunnel:backhaul-qzlive.service\",\"event\":\"reassert\",\"result\":\"healed\"' /var/log/qzop/guardian.jsonl | grep -q 'net.core.rmem_max(268435456->33554432)'"
 		must "auto_tuning: rmem/wmem_max back on qzop's values after the restart" bash -c "[ \"\$(cat /proc/sys/net/core/rmem_max)\" == 33554432 ] && [ \"\$(cat /proc/sys/net/core/wmem_max)\" == 33554432 ]"
 	fi
 	must "tunnels apply + closed-loop verify" grep -q 'tunnel verify: units, interfaces, mtu and limits in effect' "$T0.out"
