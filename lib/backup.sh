@@ -950,6 +950,18 @@ _rb_plan_netdev() {
 	return 0
 }
 
+# _rb_mq_children IFACE KIND: KIND under every queue of the mq root "1:"
+_rb_mq_children() {
+	local d n=0
+	for d in "/sys/class/net/$1/queues"/tx-*; do
+		[[ -e "$d" ]] || continue
+		n=$((n + 1))
+		# class ids are hexadecimal; queues beyond the active ones have none
+		run_to 10 tc qdisc replace dev "$1" parent "1:$(printf '%x' "$n")" "$2" 2>/dev/null || true
+	done
+	return 0
+}
+
 _rb_restore_netdev() {
 	local e kind i val q m errors=0 cur
 	for e in "${RB_NET[@]}"; do
@@ -972,6 +984,12 @@ _rb_restore_netdev() {
 				if [[ "$val" == mq:* ]]; then
 					# a fresh mq root takes its children from default_qdisc
 					run_to 10 tc qdisc replace dev "$i" root handle 1: mq 2>/dev/null || true
+					# A NIC that came up before default_qdisc was set at boot has
+					# other children than that default (seen: pfifo_fast under a
+					# default of fq_codel): put them back queue by queue.
+					if [[ "$(bk_root_qdisc "$i")" != "$val" && "${val#mq:}" =~ ^(pfifo_fast|fq_codel|fq|pfifo|sfq|cake)$ ]]; then
+						_rb_mq_children "$i" "${val#mq:}"
+					fi
 				elif [[ "$val" =~ ^(pfifo_fast|fq_codel|fq|pfifo|sfq|cake)$ ]]; then
 					run_to 10 tc qdisc replace dev "$i" root "$val" 2>/dev/null || true
 				fi

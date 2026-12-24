@@ -77,6 +77,7 @@ cleanup() {
 	[[ ! -s "$T/hosts" ]] || cat "$T/hosts" >/etc/hosts
 	[[ -z "$OLDHOST" ]] || hostname "$OLDHOST"
 	ip link del qzt0 2>/dev/null || true
+	ip link del qztmq 2>/dev/null || true
 	ip netns del qztpeer 2>/dev/null || true
 	for u in $holes; do ip route del blackhole "$u" 2>/dev/null || true; done
 	systemctl daemon-reload || true
@@ -571,6 +572,18 @@ t_drift() {
 	must "rollback: hook template, drop-ins and instances gone" no_trace
 	must "rollback: neither tunnel restarted" [ "$(both)" == "$was" ]
 	must "rollback: no failed qzop unit" bash -c '! systemctl --failed --no-legend | grep -q qzop'
+
+	# a multi-queue NIC whose queues are not of the default kind (it came up
+	# before default_qdisc was set at boot): put back queue by queue
+	ip link add qztmq numtxqueues 12 numrxqueues 12 type veth peer name qztmp
+	ip link set qztmq up
+	tc qdisc replace dev qztmq root handle 1: mq
+	n=$(QZOP_HOME=$(cd "$HERE/.." && pwd) bash -c '
+		for f in common metrics reassert backup; do source "$QZOP_HOME/lib/$f.sh"; done
+		RB_NET=("qdisc|qztmq|mq:pfifo")
+		_rb_restore_netdev >/dev/null 2>&1; echo $?')
+	must "rollback: 12 queues back to their own kind, not the default" [ "$n/$(tc qdisc show dev qztmq | grep -c '^qdisc pfifo ')" == 0/12 ]
+	ip link del qztmq
 
 	# (8) uninstall
 	"$HERE/../install.sh" --no-deps >"$T/out" 2>&1 || bad "install"
