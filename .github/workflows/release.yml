@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: lint + unit gate
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck logrotate nftables >/dev/null
+          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck logrotate nftables dnsmasq-base >/dev/null
           shellcheck -x -s bash qzop install.sh lib/*.sh modules/*.sh tests/*.sh
           sudo tests/unit_kernel.sh && tests/unit_dns.sh && tests/unit_tunnels.sh && tests/unit_disk.sh
           sudo tests/unit_guardian.sh && sudo tests/unit_compare.sh && sudo tests/unit_runtime.sh

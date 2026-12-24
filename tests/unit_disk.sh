@@ -160,5 +160,30 @@ if have logrotate; then
 	eq "logrotate -d accepts the rendered stanzas" "$rc/$(grep -c '^error:' <<<"$out" || true)" "0/0"
 fi
 
+# --- v1.0.5: logrotate missing (minimal 26.04 images) ------------------------
+lr_missing() { # INSTALL_RC -> "install=N lr=N rc=N"
+	(
+		hidden=1
+		have() { [[ "$1" == logrotate ]] && { ((!hidden)); return; }; [[ "$1" == apt-get ]] || command -v "$1" >/dev/null 2>&1; }
+		is_root() { return 0; }
+		qz_apt_install() { [[ "$*" == logrotate ]] || return 9; ((lr_rc == 0)) && hidden=0; return "$lr_rc"; }
+		lr_rc=$1 rc=0
+		_dk_reset
+		_dk_plan_logrotate >/dev/null 2>&1
+		printf 'planned=%s ' "$DK_LR_INSTALL"
+		_dk_install_logrotate >/dev/null 2>&1 || rc=$?
+		printf 'rc=%s' "$rc"
+		((lr_rc)) && printf ' lr=%s' "$DK_LR"
+		exit 0
+	)
+}
+eq "logrotate missing: planned and installed" "$(lr_missing 0)" "planned=1 rc=0"
+eq "logrotate not installable: skipped, the disk module goes on" "$(lr_missing 100)" "planned=1 rc=0 lr=0"
+DK_SWAP=0
+eq "rollback scope: no sysctl without a swapfile" "$(disk_rollback_scope)" ""
+DK_SWAP=1
+eq "rollback scope: vm.swappiness with one" "$(disk_rollback_scope)" $'sysctl\tvm.swappiness'
+DK_SWAP=0
+
 printf '\ndisk unit tests: %d passed, %d failed\n' "$pass" "$fail"
 ((fail == 0))

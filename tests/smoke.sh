@@ -726,7 +726,7 @@ if can_drift; then
 		QZOP_TEST_FAIL_VERIFY=1 QZOP_GUARD_BACKOFF=0 QZOP_GUARD_RATE=10 gd_tick --only kernel
 	done
 	must "breaker: frozen after 3 failed remediations" bash -c "grep -q '\"res\":\"kernel\",\"event\":\"breaker\",\"result\":\"frozen\"' $GL && [ \"\$(grep -c '\"res\":\"kernel\",\"event\":\"act\"' $GL)\" == 4 ]"
-	must "breaker: each failure was rolled back (drift left as found)" [ "$(cat "$SSK")" == 1 ]
+	must "breaker: frozen, the 4th drift is left as found" [ "$(cat "$SSK")" == 1 ]
 	must "breaker: --status shows the frozen resource" bash -c "'$QZ' --status --once 2>&1 | grep -Eq '^ +kernel +frozen until'"
 	"$QZ" --guardian-unfreeze kernel >/dev/null 2>&1 || bad "unfreeze failed"
 	gd_tick --only kernel
@@ -744,8 +744,11 @@ SS
 	rm -f "$T0.ssn"
 	echo 1 >"$SSK"
 	QZOP_GD_SS=$T0.ss QZOP_GUARD_RATE=10 gd_tick --only kernel
-	must "dead-man: change rolled back, all actions frozen" bash -c "[ \"\$(cat $SSK)\" == 1 ] && [ \"\$(awk -F'\t' '\$1 == \"tick\" {print \$2}' $GS/last.tsv)\" == deadman ]"
+	# (v1.0.5: "back" is the value 99-qzop-net.conf persists, not the drift the
+	# snapshot happened to be taken in)
+	must "dead-man: change rolled back, all actions frozen" bash -c "grep '\"event\":\"deadman\"' $GL | grep -q 'change rolled back' && [ \"\$(cat $SSK)\" == 0 ] && [ \"\$(awk -F'\t' '\$1 == \"tick\" {print \$2}' $GS/last.tsv)\" == deadman ]"
 	must "dead-man: watched the custom SSH port 2005" grep -q 'SSH ports: 2005' "$GS/last.tsv"
+	echo 1 >"$SSK"
 	QZOP_GUARD_RATE=10 gd_tick --only kernel
 	must "dead-man: frozen tick does not act" [ "$(cat "$SSK")" == 1 ]
 	"$QZ" --guardian-unfreeze all >/dev/null 2>&1

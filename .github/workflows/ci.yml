@@ -30,7 +30,10 @@ jobs:
       - name: kernel tuner unit tests (calculations, boot order, mocked /proc/sys, udev text)
         run: sudo tests/unit_kernel.sh
       - name: DNS module unit tests (fake resolvers incl. Iran poisoning, selection, dnsmasq stats, mocked x-ui.db)
-        run: tests/unit_dns.sh
+        run: |
+          # dnsmasq-base: the binary only (dnsmasq --test, *.bind counters), no service
+          sudo apt-get update -qq && sudo apt-get install -y -qq dnsmasq-base >/dev/null
+          tests/unit_dns.sh
       - name: tunnel optimizer unit tests (PMTU search vs scripted ping, mtu math, TOML patching, gates, IDLE-BURNING)
         run: tests/unit_tunnels.sh
       - name: disk guardian unit tests (journald cap, swap decision, logrotate coverage + logrotate -d)
@@ -77,6 +80,25 @@ jobs:
           sudo qzop --version
           sudo ./install.sh --uninstall
           test ! -e /usr/local/bin/qzop && getent ahostsv4 github.com >/dev/null
+      - name: guardian trail (on failure)
+        if: failure()
+        run: sudo sh -c 'tail -n 60 /var/log/qzop/guardian.jsonl; tail -n 120 /var/log/qzop/guardian.log' || true
+
+  # v1.0.5 regressions on a real systemd: dnsmasq's start job waiting 125 s for
+  # network-online.target, x-ui untouched by foreign rollbacks, two healthy
+  # Backhaul tunnels next to leftover units, dead upstreams
+  regression-systemd:
+    needs: lint
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+        part: [dnsboot, xui, tunnels, outage]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq nftables
+      - run: sudo tests/test_systemd.sh ${{ matrix.part }}
       - name: guardian trail (on failure)
         if: failure()
         run: sudo sh -c 'tail -n 60 /var/log/qzop/guardian.jsonl; tail -n 120 /var/log/qzop/guardian.log' || true

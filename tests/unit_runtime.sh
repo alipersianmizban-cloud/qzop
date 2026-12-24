@@ -263,5 +263,89 @@ else
 	printf 'SKIP --status tty tests (needs root and script(1))\n'
 fi
 
+# --- v1.0.5: the audit starts from zero every time ---------------------------
+if [[ $EUID -eq 0 ]]; then
+	ac=$(
+		audit_collect 1 >/dev/null 2>&1
+		n1=${#FINDINGS[@]}
+		audit_collect 1 >/dev/null 2>&1
+		audit_collect 1 >/dev/null 2>&1
+		dup=$(printf '%s\n' "${FINDINGS[@]}" | sort | uniq -d | wc -l)
+		echo "$((${#FINDINGS[@]} < n1 + 3)) $dup"
+	)
+	eq "audit_collect x3: findings do not pile up, no duplicates" "$ac" "1 0"
+fi
+
+# --- v1.0.5: scoped rollback, truthful result ---------------------------------
+# shellcheck disable=SC2317,SC2329,SC2030  # stubs called by the runner under test
+(
+	set +e
+	require_root() { :; }
+	qz_lock_acquire() { :; }
+	qz_confirm() { return 0; }
+	bk_collect_roots() { printf 'auto\t/etc/hosts\t-\n'; }
+	backup_create() { cp -- "$2" "$T/m.roots"; cp -- "$3" "$T/m.scope"; QZOP_LAST_SNAPSHOT=20261224-000000; }
+	rollback_main() { printf '%s\n' "$*" >>"$T/m.rb"; return "$rbrc"; }
+	mt_backup_roots() { printf 'auto\t/etc/mt.conf\t-\nunit\tmt.service\t-\n'; }
+	mt_rollback_scope() { printf 'sysctl\tvm.swappiness\n'; }
+	mt_plan() { return 0; }
+	mt_apply() { QZ_MOD_XUI_WRITTEN=$xui QZ_MOD_PARTIAL=$part; return "$arc"; }
+	mt_verify() { return 0; }
+	QZ_MOD_STATUS[mt]=ready QZ_MOD_PHASE[mt]=9 QZ_MOD_FLAG[mt]=--mt
+	run() { # APPLY_RC ROLLBACK_RC XUI PARTIAL -> "rc|result|rollback args"
+		arc=$1 rbrc=$2 xui=$3 part=$4
+		: >"$T/m.rb"
+		QZOP_RUN_RESULT_FILE="$T/m.res" qz_module_run mt --yes >/dev/null 2>&1
+		echo "$?|$(cut -d' ' -f1 "$T/m.res")|$(cat "$T/m.rb")"
+	}
+	run 0 0 0 ""
+	run 1 0 0 ""
+	run 1 0 1 ""
+	run 1 1 0 ""
+	run 0 0 0 "b.service: put back"
+) >"$T/m.out" 2>&1 || true
+eq "runner: applied" "$(sed -n 1p "$T/m.out")" "0|applied|"
+eq "runner: failure rolls back without --include-db" "$(sed -n 2p "$T/m.out")" "1|rolledback|20261224-000000"
+eq "runner: --include-db only after the module wrote x-ui.db" "$(sed -n 3p "$T/m.out")" "1|rolledback|20261224-000000 --include-db"
+eq "runner: a failed rollback is not called 'rolledback'" "$(sed -n 4p "$T/m.out")" "1|rollback-failed|20261224-000000"
+eq "runner: partial: rc 1, no rollback" "$(sed -n 5p "$T/m.out")" "1|partial|"
+eq "scope.tsv: the module's roots and keys only" "$(cat "$T/m.scope" 2>/dev/null)" $'root\tauto\t/etc/mt.conf\t-\nroot\tunit\tmt.service\t-\nsysctl\tvm.swappiness'
+
+# rollback plan: scope, and persisted values over drifted ones
+(
+	mkdir -p "$T/sn/files/etc/sysctl.d"
+	printf '# x\nnet.core.rmem_max = 33554432\n' >"$T/sn/files/etc/sysctl.d/99-qzop-net.conf"
+	printf 'net.core.rmem_max = 268435456\nvm.swappiness = 60\nnet.ipv4.tcp_fin_timeout = 60\n' >"$T/sn/sysctl.conf"
+	_bk_sysctl_dump() { printf 'net.core.rmem_max = 67108864\nvm.swappiness = 10\nnet.ipv4.tcp_fin_timeout = 15\n'; }
+	RB_SCOPED=1 RB_SC_ROOTS=(/etc/a) RB_SC_KEY=([vm.swappiness]=1)
+	_rb_plan_sysctl "$T/sn/sysctl.conf" "$T/sn/files/etc/sysctl.d"
+	echo "${RB_SYSCTL_KEYS[*]}=${RB_SYSCTL_VALS[*]}"
+	RB_SC_KEY=()
+	_rb_plan_sysctl "$T/sn/sysctl.conf" "$T/sn/files/etc/sysctl.d"
+	echo "${#RB_SYSCTL_KEYS[@]}"
+	RB_SC_KEY=([net.core.rmem_max]=1)
+	_rb_plan_sysctl "$T/sn/sysctl.conf" "$T/sn/files/etc/sysctl.d"
+	echo "${RB_SYSCTL_KEYS[*]}=${RB_SYSCTL_VALS[*]}"
+	# a directory that did not exist: only the module's file goes, a file of
+	# another module in it stays
+	QZOP_BACKUP_ROOT=$T/bk
+	mkdir -p "$T/bk/s1" "$T/live/new.d"
+	: >"$T/live/new.d/99-qzop-mine.conf"
+	: >"$T/live/new.d/99-qzop-other.conf"
+	printf 'absent\t%s\t-\t-\t-\t-\t0\t-\t-\n' "$T/live/new.d" >"$T/bk/s1/manifest.tsv"
+	RB_SC_ROOTS=("$T/live/new.d/99-qzop-mine.conf") RB_SC_KEY=() RB_SC_UNITS=""
+	_rb_plan s1
+	for i in "${!RB_ACT[@]}"; do echo "${RB_ACT[i]}:${RB_PATH[i]##*/}"; done
+	RB_SC_ROOTS=(/etc/a)
+	_rb_in_scope /etc/a/b && echo in
+	_rb_in_scope /etc/ab || echo out
+) >"$T/rb.out" 2>&1 || true
+eq "rollback plan: only the module's sysctl keys" "$(sed -n 1p "$T/rb.out")" "vm.swappiness=60"
+eq "rollback plan: a module without sysctls touches none" "$(sed -n 2p "$T/rb.out")" 0
+eq "rollback plan: 268 MiB drift in the snapshot -> the persisted value" "$(sed -n 3p "$T/rb.out")" "net.core.rmem_max=33554432"
+eq "rollback plan: path scope" "$(sed -n 6,7p "$T/rb.out" | tr '\n' ' ')" "in out "
+eq "rollback plan: new directory, the module's own file only" "$(sed -n 4,5p "$T/rb.out" | tr '\n' ' ')" "remove:99-qzop-mine.conf rmdir-if-empty:new.d "
+eq "snapshot roots: x-ui's generated config.json is not among them" "$(bk_collect_roots 2>/dev/null | grep -c 'x-ui/bin/config\.json' || true)" 0
+
 printf '\nruntime unit tests: %d passed, %d failed\n' "$pass" "$fail"
 ((fail == 0))

@@ -20,6 +20,7 @@ T=$(mktemp -d /tmp/qzop-unit-dns.XXXXXX)
 FAKE_PID=""
 cleanup() {
 	[[ -n "$FAKE_PID" ]] && kill "$FAKE_PID" 2>/dev/null
+	[[ -s "$T/dm.pid" ]] && kill "$(cat "$T/dm.pid")" 2>/dev/null
 	rm -rf -- "$T"
 }
 trap cleanup EXIT
@@ -742,6 +743,60 @@ p53_plan() { # OWNER -> DZ_SKIP_ALL of _dz_plan_dnsmasq with an unattributed 127
 }
 eq "plan: qzop's own dnsmasq behind an unattributed :53 is not foreign" "$(p53_plan dnsmasq)" ""
 yes_ "plan: a truly unknown 127.0.0.1:53 owner is still left alone" grep -q 'another local resolver' <<<"$(p53_plan '?')"
+
+# --- v1.0.5: jittery vCPUs, cut-off statistics, local liveness --------------
+eq "hit: forwarded +0 proves the cache, however slow (steal)" "$(judge 3 3 41.2 8.1 100 105 50 50)" OK
+eq "hit: busy, 8 ms repeat far below the 60 ms miss: warning, no drift" "$(judge 3 3 60.0 8.1 100 105 50 58)" WARN
+eq "hit: busy, 8 ms repeat like the 9 ms miss: forwarded" "$(judge 3 3 9.0 8.1 100 105 50 58)" FAIL
+full=$'time 1766500000\ncache size 25000, 0/120 cache insertions re-used unexpired cache entries.\nqueries forwarded 40, queries answered locally 90\nserver 8.8.4.4#53: queries sent 40, retried 1, failed 0'
+python3 -I "$T/fakedns.py" >"$T/fake2.out" 2>&1 &
+FAKE_PID=$!
+for _ in $(seq 1 50); do
+	grep -q ready "$T/fake2.out" 2>/dev/null && break
+	sleep 0.1
+done
+yes_ "stats dump with its server lines: complete" dz_stats_complete <<<"$full"
+if dz_stats_complete <<<"$(head -n 3 <<<"$full")"; then bad_=1; else bad_=0; fi
+eq "stats dump cut off before the server lines: incomplete" "$bad_" 0
+eq "alive: a server that only fails lookups (SERVFAIL) is alive" "$(python3 -I -c "$(_dz_py_dns)" alive "127.0.0.1:25305" cloudflare.com 1)" alive
+eq "alive: nothing listens: silent" "$(python3 -I -c "$(_dz_py_dns)" alive "127.0.0.1:25399" cloudflare.com 0.3)" silent
+if python3 -I -c "$(_dz_py_dns)" stats "127.0.0.1:25301" 0.5 >/dev/null 2>&1; then bad_=1; else bad_=0; fi
+eq "counters: a server without *.bind is 'no statistics', not zeros" "$bad_" 0
+read -r h1 _ h2 _ hl _ <<<"$(python3 -I -c "$(_dz_py_dns)" hit "127.0.0.1:25301" qzop-x.cloudflare.com 1 3)"
+eq "hit probe without counters: rcodes kept, counters '-'" "$h1 $h2 $hl" "0 0 -"
+
+# dnsmasq --test must open the files the service loads (conf-dir on its
+# command line), not only /etc/dnsmasq.conf
+CT=$T/conftest
+mkdir -p "$CT/etc/dnsmasq.d" "$CT/etc/default" "$CT/usr/share/dnsmasq"
+printf 'CONFIG_DIR=/etc/dnsmasq.d,.dpkg-dist,.dpkg-old,.dpkg-new\n' >"$CT/usr/share/dnsmasq/init-system-common"
+printf '# empty\n' >"$CT/etc/dnsmasq.conf"
+: >"$CT/etc/default/dnsmasq"
+eq "conf-dir: the packaged default" "$(QZOP_DZ_ROOT=$CT _dz_service_confdir)" "/etc/dnsmasq.d,.dpkg-dist,.dpkg-old,.dpkg-new"
+printf '#CONFIG_DIR=/x\nCONFIG_DIR="/etc/dns.alt,.bak"\n' >"$CT/etc/default/dnsmasq"
+eq "conf-dir: /etc/default/dnsmasq wins" "$(QZOP_DZ_ROOT=$CT _dz_service_confdir)" "/etc/dns.alt,.bak"
+: >"$CT/etc/default/dnsmasq"
+if have dnsmasq; then
+	ctest() { (QZOP_DZ_ROOT=$CT _dz_conf_test "$@" 2>&1) && echo OK; }
+	printf 'cache-size=1000\n' >"$CT$DZ_F_CONF"
+	eq "--test: a valid drop-in passes" "$(ctest)" OK
+	printf 'cache-size=banana\n' >"$CT$DZ_F_CONF"
+	yes_ "--test: qzop's own broken drop-in is rejected and named" grep -q "rejects $DZ_F_CONF" <<<"$(ctest)"
+	eq "--test foreign: our own file is not the admin's problem" "$(ctest foreign)" OK
+	printf 'cache-size=1000\n' >"$CT$DZ_F_CONF"
+	printf 'no-such-option\n' >"$CT/etc/dnsmasq.d/zz.conf"
+	yes_ "--test: a broken neighbour in the conf-dir is found" grep -q 'complete configuration' <<<"$(ctest)"
+	yes_ "--test foreign: found before anything is written" grep -q 'complete configuration' <<<"$(ctest foreign)"
+	# the real daemon's counters: our own queries are not counted as hits
+	dnsmasq --port=25353 --listen-address=127.0.0.1 --bind-interfaces --no-resolv --no-hosts --server=127.0.0.1#25301 \
+		--conf-file=/dev/null --pid-file="$T/dm.pid" --user="$(id -un)" 2>/dev/null
+	st=$(python3 -I -c "$(_dz_py_dns)" stats "127.0.0.1:25353" 1)
+	eq "counters of a real dnsmasq: source, upstream" "$(dz_stat source "$st") $(grep -c '^server=127.0.0.1#25301 ' <<<"$st")" "chaos 1"
+	read -r h1 _ h2 _ l1 l2 _ f1 f2 <<<"$(python3 -I -c "$(_dz_py_dns)" hit "127.0.0.1:25353" qzop-y.cloudflare.com 1 5)"
+	eq "hit probe on a real dnsmasq: 5 local answers, forwarded +0" "$h1$h2 +$((l2 - l1)) +$((f2 - f1))" "00 +5 +0"
+else
+	printf 'SKIP dnsmasq --test / counter tests: dnsmasq not installed\n'
+fi
 
 printf '\ndns unit tests: %d passed, %d failed\n' "$pass" "$fail"
 ((fail == 0))

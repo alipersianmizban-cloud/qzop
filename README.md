@@ -8,7 +8,7 @@ qzop never applies static templates. Every finding and (from Phase 2 on) every
 change is derived from live measurements taken on the server itself. Every
 state-changing action is snapshotted first and can be rolled back.
 
-> **Status: v1.0.4 (production fixes from live Iran/Kharej nodes).** Deep read-only profiler with a
+> **Status: v1.0.5 (module-scoped rollback, multi-Backhaul isolation, dnsmasq on Ubuntu 26.04).** Deep read-only profiler with a
 > health score; snapshots and rollback; an adaptive kernel / socket / conntrack /
 > NIC+TUN tuner (`--tune-kernel`); a measured local DNS cache that xray uses
 > through the OS resolver (`--tune-dns`); a Backhaul tunnel optimizer
@@ -38,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/in
 Options go after `bash -s --`, for example to install a specific branch or tag:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash -s -- --ref v1.0.4
+curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash -s -- --ref v1.0.5
 ```
 
 The installer puts qzop in `/opt/qzop`, links `/usr/local/bin/qzop`, installs
@@ -56,7 +56,7 @@ Each release (`vX.Y.Z` tag) also publishes `qzop-vX.Y.Z.tar.gz`, `install.sh` an
 `SHA256SUMS` on the GitHub release page, for offline installs:
 
 ```bash
-sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v1.0.4.tar.gz
+sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v1.0.5.tar.gz
 ```
 
 ### Updating
@@ -64,7 +64,7 @@ sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v1.0.4.tar.gz
 ```bash
 sudo qzop --update                 # same ref as installed (or QZOP_UPDATE_REF), atomic swap
 sudo qzop --update --check         # is there a newer commit? (rc 10 = yes)
-sudo qzop --update --ref v1.0.4    # a specific branch / tag / commit
+sudo qzop --update --ref v1.0.5    # a specific branch / tag / commit
 sudo qzop --update --from qzop.tar.gz   # offline / air-gapped servers
 sudo qzop --update --revert        # swap back to the previous install
 ```
@@ -257,15 +257,16 @@ x-ui is restarted only if it runs and the template really changed, and
 Verify (`--tune-dns --verify`, also the last apply step): the dnsmasq service, loopback-only
 listeners, a real answer through 127.0.0.1, a never-asked nonce name that must be
 **forwarded** once and then **answered from the cache** (proven with dnsmasq's
-own counters, not only latency; on a busy exit, where xray's own lookups move the
-"forwarded" counter inside the same window, the repeat must be counted as answered
-locally and come back in ≤ 3 ms), the effective `cache size` and per-upstream
-errors from a `SIGUSR1` dump (journal, or `/var/log/dnsmasq.qzop.log` without
-systemd), resolv.conf drift, NSS resolution, the resolved stub, the x-ui.db
+own counters, not only latency: "forwarded" unmoved proves the cache however slow
+the vCPU was; on a busy exit, where xray's own lookups move that counter inside the
+same window, the fastest of five repeats must come back in ≤ 3 ms, and one far below
+the miss is a warning, not a drift), the effective `cache size` and per-upstream
+errors from dnsmasq's own `*.bind` counters (a `SIGUSR1` dump when they are disabled;
+unreadable or cut-off statistics are a warning, never a drift), resolv.conf drift, NSS resolution, the resolved stub, the x-ui.db
 template and the generated `config.json`, whether live xray traffic moves
 the counters (with the share answered from the cache in those 5 s and since
 dnsmasq started), and `dns-forward-max` saturation in the last 10 minutes. It prints a Before/After table; any FAIL triggers the automatic
-rollback (x-ui.db included). Rollback also returns dnsmasq to its snapshot
+rollback (x-ui.db only if this run wrote it). Rollback also returns dnsmasq to its snapshot
 state (stopped and disabled when qzop started it); the package stays installed.
 
 Files it may create: `/etc/dnsmasq.d/99-qzop-dns.conf`,
@@ -345,9 +346,9 @@ pass is **Detect → Snapshot → Act → Verify live → Confirm or Roll back**
 | Check | Detects | Acts (each through the module runner: snapshot, verify, auto-rollback) |
 |---|---|---|
 | kernel | `--tune-kernel --verify` drift: BBR, fq, `tcp_slow_start_after_idle=0`, buffers, conntrack, txqueuelen | re-applies the kernel module (no tunnel restart) |
-| dns | dnsmasq down or `127.0.0.1` silent, resolv.conf not on 127.0.0.1 (every tick, journal-silent); full closed-loop verify (x-ui.db / xray `config.json` drift, cache MISS→HIT, SIGUSR1 stats) every `QZOP_GUARD_DNS_VERIFY`=30 min or at once when the light check fails | restarts dnsmasq; heals drift seen on 2 consecutive ticks with `--tune-dns --keep-upstreams`; every 6 h re-benchmarks upstreams and switches only when **2 of the last 3** benchmarks agree (cache flushed) |
+| dns | dnsmasq down or `127.0.0.1` silent, resolv.conf not on 127.0.0.1 (every tick, journal-silent); full closed-loop verify (x-ui.db / xray `config.json` drift, cache MISS→HIT, counters) every `QZOP_GUARD_DNS_VERIFY`=30 min or at once when the light check fails | restarts dnsmasq (not running: at once; running but silent: after a confirming tick; start job still queued at boot: left to systemd). Liveness is asked from dnsmasq's own memory, so dead upstreams never cause a restart. Heals drift seen on 2 consecutive ticks with `--tune-dns --keep-upstreams`; every 6 h re-benchmarks upstreams and switches only when **2 of the last 3** benchmarks agree (cache flushed) |
 | dns emergency | dnsmasq cannot come back | **fail-safe**: resolv.conf → the fastest healthy upstream immediately (snapshotted, `getent` checked, else rolled back); back to the cache once dnsmasq answers |
-| tunnels | unit failed, auto-restart loop, NRestarts jump between ticks (≥ 3), STALLED for 2 consecutive ticks | `reset-failed` + restart, proven by a stable PID and a draining queue; units the admin disabled are never touched |
+| tunnels | unit failed, auto-restart loop, NRestarts jump between ticks (≥ 3), STALLED for 2 consecutive ticks | `reset-failed` + restart, proven by a stable PID and a draining queue; units the admin disabled are never touched, nor a failed leftover unit whose interface or config a running tunnel uses (reported once) |
 | pmtu | every 30 min a dry PMTU plan per packet tunnel | the TOML `mtu` changes only when the same target came out of **2 of 3** probes (`--tune-tunnels --only <unit>`) |
 | disk | root ≥ 85 % (clears below 80 %: hysteresis); journald/logrotate drift | journald vacuum to its cap + `logrotate -f` of `/etc/logrotate.d/qzop` only (copytruncate); re-applies `--tune-disk` |
 
@@ -358,8 +359,10 @@ Guards against flapping and runaway automation:
 - **Exponential backoff** after a failed fix: 2, 4, 8 … min, capped at 1 h.
 - **Circuit breaker**: after `QZOP_GUARD_BREAKER` (3) failures a resource is frozen
   for 6 h with the reason recorded, then gets one half-open trial (a failure
-  re-freezes at once). A fix the module finds nothing to change for freezes
-  immediately: it needs a human. `qzop --guardian-unfreeze KEY|all` resets it.
+  re-freezes at once). A drift for which the module finds nothing to change is
+  not a failure: the next look is put off (2 min … 1 h), the breaker stays
+  closed. A rollback that did not complete freezes at once. A healthy full
+  verify resets the counters. `qzop --guardian-unfreeze KEY|all` resets it.
 - **SSH dead-man switch**: the SSH ports listening before the tick (sshd,
   dropbear, socket-activated `ssh.socket`) must still listen after every
   remediation. Ports come from the live listeners plus `sshd -T` (or
@@ -432,13 +435,24 @@ separately from regular snapshots (`QZOP_BASELINE_KEEP`, default 3).
 Captured: `/etc/sysctl.conf` + `sysctl.d`, live sysctl values (net, vm, fs),
 `resolv.conf` (symlink-aware), resolved/dnsmasq/journald configs, limits,
 `system.conf`, `modules-load.d`, `logrotate.d`, `fstab`, `x-ui.db` (via the
-SQLite online-backup API, integrity-checked), xray `config.json`, and every
-backhaul unit file, drop-in directory and config file.
+SQLite online-backup API, integrity-checked), and every
+backhaul unit file, drop-in directory and config file. (Not xray's
+`config.json`: x-ui regenerates it from `x-ui.db` at every start.)
 
 - Snapshots are built in a hidden staging directory and published with one `rename(2)`.
 - Rollback verifies `SHA256SUMS` first and refuses a corrupted snapshot.
 - It shows a plan (`--dry-run --diff`), asks for confirmation (`--yes` to skip),
   then takes a **pre-rollback safety snapshot**, so `qzop --rollback undo` reverts the rollback.
+- A module's snapshot (`--tune-*`, `--apply`, the guardian) records that module's
+  **scope** (`scope.tsv`: its files, sysctl keys, NIC settings, units). Rolling
+  back to it, automatically or by hand, undoes only that: a failed disk run never
+  touches x-ui, DNS or a tunnel. `--full` restores everything the snapshot holds;
+  `--backup` and `--apply` baselines have no scope and are always full.
+- A sysctl that `99-qzop-*.conf` in the snapshot sets goes back to that value,
+  not to a drifted runtime value captured by chance (Backhaul_Premium's
+  `auto_tuning` writing `cubic` / 268 MiB buffers a moment earlier).
+- A rollback that did not complete is reported as such (`rollback-failed`,
+  rc 1) and stops `--apply`; it is never shown as rolled back.
 - Files are restored next to the target and renamed into place (atomic per file).
 - Only runtime sysctl keys that differ are written back; txqueuelen, qdisc and RPS
   masks are restored for interfaces that still exist, and udev rules are reloaded.
@@ -446,7 +460,8 @@ backhaul unit file, drop-in directory and config file.
   traffic counters in it continuously, so restoring it means restarting x-ui
   (users reconnect) and losing the traffic stats recorded since the snapshot.
   With `--include-db`, x-ui is stopped around the restore and stale WAL files
-  are removed. Modules that fail verification roll back with `--include-db`.
+  are removed. A module that fails verification adds `--include-db` only when
+  that very run had written `x-ui.db`.
 - Other affected units get `try-restart`, which only restarts running ones.
   Unit drop-ins (e.g. `LimitNOFILE`) only trigger a `daemon-reload`: no restart.
 - A file created after the snapshot is removed only if its name contains `qzop`.
@@ -460,7 +475,10 @@ Modules live in `modules/NN-<id>.sh` and register with
 `<id>_plan` (read-only, from fresh audit evidence), `<id>_apply`,
 `<id>_verify` and `<id>_backup_roots`. The runner in `lib/modules.sh` enforces
 root → lock → plan → confirm → snapshot → apply → verify, and rolls back
-automatically (including `x-ui.db`) when apply or verification fails. Every
+automatically when apply or verification fails: only what `<id>_backup_roots`
+and the optional `<id>_rollback_scope` (sysctl keys, NIC settings) list. A module
+that reverted one part itself while the rest is fine (one tunnel of several)
+sets `QZ_MOD_PARTIAL` and the run ends "applied in part", rc 1. Every
 module gets `--dry-run` (plan only) and `--verify` (read-only closed-loop
 check). New files a module creates must contain `qzop` in their name.
 
@@ -475,6 +493,8 @@ tests/unit_disk.sh         # journald cap, swap decision table, logrotate covera
 sudo tests/unit_guardian.sh  # backoff, rate limit, breaker + half-open, 2-of-3, stall hysteresis, SSH dead-man, JSON trail
 sudo tests/unit_compare.sh   # compare verdicts/tolerances, baseline pruning, MSS table (nft -c)
 sudo tests/test_update.sh  # updater: staging, corrupt/truncated archives, revert (QZOP_TEST_NETWORK=1 for GitHub)
+sudo tests/test_systemd.sh # test VM / CI only: 125 s network-online.target, x-ui untouched by foreign
+                           # rollbacks, two tunnels + leftover units, dead upstreams
 sudo tests/smoke.sh        # test VM / CI only: really applies and rolls back Phases 2-5
                            # (fake TUN tunnels + a veth peer in a netns for --tune-tunnels,
                            #  --apply, guardian drift heal / breaker / dead-man / DNS fail-safe)
@@ -483,11 +503,11 @@ sudo tests/smoke.sh        # test VM / CI only: really applies and rolls back Ph
 ### Releasing
 
 ```bash
-git tag -a v1.0.4 -m "qzop v1.0.4" && git push origin v1.0.4
+git tag -a v1.0.5 -m "qzop v1.0.5" && git push origin v1.0.5
 ```
 
 The `release` workflow re-runs ShellCheck and the unit tests, checks that the
-tag equals `QZOP_VERSION`, and publishes `qzop-v1.0.4.tar.gz`, `install.sh` and
+tag equals `QZOP_VERSION`, and publishes `qzop-v1.0.5.tar.gz`, `install.sh` and
 `SHA256SUMS` on the GitHub release.
 ```
 

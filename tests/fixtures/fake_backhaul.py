@@ -9,6 +9,8 @@
 # the TUN like the real binary (interface MTU = config mtu), and answers ICMP
 # echo for the far end of tun_local, so the interface's RX/TX counters move
 # exactly like a live tunnel's. The TUN disappears when the process exits.
+# fail_mtu = N in [tun]: exits with an error when started with mtu N (a tunnel
+# that does not survive the new mtu).
 # auto_tuning = true (any section) behaves like Backhaul_Premium's BALANCED
 # profile: at every start it writes its own kernel sysctls over the host's.
 import fcntl
@@ -72,6 +74,8 @@ def main():
                     f.write(val)
             except OSError:
                 pass
+    if cfg.get("fail_mtu") and cfg.get("fail_mtu") == cfg.get("mtu"):
+        sys.exit("fatal: tunnel handshake failed (mtu %s)" % cfg["mtu"])
     fd = os.open("/dev/net/tun", os.O_RDWR)
     fcntl.ioctl(fd, TUNSETIFF, struct.pack("16sH", name.encode(), IFF_TUN | IFF_NO_PI))
     subprocess.run(["ip", "link", "set", "dev", name, "mtu", cfg.get("mtu", "1500"), "up"], check=True)

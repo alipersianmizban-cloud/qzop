@@ -10,6 +10,7 @@
 #
 # shellcheck disable=SC2034  # globals below are read by the sourced modules
 # shellcheck disable=SC2317,SC2329  # stubs are called by the module under test
+# shellcheck disable=SC2030,SC2031  # scenarios run in subshells on purpose
 set -euo pipefail
 
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -296,6 +297,39 @@ dz_calls=0
 	GD_NOW=5002300 _gd_check_dns
 	echo "5:$(wc -l <"$T/dz/calls")" >>"$T/dz/out"
 )
+# v1.0.5: decisions of the DNS check, with every side effect stubbed
+gdns() { # ACTIVE ANSWERS PENDING VERIFY_RC REACHABLE TICKS -> "restarts txns frozen"
+	(
+		QZOP_DZ_ROOT="$T/dz"
+		: >"$T/dz/restarts"
+		: >"$T/dz/txns"
+		: >"$T/dz/verified"
+		qz_svc_active() { [[ "$dns_active" == 1 ]]; }
+		dns_active=$1 dns_answers=$2 dns_pending=$3 dns_vrc=$4 dns_reach=$5
+		dz_alive() { [[ "$dns_answers" == 1 ]]; }
+		qz_svc_pending() { [[ "$dns_pending" == 1 ]]; }
+		qz_svc() { echo "$*" >>"$T/dz/restarts"; dns_active=1 dns_answers=1; }
+		_gd_verify() { return "$dns_vrc"; }
+		_gd_dns_reachable() { [[ "$dns_reach" == 1 ]]; }
+		_gd_txn() { echo "$*" >>"$T/dz/txns"; return 0; }
+		_gd_deadman_check() { return 0; }
+		QZOP_GUARD_DNS_BENCH=999999999 QZOP_GUARD_DNS_VERIFY=0
+		reset_state 6000000
+		gd_x_set dns.bench at 6000000
+		for ((i = 0; i < $6; i++)); do
+			_gd_check_dns >/dev/null 2>&1
+			GD_NOW=$((GD_NOW + 180))
+		done
+		echo "$(wc -l <"$T/dz/restarts") $(wc -l <"$T/dz/txns") ${GD_FROZEN[dns]:-0}"
+	)
+}
+eq "dns: healthy: nothing done" "$(gdns 1 1 0 0 1 3)" "0 0 0"
+eq "dns: active but silent, 1 tick: confirming, no restart" "$(gdns 1 0 0 0 1 1)" "0 0 0"
+eq "dns: active but silent, 2 ticks: restarted" "$(gdns 1 0 0 0 1 2)" "1 0 0"
+eq "dns: not running at all: restarted in the same tick" "$(gdns 0 0 0 0 1 1)" "1 0 0"
+eq "dns: start job queued (boot, network-online.target): left to systemd" "$(gdns 0 0 1 0 1 5)" "0 0 0"
+eq "dns: verify fails with every upstream dead, 6 ticks: no txn, no freeze" "$(gdns 1 1 0 1 0 6)" "0 0 0"
+eq "dns: a real drift is still healed after its confirming tick" "$(gdns 1 1 0 1 1 2)" "0 1 0"
 eq "dns: first tick runs the full verify" "$(sed -n 1p "$T/dz/out")" 1:1
 eq "dns: next tick (3 min later) light check only, no SIGUSR1" "$(sed -n 2p "$T/dz/out")" 2:1
 eq "dns: resolv.conf drift seen by the light check -> full verify at once" "$(sed -n 3p "$T/dz/out")" 3:2
@@ -443,9 +477,23 @@ TXN_RESULT="rolledback 20261215-000002"
 no_ "txn rolled back -> failure" _gd_txn kernel ok kernel
 eq "rolled-back txn counts a failure" "${GD_FAILS[kernel]}" 1
 TXN_RESULT="noop"
-no_ "txn noop -> needs an admin" _gd_txn dns ok dns
+no_ "txn noop -> not healed" _gd_txn dns ok dns
 _gd_gate dns
-eq "noop freezes at once" "$GD_G" frozen
+eq "noop: looked at again later, the breaker is not opened (v1.0.5)" "$GD_G:${GD_FAILS[dns]:-0}:${GD_FROZEN[dns]:-0}" "backoff:0:0"
+eq "noop: backoff 120 s" "$((GD_NEXT[dns] - GD_NOW))" 120
+for _ in 1 2 3; do _gd_txn dns ok dns || true; done
+eq "noop x4: still no freeze, only a longer pause" "${GD_FROZEN[dns]:-0}:$((GD_NEXT[dns] - GD_NOW))" "0:960"
+_gd_healthy dns
+_gd_gate dns
+eq "a healthy verify clears the hold" "$GD_G:$(gd_x_get dns hold)" "ok:"
+TXN_RESULT="partial 20261215-000004"
+no_ "txn partial -> a counted failure" _gd_txn kernel ok kernel
+eq "partial counts a failure" "${GD_FAILS[kernel]}" 2
+TXN_RESULT="rollback-failed 20261215-000005"
+no_ "txn whose rollback failed" _gd_txn backhaul ok backhaul
+_gd_gate backhaul
+eq "a failed rollback stops automatic changes at once" "$GD_G" frozen
+yes_ "a failed rollback is never logged as rolled back" bash -c "grep '\"res\":\"backhaul\"' '$JL' | grep -q 'did NOT complete' && ! grep '\"res\":\"backhaul\"' '$JL' | grep -q 'rolled back to'"
 TXN_RESULT="applied 20261215-000003"
 : >"$QZOP_GD_STATE_DIR/deadman"
 no_ "txn followed by a dead-man trip fails" _gd_txn disk ok disk
@@ -495,6 +543,17 @@ m_set backhaul/t1/verdict FAILED
 _gd_check_tunnels
 _gd_check_tunnels
 eq "disabled unit is the admin's: no restart" "$RESTARTS" 0
+# H7: an enabled FAILED leftover whose interface a running tunnel owns
+reset_state $((NOW0 + 625000000))
+RESTARTS=0
+BH[t1/enabled]=enabled BH[t1/collides]="tun9 bh2.service"
+for i in 1 2 3 4 5; do
+	_gd_check_tunnels
+	GD_NOW=$((GD_NOW + 180))
+done
+eq "colliding leftover, 5 ticks: never restarted" "$RESTARTS" 0
+eq "colliding leftover: reported once" "$(events tunnel:bh1.service skip)" 1
+unset 'BH[t1/collides]'
 # failing restarts: backoff then breaker, never a restart storm
 reset_state $((NOW0 + 630000000))
 RESTARTS=0

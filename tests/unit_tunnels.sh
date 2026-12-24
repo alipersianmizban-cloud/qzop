@@ -629,5 +629,61 @@ yes_ "restart_one succeeds" _bt_restart_one bhp >/dev/null 2>&1
 eq "restart_one: Backhaul_Premium's 256 MiB rmem_max replaced by qzop's" "$(cat "$PS/net/core/rmem_max")" 67108864
 QZOP_KZ_ROOT="" QZOP_PROC_SYS=/proc/sys QZOP_SYSCTL_BIN=sysctl
 
+# --- v1.0.5: several tunnels on one exit -------------------------------------
+own() { # "ID PID SRC IFACES CONFIG" ... -> "ID=ifaces|collides;..."
+	local l id pid src ifs cfg
+	BH=() BH_IDS=()
+	for l in "$@"; do
+		read -r id pid src ifs cfg <<<"$l"
+		BH_IDS+=("$id")
+		BH["$id/unit"]=$id.service BH["$id/config"]=$cfg BH["$id/ifaces"]=${ifs//,/ }
+		[[ "$pid" == - ]] || BH["$id/pid"]=$pid
+		[[ "$src" == - ]] || BH["$id/if_src"]=$src
+	done
+	bh_settle_owners
+	for id in "${BH_IDS[@]}"; do printf '%s=%s|%s;' "$id" "${BH[$id/ifaces]}" "${BH[$id/collides]:-}"; done
+}
+eq "owner: two healthy tunnels keep their own interfaces" \
+	"$(own "a 10 fd tuna /a.toml" "b 11 fd tunb /b.toml")" "a=tuna|;b=tunb|;"
+eq "owner: a FAILED leftover loses the interface of the running unit (any order)" \
+	"$(own "old - - tuna /old.toml" "a 10 fd tuna /a.toml" "b 11 fd tunb /b.toml")" "old=|tuna a.service;a=tuna|;b=tunb|;"
+eq "owner: a crash-looping leftover with a live pid loses to the TUN's holder" \
+	"$(own "old 99 - tuna /old.toml" "a 10 fd tuna /a.toml")" "old=|tuna a.service;a=tuna|;"
+eq "owner: a leftover on a running unit's config file" \
+	"$(own "old - - - /a.toml" "a 10 fd tuna /a.toml" | sed 's/^old=-/old=/')" "old=|config a.service;a=tuna|;"
+eq "owner: nobody running: the claim stays (it may simply be down)" "$(own "a - - tuna /a.toml")" "a=tuna|;"
+
+usev() { _bt_unit_sev "$@" | cut -f1; }
+declare -A BH=([x/unit]=x.service [x/enabled]=enabled [x/active]=failed)
+QZ_MOD_MODE=apply BT_RESTART=() BT_ACT=([x]=keep)
+eq "apply: FAILED before and after, not ours: WARN" "$(usev x x.service FAILED FAILED)" WARN
+eq "apply: another tunnel went down during the run: WARN, no rollback" "$(usev x x.service FAILED LIVE)" WARN
+BT_RESTART=(x) BT_ACT=([x]=raise)
+eq "apply: a tunnel this run restarted: FAIL" "$(usev x x.service FAILED LIVE)" FAIL
+QZ_MOD_MODE=verify
+eq "verify: healthy when tuned, FAILED now: FAIL" "$(usev x x.service FAILED LIVE)" FAIL
+eq "verify: FAILED when tuned: WARN" "$(usev x x.service FAILED FAILED)" WARN
+BH[x/collides]="tuna a.service"
+eq "verify: leftover on a running tunnel's interface: WARN" "$(usev x x.service FAILED LIVE)" WARN
+BH[x/enabled]=disabled
+eq "disabled leftover: INFO" "$(usev x x.service FAILED LIVE)" INFO
+BH=([x/unit]=x.service [x/enabled]=enabled [x/active]=active [x/sub]=running [x/restarts]=123)
+eq "123 restarts since boot but running: WARN" "$(usev x x.service CRASH-LOOP LIVE)" WARN
+QZ_MOD_MODE=apply
+
+r=$(bt_mss_render tuna=1320 tunb=1420 wide0)
+printf '%s\n' "$r" >"$T/mss2.nft"
+eq "mss: specs of both tunnels read back from the file" "$(bt_mss_specs "$T/mss2.nft" | sort | tr '\n' ' ')" "tuna=1320 tunb=1420 wide0 "
+mss_live() { (
+	run_to() { printf '%s\n' "$r"; }
+	_bt_mss_live_ok "$@" && echo complete || echo missing
+); }
+eq "mss: live table with both rules" "$(mss_live tuna tunb)" complete
+eq "mss: one tunnel's rule missing is seen" "$(mss_live tuna tunc)" missing
+BH_IDS=(a b) BH=([a/enabled]=enabled [a/cfg/tun_name]=tuna [b/enabled]=disabled [b/cfg/tun_name]=tunb)
+yes_ "mss: an enabled tunnel's interface is expected back" _bt_if_expected tuna
+if _bt_if_expected tunb; then bad_=1; else bad_=0; fi
+eq "mss: a disabled unit's interface is not" "$bad_" 0
+
 printf '\ntunnel unit tests: %d passed, %d failed\n' "$pass" "$fail"
 ((fail == 0))
