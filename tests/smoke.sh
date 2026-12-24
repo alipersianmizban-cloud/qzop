@@ -234,11 +234,16 @@ dry_clean() {
 		[[ -z "$(find /etc -newer "$T0" -name '*qzop*' 2>/dev/null)" ]]
 }
 lo_only() {
-	# every :53 listener that is not resolved's stub must be 127.0.0.1
-	# (owners may be hidden from ss inside containers)
-	local all
-	all=$(ss -H -lntup 'sport = :53' 2>/dev/null | grep -v 'systemd-resolve' || true)
-	[[ -n "$all" ]] && ! awk '{ print $5 }' <<<"$all" | grep -v '^127\.0\.0\.1:53$' | grep -q .
+	# 127.0.0.1:53 must be served, and every other :53 listener must be
+	# someone else's on loopback: resolved's stub, or a resolver the host ships
+	# (GitHub runners have one on 127.0.0.100). An unnamed listener counts as
+	# ours, because ss may hide the owner inside containers.
+	ss -H -lntup 'sport = :53' 2>/dev/null | awk '
+		$5 == "127.0.0.1:53" { cache = 1; next }
+		/"systemd-resolve"/ { next }
+		$5 ~ /^127\./ && /users:\(\("/ && !/"dnsmasq"/ { next }
+		{ bad = 1 }
+		END { exit !(cache && !bad) }'
 }
 no_dns_files() {
 	[[ -z "$(find /etc/dnsmasq.d /etc/systemd/resolved.conf.d /etc/systemd/system/dnsmasq.service.d -name '*qzop*' 2>/dev/null)" ]]
