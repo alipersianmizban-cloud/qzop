@@ -84,7 +84,8 @@ qz_module_register guardian 5 --guardian ready "qzop-guardian: closed-loop self-
 : "${QZOP_GUARD_DNS_BENCH:=21600}"   # s between upstream re-benchmarks
 : "${QZOP_GUARD_DNS_VERIFY:=1800}"  # s between full DNS verifies (light check every tick)
 : "${QZOP_GUARD_PMTU:=1800}"         # s between PMTU re-probes
-: "${QZOP_GUARD_CONFIRM:=2}"         # consecutive STALLED ticks before a restart
+: "${QZOP_GUARD_CONFIRM:=2}"         # consecutive ticks a soft symptom must last
+: "${QZOP_GUARD_DNS_PROBES:=1.1.1.1 8.8.8.8 9.9.9.9}" # is any resolver reachable?
 : "${QZOP_GUARD_CHECKS:=kernel,dns,tunnels,disk}"
 
 GD_UNIT_DIR=/etc/systemd/system
@@ -317,7 +318,7 @@ gd_event() { # RESOURCE EVENT RESULT DETAIL [SNAPSHOT]
 	mkdir -p -- "${f%/*}" 2>/dev/null || true
 	printf '%s\n' "$line" >>"$f" 2>/dev/null || true
 	case "$3" in
-	fail | frozen | rolledback | deadman) log_warn "guardian: $1 $2 -> $3: ${4:-}" ;;
+	fail | frozen | rolledback | deadman | orphan | observe) log_warn "guardian: $1 $2 -> $3: ${4:-}" ;;
 	*) log_info "guardian: $1 $2 -> $3${4:+: $4}" ;;
 	esac
 	return 0
@@ -348,7 +349,7 @@ _gd_gate() { # KEY -> GD_G = ok | halfopen | frozen | backoff | rate | dry | glo
 			local why=""
 			case "$g" in
 			frozen) why="circuit open until $(date -d "@${GD_FROZEN[$k]}" '+%F %T' 2>/dev/null || echo "${GD_FROZEN[$k]}"): ${GD_REASON[$k]:-}" ;;
-			backoff) why="backoff until $(date -d "@${GD_NEXT[$k]}" '+%T' 2>/dev/null || echo "${GD_NEXT[$k]}") after ${GD_FAILS[$k]} failure(s)" ;;
+			backoff) why="backoff until $(date -d "@${GD_NEXT[$k]}" '+%T' 2>/dev/null || echo "${GD_NEXT[$k]}") after ${GD_FAILS[$k]:-0} failure(s)" ;;
 			rate) why="$QZOP_GUARD_RATE remediations in the last hour" ;;
 			global) why="all actions frozen by the SSH dead-man switch (qzop --guardian-unfreeze all)" ;;
 			dry) why="--dry-run: detection only" ;;
@@ -376,6 +377,26 @@ _gd_failure() { # KEY GATE REASON [SNAP]
 	if gd_breaker "${GD_FAILS[$k]}" "$gate"; then
 		_gd_freeze "$k" "$why"
 	fi
+}
+
+# Look again later without counting a failure: 120 s, 240 s, ... 1 h
+_gd_hold() { # KEY WHY
+	local k=$1 n
+	n=$(gd_x_get "$k" hold)
+	n=$((${n:-0} + 1))
+	gd_x_set "$k" hold "$n"
+	GD_NEXT[$k]=$((GD_NOW + $(gd_backoff "$n")))
+	gd_event "$k" hold observe "$2"
+}
+
+# The check found KEY healthy: whatever was counted against it is history
+_gd_healthy() { # KEY
+	local k=$1
+	[[ -n "$(gd_x_get "$k" hold)" ]] && gd_x_set "$k" hold ""
+	((${GD_FAILS[$k]:-0} || ${GD_NEXT[$k]:-0} || ${GD_FROZEN[$k]:-0})) || return 0
+	GD_FAILS[$k]=0 GD_NEXT[$k]=0 GD_FROZEN[$k]=0 GD_REASON[$k]=""
+	gd_x_set "$k" skip ""
+	gd_event "$k" verify recovered "healthy again without an action: breaker reset"
 }
 
 _gd_freeze() { # KEY REASON
@@ -443,8 +464,8 @@ _gd_deadman_hook() {
 # After a remediation without a snapshot (service restarts) or after a
 # rolled-back transaction: SSH must listen, else start (never restart) sshd
 # and freeze every further action.
-_gd_deadman_check() { # RESOURCE
-	local after u
+_gd_deadman_check() { # RESOURCE [TXN_RESULT]
+	local after u undone="nothing to roll back"
 	[[ -n "$GD_SSH0" ]] || return 0
 	after=$(gd_ssh_ports)
 	if gd_ssh_ok "$GD_SSH0" "$after" && [[ ! -e "$QZOP_GD_STATE_DIR/deadman" ]]; then
@@ -452,8 +473,13 @@ _gd_deadman_check() { # RESOURCE
 	fi
 	rm -f -- "$QZOP_GD_STATE_DIR/deadman"
 	GD_DEADMAN=1
+	case "${2:-}" in
+	rolledback) undone="change rolled back" ;;
+	rollback-failed) undone="the rollback did NOT complete" ;;
+	applied | partial) undone="change still in place" ;;
+	esac
 	gd_x_set global deadman "$GD_NOW"
-	gd_event "$1" deadman deadman "SSH ports before '$GD_SSH0', after '${after:-none}': change rolled back, all guardian actions frozen"
+	gd_event "$1" deadman deadman "SSH ports before '$GD_SSH0', after '${after:-none}': $undone, all guardian actions frozen"
 	after=$(gd_ssh_ports)
 	if ! gd_ssh_ok "$GD_SSH0" "$after" && has_systemd; then
 		for u in ssh.socket ssh.service sshd.service; do
@@ -489,23 +515,38 @@ _gd_txn() {
 	) >>"$(gd_runlog_file)" 2>&1 || rc=$?
 	read -r res snap <"$rf" 2>/dev/null || res=failed
 	rm -f -- "$rf"
-	if ! _gd_deadman_check "$k"; then
+	if ! _gd_deadman_check "$k" "$res"; then
 		_gd_failure "$k" "$gate" "SSH dead-man switch tripped after $id" "${snap:-}"
 		return 1
 	fi
 	case "$res" in
 	applied)
+		gd_x_set "$k" hold ""
 		_gd_success "$k" "$id applied and verified live" "$snap"
 		return 0
 		;;
 	noop)
-		# the module sees nothing it may change: retrying cannot help
-		GD_FAILS[$k]=$((${GD_FAILS[$k]:-0} + 1))
-		_gd_freeze "$k" "drift detected but $id has nothing it may change automatically: needs an admin (qzop ${QZ_MOD_FLAG[$id]} --verify)"
+		# The module measured again and sees nothing to change: a transient
+		# reading, or something only an admin can fix. Nothing failed and
+		# nothing was changed, so the breaker stays closed (a freeze would
+		# leave a real outage in the next 6 h unattended); only the next look
+		# is put off, longer each time, until a healthy check clears it.
+		_gd_hold "$k" "$id has nothing to change automatically (transient, or qzop ${QZ_MOD_FLAG[$id]} --verify shows what an admin must do)"
 		return 1
 		;;
 	rolledback)
 		_gd_failure "$k" "$gate" "$id verify failed: rolled back to $snap" "$snap"
+		return 1
+		;;
+	partial)
+		_gd_failure "$k" "$gate" "$id applied in part, the failing part was put back (see $(gd_runlog_file))" "$snap"
+		return 1
+		;;
+	rollback-failed)
+		# unknown state: no further automatic change on top of it
+		GD_FAILS[$k]=$((${GD_FAILS[$k]:-0} + 1))
+		gd_event "$k" verify fail "$id failed and its rollback to $snap did NOT complete" "$snap"
+		_gd_freeze "$k" "the rollback to $snap did not complete: needs an admin (qzop --rollback $snap, see $(gd_runlog_file))"
 		return 1
 		;;
 	*)
@@ -542,6 +583,7 @@ _gd_check_kernel() {
 	case "$rc" in
 	0)
 		GD_STREAK[kernel]=0
+		_gd_healthy kernel
 		gd_last kernel ok "kernel targets in effect"
 		return 0
 		;;
@@ -569,10 +611,31 @@ _gd_check_kernel() {
 	fi
 }
 
-_gd_dns_answers() { # -> rc 0 when 127.0.0.1 answers the test domain
-	local r
-	r=$(dz_query 127.0.0.1 "$QZOP_DNS_TEST_DOMAIN" 2 2>/dev/null || true)
-	[[ "$r" == "0 "* ]]
+# rc 0 when the dnsmasq process on 127.0.0.1 replies. Asked from its own
+# memory (dz_alive): an upstream or uplink outage is not a dead cache, and
+# restarting dnsmasq would only empty the cache that still helps.
+_gd_dns_answers() { dz_alive 127.0.0.1; }
+
+# After a restart: replies within ~4 s
+_gd_dns_wait() {
+	local i
+	for i in 1 2 3 4 5 6 7 8; do
+		_gd_dns_answers && return 0
+		sleep 0.5
+		: "$i"
+	done
+	return 1
+}
+
+# rc 0 when at least one resolver (our upstreams, then the public candidates)
+# answers from this host at all
+_gd_dns_reachable() {
+	local s r
+	for s in $(_dz_our_upstreams) $QZOP_GUARD_DNS_PROBES; do
+		r=$(dz_query "${s%%#*}" "$QZOP_DNS_TEST_DOMAIN" 2 2>/dev/null || true)
+		[[ "$r" == "0 "* ]] && return 0
+	done
+	return 1
 }
 
 # Emergency fail-safe: dnsmasq is dead and could not be brought back -> point
@@ -602,15 +665,18 @@ _gd_dns_emergency() {
 	fi
 	# snapshot first, in a subshell (a `die` there must not end the tick);
 	# no metrics: the dead resolver would only add timeouts
-	local snap
+	# scope: this one file (no sysctl, no unit) is all a rollback may touch
+	local snap scope
 	tmp=$(mktemp)
+	scope=$(mktemp)
 	printf 'auto\t/etc/resolv.conf\t-\n' >"$tmp"
+	printf 'root\tauto\t/etc/resolv.conf\t-\n' >"$scope"
 	snap=$( (
 		qz_subshell_init
 		QZ_AUDIT_DONE=0
-		backup_create "phase5:guardian-dns-emergency" "$tmp" >/dev/null 2>&1 && printf '%s' "$QZOP_LAST_SNAPSHOT"
+		backup_create "phase5:guardian-dns-emergency" "$tmp" "$scope" >/dev/null 2>&1 && printf '%s' "$QZOP_LAST_SNAPSHOT"
 	) || true)
-	rm -f -- "$tmp"
+	rm -f -- "$tmp" "$scope"
 	if [[ -z "$snap" ]]; then
 		gd_event dns.svc emergency fail "snapshot of resolv.conf failed: resolv.conf left as is"
 		return 1
@@ -634,11 +700,14 @@ _gd_dns_emergency() {
 		gd_event dns.svc emergency ok "resolv.conf -> $best${second:+,$second} (${bms} ms) while dnsmasq is down" "$snap"
 		return 0
 	fi
-	(
+	if (
 		qz_subshell_init
 		QZOP_ASSUME_YES=1 rollback_main "$snap"
-	) >>"$(gd_runlog_file)" 2>&1 || true
-	gd_event dns.svc emergency rolledback "system resolution failed through $best: resolv.conf restored" "$snap"
+	) >>"$(gd_runlog_file)" 2>&1; then
+		gd_event dns.svc emergency rolledback "system resolution failed through $best: resolv.conf restored" "$snap"
+	else
+		gd_event dns.svc emergency fail "system resolution failed through $best and restoring resolv.conf did NOT complete (qzop --rollback $snap)" "$snap"
+	fi
 	return 1
 }
 
@@ -659,18 +728,37 @@ _gd_check_dns() {
 		gd_last dns - "not managed by qzop"
 		return 0
 	fi
-	local g emerg why rc=0
+	local g emerg why rc=0 seen
 	emerg=$(gd_x_get dns.svc emergency)
 	# 1) the cache itself
+	if ! qz_svc_active dnsmasq && qz_svc_pending dnsmasq; then
+		# at boot its start job waits for network-online.target (up to 120 s on
+		# Ubuntu 26.04): systemd is on it
+		gd_last dns drift "dnsmasq is being started by systemd (job queued)"
+		return 0
+	fi
 	if ! qz_svc_active dnsmasq || ! _gd_dns_answers; then
 		_gd_key_add dns.svc
-		gd_event dns.svc detect down "dnsmasq $(qz_svc_active dnsmasq && echo "active but 127.0.0.1 silent" || echo "not running")"
+		seen=$((${GD_STREAK[dns.svc]:-0} + 1))
+		GD_STREAK[dns.svc]=$seen
+		if qz_svc_active dnsmasq; then
+			((seen == 1)) && gd_event dns.svc detect silent "dnsmasq active but 127.0.0.1 gives no reply"
+			# a probe can be lost on a starved vCPU: a running process is
+			# restarted only when the next tick finds it silent, too. (One that
+			# is not running at all is a fact, not a probe: restarted now.)
+			if ((seen < QZOP_GUARD_CONFIRM)); then
+				gd_last dns drift "confirming ($seen/$QZOP_GUARD_CONFIRM): 127.0.0.1 gives no reply"
+				return 0
+			fi
+		else
+			gd_event dns.svc detect down "dnsmasq not running"
+		fi
 		_gd_gate dns.svc
 		g=$GD_G
 		if [[ "$g" == ok || "$g" == halfopen ]]; then
 			gd_event dns.svc act start "restart dnsmasq"
 			qz_svc restart dnsmasq >>"$(gd_runlog_file)" 2>&1 || true
-			if _dz_wait_local && _gd_deadman_check dns.svc; then
+			if _gd_dns_wait && _gd_deadman_check dns.svc; then
 				_gd_success dns.svc "dnsmasq restarted, 127.0.0.1 answers"
 			else
 				_gd_failure dns.svc "$g" "dnsmasq did not come back"
@@ -680,10 +768,12 @@ _gd_check_dns() {
 			if [[ -z "$emerg" && "$g" != dry && "$g" != global ]]; then
 				_gd_dns_emergency || true
 			fi
-			gd_last dns fail "dnsmasq down$([[ -n "$(gd_x_get dns.svc emergency)" ]] && echo "; EMERGENCY resolv.conf -> $(gd_x_get dns.svc emergency)")"
+			gd_last dns fail "dnsmasq down or silent$([[ -n "$(gd_x_get dns.svc emergency)" ]] && echo "; EMERGENCY resolv.conf -> $(gd_x_get dns.svc emergency)")"
 			return 0
 		fi
 	fi
+	GD_STREAK[dns.svc]=0
+	_gd_healthy dns.svc
 	# 2) back from an emergency: put the cache first again (dns module)
 	if [[ -n "$emerg" ]]; then
 		_gd_gate dns
@@ -697,10 +787,10 @@ _gd_check_dns() {
 		fi
 		return 0
 	fi
-	# 3) drift of what Phase 3 set up. The full closed-loop verify asks
-	# dnsmasq for three SIGUSR1 statistic dumps (dozens of journal lines),
-	# so a tick runs it only every QZOP_GUARD_DNS_VERIFY s, while a drift is
-	# being confirmed, or when the journal-silent light check sees a problem.
+	# 3) drift of what Phase 3 set up. The full closed-loop verify forwards
+	# queries and takes seconds, so a tick runs it only every
+	# QZOP_GUARD_DNS_VERIFY s, while a drift is being confirmed, or when the
+	# light check sees a problem.
 	local vat light="" okmsg="cache answers, resolv.conf/x-ui in sync"
 	vat=$(gd_x_get dns.verify at)
 	if ((${GD_STREAK[dns]:-0} == 0 && GD_NOW - ${vat:-0} < QZOP_GUARD_DNS_VERIFY)) && light=$(_gd_dns_light); then
@@ -722,6 +812,15 @@ _gd_check_dns() {
 		fi
 		_gd_gate dns
 		g=$GD_G
+		if [[ "$g" == ok || "$g" == halfopen ]] && ! _gd_dns_reachable; then
+			# the network is down, not the configuration: re-tuning would
+			# benchmark dead paths and burn the breaker's attempts
+			[[ "$(gd_x_get dns uplink)" == down ]] || gd_event dns skip observe "no DNS resolver reachable from this host (uplink outage?): dnsmasq is left alone"
+			gd_x_set dns uplink down
+			gd_last dns fail "no upstream resolver reachable (uplink?): $why"
+			return 0
+		fi
+		gd_x_set dns uplink ""
 		if [[ "$g" == ok || "$g" == halfopen ]]; then
 			if _gd_txn dns "$g" dns --keep-upstreams; then
 				GD_STREAK[dns]=0
@@ -735,6 +834,11 @@ _gd_check_dns() {
 		return 0
 	fi
 	GD_STREAK[dns]=0
+	# only the full verify proves health (the light check sees two facts)
+	if [[ "$(gd_x_get dns.verify at)" == "$GD_NOW" ]] && ((rc == 0)); then
+		gd_x_set dns uplink ""
+		_gd_healthy dns
+	fi
 	# 4) periodic upstream re-benchmark, 2-of-3 before a switch
 	local last now_set cur_set val
 	last=$(gd_x_get dns.bench at)
@@ -801,7 +905,7 @@ _gd_check_tunnels() {
 		gd_last tunnels - "systemd not running"
 		return 0
 	fi
-	local id u v act sub rst prev d why k g ifc n=0 bad=0 healed=0
+	local id u v act sub rst prev d why k g ifc n=0 bad=0 healed=0 orphans=0 onote=""
 	for id in "${BH_IDS[@]}"; do
 		u=${BH[$id/unit]:-}
 		[[ "$u" == *.service ]] || continue
@@ -820,6 +924,20 @@ _gd_check_tunnels() {
 		why=$(gd_tunnel_bad "$v" "$act" "$sub" "$d")
 		if [[ -z "$why" ]]; then
 			[[ -n "${GD_STREAK[$k]+x}" ]] && GD_STREAK[$k]=0
+			[[ -n "$(gd_x_get "$k" collides)" ]] && gd_x_set "$k" collides ""
+			continue
+		fi
+		# A leftover unit whose interface (or config file) a running tunnel
+		# holds: starting it would fight that tunnel for the device, address
+		# and sessions of live users. Reported once, never restarted.
+		ifc=${BH[$id/collides]:-}
+		if [[ -n "$ifc" ]]; then
+			orphans=$((orphans + 1))
+			_gd_key_add "$k"
+			if [[ "$(gd_x_get "$k" collides)" != "${ifc// /,}" ]]; then
+				gd_x_set "$k" collides "${ifc// /,}"
+				gd_event "$k" skip orphan "$u is $why, but its ${ifc%% *} belongs to the running ${ifc##* }: not restarted (if it is a leftover: systemctl disable $u)"
+			fi
 			continue
 		fi
 		bad=$((bad + 1))
@@ -843,12 +961,13 @@ _gd_check_tunnels() {
 		fi
 	done
 	_gd_check_pmtu
+	((orphans)) && onote="; $orphans leftover unit(s) left alone (name collides with a running tunnel)"
 	if ((n == 0)); then
 		gd_last tunnels - "no backhaul units"
 	elif ((bad == 0)); then
-		gd_last tunnels ok "$n tunnel(s) healthy"
+		gd_last tunnels ok "$((n - orphans)) tunnel(s) healthy$onote"
 	else
-		gd_last tunnels "$([[ $healed == "$bad" ]] && echo healed || echo fail)" "$bad of $n unhealthy, $healed healed"
+		gd_last tunnels "$([[ $healed == "$bad" ]] && echo healed || echo fail)" "$bad of $n unhealthy, $healed healed$onote"
 	fi
 }
 
@@ -1249,7 +1368,7 @@ guardian_plan() {
 		for t in "$GD_TIMER" "$GD_LR_TIMER"; do
 			{ qz_svc_enabled "$t" && qz_svc_active "$t"; } || GD_ACTIONS_L+=("enable --now $t")
 		done
-		have logrotate || GD_NOTES+=("logrotate is not installed: $GD_LR_TIMER will do nothing (apt-get install logrotate)")
+		have logrotate || GD_NOTES+=("logrotate is not installed: $GD_LR_TIMER will do nothing (qzop --tune-disk installs it)")
 		[[ -f "$GD_LR_CONF" ]] || GD_NOTES+=("$GD_LR_CONF does not exist yet: run qzop --tune-disk (the hourly timer waits for it)")
 		[[ -f "$(kz_path "$KZ_F_SYSCTL")" ]] || GD_NOTES+=("kernel: not tuned by qzop yet, the guardian leaves it alone (qzop --tune-kernel)")
 		[[ -f "$(dz_path "$DZ_F_CONF")" ]] || GD_NOTES+=("dns: no qzop DNS cache yet, the guardian leaves DNS alone (qzop --tune-dns)")

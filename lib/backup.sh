@@ -133,9 +133,10 @@ bk_collect_roots() {
 	for p in "${QZOP_BACKUP_DEFAULT_PATHS[@]}"; do
 		printf 'auto\t%s\t-\n' "$p"
 	done
-	# 3x-ui
+	# 3x-ui. bin/config.json is left out on purpose: x-ui regenerates it from
+	# x-ui.db at every start, so restoring a copy would only restart x-ui (and
+	# drop every user) for a file it overwrites anyway.
 	printf 'sqlite\t%s\tx-ui.service\n' "/etc/x-ui/x-ui.db"
-	printf 'auto\t%s\tx-ui.service\n' "/usr/local/x-ui/bin/config.json"
 	local frag=""
 	if has_systemd; then
 		frag=$(run_to 5 systemctl show x-ui.service -p FragmentPath --value 2>/dev/null || true)
@@ -395,11 +396,13 @@ _bk_check_space() {
 	return 0
 }
 
-# backup_create "reason" [ROOTS_FILE]
+# backup_create "reason" [ROOTS_FILE [SCOPE_FILE]]
 #   ROOTS_FILE (optional): a roots.tsv to replay instead of discovery.
+#   SCOPE_FILE (optional): what the module behind this snapshot may change;
+#   stored as scope.tsv, and a rollback to the snapshot stays inside it.
 # Sets QZOP_LAST_SNAPSHOT and prints the snapshot id on stdout.
 backup_create() {
-	local reason=${1:-manual} roots_file=${2:-} id final kind path svc mode owner size
+	local reason=${1:-manual} roots_file=${2:-} scope_file=${3:-} id final kind path svc mode owner size
 	require_root backup
 	_bk_init_root
 	id=$(_bk_new_id)
@@ -428,6 +431,9 @@ backup_create() {
 			}
 		}' <<<"$roots")
 	printf '%s\n' "$roots" >"$_bk_staging/roots.tsv"
+	if [[ -n "$scope_file" ]]; then
+		cat -- "$scope_file" >"$_bk_staging/scope.tsv" || die "cannot record the rollback scope"
+	fi
 
 	local -a rootpaths=() units=()
 	while IFS=$'\t' read -r kind path svc; do
@@ -650,6 +656,53 @@ RB_STATE_UNITS="dnsmasq.service"
 RB_MANAGED=$RB_STATE_UNITS # + the snapshot's state/units.txt (set by _rb_plan)
 declare -ga RB_UNIT=() # "unit|stop" "unit|start" "unit|disable" "unit|enable"
 
+# Rollback scope (scope.tsv of a module snapshot): the files, sysctl keys, NIC
+# settings and units that module may change. Rolling back a failed disk run
+# must not touch DNS, x-ui, a tunnel or a sysctl the disk module never set -
+# whatever else changed (or had drifted) while the snapshot was taken.
+#   root<TAB>kind<TAB>path<TAB>svc   the module's own backup roots
+#   sysctl<TAB>key                   runtime keys it writes
+#   netdev<TAB>txqlen|qdisc|rps<TAB>iface
+# Snapshots without scope.tsv (--backup, baselines, qzop <= 1.0.4) restore
+# everything they hold, as does --rollback --full.
+RB_SCOPED=0
+declare -ga RB_SC_ROOTS=()
+declare -gA RB_SC_KEY=() RB_SC_NET=()
+RB_SC_UNITS=""
+
+_rb_scope_load() { # SNAP
+	local kind a b c f="$QZOP_BACKUP_ROOT/$1/scope.tsv"
+	RB_SCOPED=0 RB_SC_ROOTS=() RB_SC_KEY=() RB_SC_NET=() RB_SC_UNITS=""
+	[[ -f "$f" ]] || return 0
+	RB_SCOPED=1
+	while IFS=$'\t' read -r kind a b c; do
+		case "$kind" in
+		root) if [[ "$a" == unit ]]; then RB_SC_UNITS+=" $b"; else RB_SC_ROOTS+=("$b"); fi ;;
+		sysctl) RB_SC_KEY[$a]=1 ;;
+		netdev) RB_SC_NET["$a|$b"]=1 ;;
+		esac
+	done <"$f"
+	return 0
+}
+
+# rc 0 when PATH is one of the scope's roots or lies below one
+_rb_in_scope() {
+	((RB_SCOPED)) || return 0
+	local r
+	for r in "${RB_SC_ROOTS[@]}"; do
+		[[ "$1" == "$r" || "$1" == "$r"/* ]] && return 0
+	done
+	return 1
+}
+
+# rc 0 when PATH is in the scope or a directory above one of its roots
+_rb_scope_below() {
+	_rb_in_scope "$1" && return 0
+	local r
+	for r in "${RB_SC_ROOTS[@]}"; do [[ "$r" == "$1"/* ]] && return 0; done
+	return 1
+}
+
 _rb_add() { # act path src mode owner svc extra
 	RB_ACT+=("$1")
 	RB_PATH+=("$2")
@@ -713,6 +766,15 @@ _rb_plan() {
 	done <"$dir/manifest.tsv"
 
 	while IFS=$'\t' read -r kind path stored sha mode owner size svc extra; do
+		# out of scope: not even compared. Directories are walked all the same,
+		# also those that did not exist: the module's own new files may sit in
+		# them, and each child is checked on its own.
+		case "$kind" in
+		sysctl | netdev | dir | absent) ;;
+		*) _rb_in_scope "$path" || continue ;;
+		esac
+		# snapshots of qzop <= 1.0.4 hold a copy: see bk_collect_roots
+		[[ "$path" == */x-ui/bin/config.json ]] && continue
 		case "$kind" in
 		file | sqlite)
 			local need_restore=0
@@ -742,7 +804,7 @@ _rb_plan() {
 			fi
 			;;
 		dir)
-			if [[ ! -d "$path" || -L "$path" ]]; then
+			if [[ ! -d "$path" || -L "$path" ]] && _rb_in_scope "$path"; then
 				_rb_add mkdir "$path" - "$mode" "$owner" "$svc" dir
 			fi
 			# Children created after the snapshot: remove only qzop-created ones.
@@ -750,6 +812,7 @@ _rb_plan() {
 				local child
 				while IFS= read -r -d '' child; do
 					[[ -n "${in_manifest[$child]:-}" ]] && continue
+					_rb_in_scope "$child" || continue
 					if _rb_is_qzop_file "$child"; then
 						_rb_add remove "$child" - - - "$svc" "created-after-snapshot"
 						_rb_note_change "$child" "$svc"
@@ -764,12 +827,15 @@ _rb_plan() {
 				if [[ -d "$path" && ! -L "$path" ]]; then
 					local child
 					while IFS= read -r -d '' child; do
+						_rb_in_scope "$child" || continue
 						if _rb_is_qzop_file "$child"; then
 							_rb_add remove "$child" - - - "$svc" "created-after-snapshot"
 							_rb_note_change "$child" "$svc"
 						fi
 					done < <(find "$path" -mindepth 1 -print0 2>/dev/null)
-					_rb_add rmdir-if-empty "$path" - - - "$svc" "did-not-exist"
+					_rb_scope_below "$path" && _rb_add rmdir-if-empty "$path" - - - "$svc" "did-not-exist"
+				elif ! _rb_in_scope "$path"; then
+					continue
 				elif _rb_is_qzop_file "$path"; then
 					_rb_add remove "$path" - - - "$svc" "did-not-exist"
 					_rb_note_change "$path" "$svc"
@@ -782,7 +848,7 @@ _rb_plan() {
 			[[ -e "$path" ]] || _rb_add keep "$path" - - - - "existed at snapshot; content was not captured (re-create it with its module)"
 			;;
 		sysctl)
-			_rb_plan_sysctl "$dir/$stored"
+			_rb_plan_sysctl "$dir/$stored" "$dir/files/etc/sysctl.d"
 			;;
 		netdev)
 			_rb_plan_netdev "$dir/$stored"
@@ -790,7 +856,9 @@ _rb_plan() {
 		esac
 	done <"$dir/manifest.tsv"
 	RB_MANAGED=$RB_STATE_UNITS
-	if [[ -r "$dir/state/units.txt" ]]; then
+	if ((RB_SCOPED)); then
+		RB_MANAGED=$RB_SC_UNITS
+	elif [[ -r "$dir/state/units.txt" ]]; then
 		RB_MANAGED+=" $(tr '\n' ' ' <"$dir/state/units.txt")"
 	fi
 	_rb_plan_units "$dir/state/services.txt"
@@ -805,9 +873,11 @@ _rb_plan_units() {
 	while IFS=$'\t' read -r u act en; do
 		[[ -n "$u" && "$u" != \#* && -n "${act:-}" ]] || continue
 		[[ " $RB_MANAGED " == *" $u "* ]] || continue
-		if [[ "$act" == active ]]; then
-			qz_svc_active "$u" || RB_UNIT+=("$u|start")
-		elif qz_svc_active "$u"; then
+		if [[ "$act" =~ ^(active|activating|reloading)$ ]]; then
+			qz_svc_active "$u" || qz_svc_pending "$u" || RB_UNIT+=("$u|start")
+		elif qz_svc_active "$u" || qz_svc_pending "$u"; then
+			# a queued start job counts as running: left alone it would start
+			# the unit after this rollback, on the package's defaults
 			RB_UNIT+=("$u|stop")
 		fi
 		if has_systemd && [[ -n "${en:-}" && "$en" != "-" ]]; then
@@ -836,7 +906,14 @@ _rb_restore_units() {
 		[[ "$u" == qzop-* && "$act" =~ ^(stop|disable)$ ]] && own=1
 		[[ "$which" == pre ]] && ((!own)) && continue
 		[[ "$which" == post ]] && ((own)) && continue
-		if qz_svc "$act" "$u"; then
+		if [[ "$act" == stop ]]; then
+			if qz_svc_halt "$u"; then
+				log_ok "$u: stopped, no start job left (back to its snapshot state)"
+			else
+				log_error "$u: still running or queued to start after a stop"
+				errors=$((errors + 1))
+			fi
+		elif qz_svc "$act" "$u"; then
 			log_ok "$u: $act (back to its snapshot state)"
 		else
 			log_error "$u: $act failed"
@@ -847,6 +924,8 @@ _rb_restore_units() {
 	done
 	return "$errors"
 }
+
+_rb_net_in_scope() { ((!RB_SCOPED)) || [[ -n "${RB_SC_NET["$1|$2"]:-}" ]]; } # KIND IFACE
 
 # Compare runtime NIC state with the snapshot (interfaces that still exist).
 _rb_plan_netdev() {
@@ -859,13 +938,13 @@ _rb_plan_netdev() {
 	done < <(bk_netdev_state)
 	while IFS=$'\t' read -r i txq qd rps; do
 		[[ -n "${now_txq[$i]+x}" ]] || continue
-		[[ "$txq" != "-" && "${now_txq[$i]}" != "$txq" ]] && RB_NET+=("txqlen|$i|$txq")
+		_rb_net_in_scope txqlen "$i" && [[ "$txq" != "-" && "${now_txq[$i]}" != "$txq" ]] && RB_NET+=("txqlen|$i|$txq")
 		nq=${now_qd[$i]}
 		# root kind only: pre-0.2 snapshots, or an unknown mq child ("mq:-")
 		[[ "$qd" == *:- ]] && qd=${qd%%:*}
 		[[ "$qd" == *:* ]] || nq=${nq%%:*}
-		[[ "$qd" != "-" && "$nq" != "-" && "$nq" != "$qd" ]] && RB_NET+=("qdisc|$i|$qd")
-		[[ "$rps" != "-" && "${now_rps[$i]}" != "$rps" ]] && RB_NET+=("rps|$i|$rps")
+		_rb_net_in_scope qdisc "$i" && [[ "$qd" != "-" && "$nq" != "-" && "$nq" != "$qd" ]] && RB_NET+=("qdisc|$i|$qd")
+		_rb_net_in_scope rps "$i" && [[ "$rps" != "-" && "${now_rps[$i]}" != "$rps" ]] && RB_NET+=("rps|$i|$rps")
 	done <"$file"
 	return 0
 }
@@ -919,11 +998,23 @@ _rb_restore_netdev() {
 	return "$errors"
 }
 
+# _rb_plan_sysctl RUNTIME_CONF SNAPSHOT_SYSCTL_D
+# A key that the snapshot's own 99-qzop-*.conf sets goes back to THAT value,
+# not to the runtime one, when the two differ: the snapshot was then taken
+# while the key had drifted (Backhaul_Premium's auto_tuning had just put
+# cubic / 268 MiB buffers in place), and a rollback must not bring that back.
 _rb_plan_sysctl() {
-	local file=$1 line key val cur p
+	local file=$1 qdir=$2 line key val cur p
 	RB_SYSCTL_KEYS=() RB_SYSCTL_VALS=()
 	[[ -r "$file" ]] || return 0
-	local -A now=()
+	((RB_SCOPED && ${#RB_SC_KEY[@]} == 0)) && return 0
+	local -A now=() pers=()
+	while IFS= read -r line; do
+		line=${line%%#*}
+		[[ "$line" == *=* ]] || continue
+		key=$(trim "${line%%=*}")
+		pers[${key#-}]=$(trim "${line#*=}")
+	done < <(cat -- "$qdir"/99-qzop-*.conf 2>/dev/null || true)
 	while IFS= read -r line; do
 		key=${line%% = *}
 		now[$key]=${line#* = }
@@ -932,6 +1023,10 @@ _rb_plan_sysctl() {
 		[[ "$line" == *" = "* ]] || continue
 		key=${line%% = *}
 		val=${line#* = }
+		((RB_SCOPED)) && [[ -z "${RB_SC_KEY[$key]:-}" ]] && continue
+		if [[ -n "${pers[$key]:-}" ]] && ! qz_sysctl_meets "$key" "$val" "${pers[$key]}"; then
+			val=${pers[$key]}
+		fi
 		[[ -n "${now[$key]+x}" ]] || continue # key no longer exists (iface gone)
 		cur=${now[$key]}
 		# normalise whitespace (tabs vs spaces)
@@ -948,6 +1043,8 @@ _rb_print_plan() {
 	local snap=$1 i n=${#RB_ACT[@]} changes=0
 	printf '\n%sRollback plan: %s%s  (%s, reason: %s)\n' "$C_BOLD" "$snap" "$C_RESET" \
 		"$(bk_meta "$snap" CREATED_AT || echo '?')" "$(bk_meta "$snap" REASON || echo '?')"
+	((RB_SCOPED)) && printf '  %sscope: only what this module changes (%d path(s), %d sysctl key(s)); the rest of the host is left alone (--full: everything)%s\n' \
+		"$C_DIM" "${#RB_SC_ROOTS[@]}" "${#RB_SC_KEY[@]}" "$C_RESET"
 	for ((i = 0; i < n; i++)); do
 		case "${RB_ACT[i]}" in
 		keep) printf '  %s%-15s %s  (%s)%s\n' "$C_DIM" "keep" "${RB_PATH[i]}" "${RB_EXTRA[i]}" "$C_RESET" ;;
@@ -1045,10 +1142,21 @@ _rb_relink() {
 
 _rb_svc_active() { has_systemd && run_to 10 systemctl is-active --quiet "$1" 2>/dev/null; }
 
+# Restart a running unit so that it reads its restored file. qzop's MSS table
+# is replaced in one nft transaction instead: a restart would delete the clamp
+# of every tunnel on the host for a moment.
+_rb_restart_live() { # UNIT
+	if [[ "$1" == qzop-mss.service && -f /etc/qzop/qzop-mss.nft ]]; then
+		run_to 30 nft -f /etc/qzop/qzop-mss.nft
+		return
+	fi
+	run_to "$QZOP_SVC_WAIT" systemctl try-restart "$1"
+}
+
 rollback_usage() {
 	cat <<EOF
 Usage: qzop --rollback [latest|undo|baseline|SNAPSHOT_ID|PREFIX] [--dry-run] [--diff] [--yes]
-                        [--no-restart] [--include-db]
+                        [--no-restart] [--include-db] [--full]
 
   latest        newest snapshot that is not a pre-rollback safety snapshot (default)
   undo          newest pre-rollback snapshot (reverts the last rollback)
@@ -1061,11 +1169,14 @@ Usage: qzop --rollback [latest|undo|baseline|SNAPSHOT_ID|PREFIX] [--dry-run] [--
   --include-db  also restore /etc/x-ui/x-ui.db. Off by default: x-ui updates
                 traffic counters continuously, so restoring it restarts x-ui
                 (users reconnect) and loses traffic stats since the snapshot
+  --full        a module's snapshot (taken by --tune-*/--apply/the guardian)
+                rolls back only what that module changes; --full restores
+                everything it recorded, other modules' files included
 EOF
 }
 
 rollback_main() {
-	local spec="latest" dry=0 showdiff=0 norestart=0
+	local spec="latest" dry=0 showdiff=0 norestart=0 full=0
 	while (($#)); do
 		case "$1" in
 		--dry-run) dry=1 ;;
@@ -1073,6 +1184,7 @@ rollback_main() {
 		--yes | -y) QZOP_ASSUME_YES=1 ;;
 		--no-restart) norestart=1 ;;
 		--include-db) RB_INCLUDE_DB=1 ;;
+		--full) full=1 ;;
 		-h | --help)
 			rollback_usage
 			return 0
@@ -1090,6 +1202,8 @@ rollback_main() {
 	local snap
 	snap=$(bk_resolve "$spec")
 	_rb_verify_snapshot "$snap"
+	_rb_scope_load "$snap"
+	((full)) && RB_SCOPED=0
 	_rb_plan "$snap"
 	_rb_print_plan "$snap"
 	((showdiff)) && _rb_print_diffs
@@ -1110,7 +1224,16 @@ rollback_main() {
 	# Safety net: snapshot the CURRENT state of the same roots first.
 	local pre
 	QZOP_BK_PROTECT=$snap
-	backup_create "pre-rollback:$snap" "$QZOP_BACKUP_ROOT/$snap/roots.tsv" >/dev/null
+	if ((RB_SCOPED)); then
+		# the same scope, so that `undo` stays inside it as well
+		local proots
+		proots=$(mktemp)
+		awk -F'\t' '$1 == "root" { printf "%s\t%s\t%s\n", $2, $3, $4 }' "$QZOP_BACKUP_ROOT/$snap/scope.tsv" >"$proots"
+		backup_create "pre-rollback:$snap" "$proots" "$QZOP_BACKUP_ROOT/$snap/scope.tsv" >/dev/null
+		rm -f -- "$proots"
+	else
+		backup_create "pre-rollback:$snap" "$QZOP_BACKUP_ROOT/$snap/roots.tsv" >/dev/null
+	fi
 	pre=$QZOP_LAST_SNAPSHOT
 	log_ok "safety snapshot $pre created (revert with: qzop --rollback undo)"
 	log_info "rolling back to $snap"
@@ -1254,7 +1377,7 @@ rollback_main() {
 				continue
 			fi
 			if _rb_svc_active "$s"; then
-				if run_to 60 systemctl try-restart "$s"; then
+				if _rb_restart_live "$s"; then
 					log_ok "restarted $s"
 					# Backhaul_Premium auto_tuning rewrites sysctls at start
 					[[ "$s" == backhaul* ]] && qz_sysctl_reassert "$s"
@@ -1294,12 +1417,14 @@ rollback_main() {
 		[[ "${RB_ACT[i]}" == keep || "${RB_ACT[i]}" == rmdir-if-empty ]] || left=$((left + 1))
 	done
 	left=$((left + ${#RB_NET[@]} + ${#RB_UNIT[@]}))
+	# scoped: every key is one the module wrote, so it must be back too
+	((RB_SCOPED)) && left=$((left + ${#RB_SYSCTL_KEYS[@]}))
 	printf '%s\t%s\trollback\terrors=%d remaining=%d safety=%s\n' "$(date -Is)" "$snap" "$errors" "$left" "$pre" \
 		>>"$QZOP_BACKUP_ROOT/history.log"
 	if ((errors == 0 && left == 0)); then
-		log_ok "rollback to $snap complete and verified (${#RB_SYSCTL_KEYS[@]} sysctl key(s) still differ)"
+		log_ok "rollback to $snap complete and verified$( ((${#RB_SYSCTL_KEYS[@]})) && echo " (${#RB_SYSCTL_KEYS[@]} live sysctl key(s) still differ)")"
 	else
-		log_warn "rollback finished with $errors error(s); $left path(s) still differ. Safety snapshot: $pre"
+		log_error "rollback to $snap is NOT complete: $errors error(s), $left item(s) still differ. Safety snapshot: $pre"
 		return 1
 	fi
 }

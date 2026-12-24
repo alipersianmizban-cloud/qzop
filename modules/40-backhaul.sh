@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # shellcheck shell=bash
 # shellcheck disable=SC2153  # BH, BH_IDS, M ... come from lib/profiler.sh
+# shellcheck disable=SC2034  # QZ_MOD_PARTIAL is read by lib/modules.sh
 #
 # qzop :: modules/40-backhaul.sh  -  PHASE 4
 # Backhaul / Backhaul_Premium tunnel optimizer
@@ -468,8 +469,11 @@ _bt_reset() {
 	BT_LIST=() BT_RESTART=() BT_IDLE=() BT_DROPINS=() BT_NOTES=() BT_ACTIONS_L=() BT_LIVE_PIDS=() BT_MSS_IFS=()
 	BT_MSS_WRITE=0 BT_MSS_ON=0
 	BT_ASK=0
+	BT_REVERTED=()
 	return 0
 }
+# Units this run changed back on their own (one gate failed): "unit: reason"
+declare -ga BT_REVERTED=()
 _bt_note() { BT_NOTES+=("$*"); }
 _bt_action() { BT_ACTIONS_L+=("$*"); }
 
@@ -651,6 +655,10 @@ _bt_plan_dropins() {
 	while IFS= read -r u; do
 		[[ -n "$u" ]] || continue
 		[[ -n "$BT_ONLY" && "$u" != "$BT_ONLY" ]] && continue
+		if [[ "${BH[$u/enabled]:-}" == masked* ]]; then
+			BT_DROP[$u]="masked: left alone"
+			continue
+		fi
 		f=$(bt_path "$BT_UNIT_DIR/$u.d/$BT_DROPIN")
 		v=$(_bt_unit_nofile "$u")
 		BT_NOFILE_BEFORE[$u]=$v
@@ -845,6 +853,32 @@ WantedBy=multi-user.target
 EOF
 }
 
+# The specs an existing qzop-mss.nft was rendered from (see bt_mss_spec)
+bt_mss_specs() {
+	sed -nE 's/^[[:space:]]*oifname "([^"]*)" meta nfproto ipv4 .* size set ([0-9]+)$/\1 \2/p; s/^[[:space:]]*oifname "([^"]*)" .* set rt mtu$/\1/p' "$1" 2>/dev/null |
+		awk '!s[$1]++ { if (NF > 1) print $1 "=" $2 + 40; else print $1 }'
+}
+
+# rc 0 when an enabled or running tunnel unit is configured for interface NAME
+_bt_if_expected() {
+	local id
+	for id in "${BH_IDS[@]}"; do
+		[[ "${BH[$id/enabled]:-}" =~ ^(disabled|masked) && -z "${BH[$id/pid]:-}" ]] && continue
+		[[ "${BH[$id/cfg/tun_name]:-${id%.service}}" == "$1" ]] && return 0
+	done
+	return 1
+}
+
+# rc 0 when the live table holds a rule for every one of these interfaces
+_bt_mss_live_ok() { # IFACE...
+	local live i
+	live=$(run_to 10 nft list table "$BT_MSS_TABLE" 2>/dev/null) || return 1
+	for i in "$@"; do
+		[[ "$live" == *"oifname \"$i\""* ]] || return 1
+	done
+	return 0
+}
+
 _bt_plan_mss() {
 	[[ "$BT_MSS" == 0 ]] && return 0
 	local lbl=--mss-clamp
@@ -865,13 +899,23 @@ _bt_plan_mss() {
 			wantif[$i]=""
 		fi
 	done
-	# keep interfaces clamped earlier while the tunnel still exists
+	# keep interfaces clamped earlier while the tunnel still exists - also
+	# when its interface is gone right now because that tunnel (another
+	# Backhaul on this host) is just restarting: a rule for an absent
+	# interface is harmless, a dropped one would leave it unclamped for good
 	while IFS= read -r i; do
-		[[ -n "$i" && -e "$(bt_sys_net)/$i" && -z "${wantif[$i]+x}" ]] || continue
-		m=$(_bt_if_mtu "$i")
+		m=""
+		[[ "$i" == *=* ]] && m=${i#*=}
+		i=${i%%=*}
+		[[ -n "$i" && -z "${wantif[$i]+x}" ]] || continue
+		if [[ -e "$(bt_sys_net)/$i" ]]; then
+			m=$(_bt_if_mtu "$i")
+		elif ! _bt_if_expected "$i"; then
+			continue
+		fi
 		wantif[$i]=""
 		is_uint "$m" && ((m < 1500)) && wantif[$i]=$m
-	done < <(bt_mss_ifaces "$(bt_path "$BT_F_MSS")")
+	done < <(bt_mss_specs "$(bt_path "$BT_F_MSS")")
 	if ((${#wantif[@]} == 0)); then
 		# auto: nothing to say when there is nothing to clamp
 		[[ "$BT_MSS" == 1 ]] && _bt_note "--mss-clamp: no tunnel interface with mtu < 1500 and no packet tunnel with a measured PMTU < 1500: nothing to clamp"
@@ -898,7 +942,7 @@ _bt_plan_mss() {
 	local cur=""
 	[[ -r "$(bt_path "$BT_F_MSS")" ]] && cur=$(grep -v '^#' "$(bt_path "$BT_F_MSS")")
 	if [[ "$cur" != "$(bt_mss_render "${BT_MSS_IFS[@]}" | grep -v '^#')" ]] ||
-		! run_to 10 nft list table "$BT_MSS_TABLE" >/dev/null 2>&1 || ! qz_svc_enabled "$BT_MSS_UNIT"; then
+		! _bt_mss_live_ok "${!wantif[@]}" || ! qz_svc_enabled "$BT_MSS_UNIT"; then
 		BT_MSS_WRITE=1
 		_bt_action "TCP MSS clamp (nftables table $BT_MSS_TABLE via $BT_MSS_UNIT; $fwd) on: $(bt_mss_describe "${BT_MSS_IFS[@]}")"
 	fi
@@ -915,8 +959,12 @@ _bt_apply_mss() {
 	fi
 	run_to 60 systemctl daemon-reload || return 1
 	qz_svc enable "$BT_MSS_UNIT" || return 1
-	if ! run_to 30 systemctl restart "$BT_MSS_UNIT"; then
-		log_error "$BT_MSS_UNIT failed to load the table"
+	# The file replaces the table in one nft transaction: the clamps of the
+	# other tunnels on this host never disappear, not even for a moment. The
+	# unit (a oneshot) is only started, never restarted: its ExecStop would
+	# delete the table first.
+	if ! run_to 30 nft -f "$(bt_path "$BT_F_MSS")" || ! run_to 30 systemctl start "$BT_MSS_UNIT"; then
+		log_error "$BT_F_MSS could not be loaded"
 		return 1
 	fi
 	log_ok "TCP MSS clamp active on $(bt_mss_describe "${BT_MSS_IFS[@]}") (table $BT_MSS_TABLE)"
@@ -1092,21 +1140,35 @@ _bt_journal_fatal() { # UNIT EPOCH
 }
 
 # Put one tunnel back right away (its TOML from the snapshot + restart), so a
-# failed gate never leaves it down while the runner's rollback is prepared.
-_bt_revert_one() { # ID
+# failed gate never leaves it down, and no other tunnel is involved.
+_bt_revert_one() { # ID REASON
 	local id=$1 u=${BH[$1/unit]} f=${BT_CFGR[$1]} src
 	src="$QZOP_BACKUP_ROOT/$QZOP_LAST_SNAPSHOT/files$f"
 	if [[ -f "$src" ]] && _bt_atomic_replace "$f" "$src"; then
 		log_warn "$f: original restored from snapshot $QZOP_LAST_SNAPSHOT"
 	else
-		log_error "$f: could not restore from the snapshot (the runner's rollback will retry)"
+		log_error "$f: could not restore from the snapshot (qzop --rollback $QZOP_LAST_SNAPSHOT)"
 	fi
+	local how="back on its original mtu ${BT_CUR[$id]}"
 	if qz_svc restart "$u" && _bt_wait_up "$u" "" "${BT_IF[$id]}" "${BT_CUR[$id]}" >/dev/null; then
 		log_warn "$u restarted on its original mtu ${BT_CUR[$id]}"
 	else
+		how="DOWN on its original config too (journalctl -u $u -n 50)"
 		log_error "$u did not come back on its original config: check 'journalctl -u $u -n 50'"
 	fi
 	qz_sysctl_reassert "$u"
+	BT_REVERTED+=("$u: $2, $how")
+	BT_ACT[$id]=reverted BT_NEW[$id]=${BT_CUR[$id]}
+	return 0
+}
+
+# Every other tunnel on the host stays as it is: the run ends "partial", not
+# with a rollback that would restart healthy tunnels or drop their MSS clamp.
+_bt_partial() {
+	((${#BT_REVERTED[@]})) || return 0
+	local r out=""
+	for r in "${BT_REVERTED[@]}"; do out+="${out:+; }$r"; done
+	QZ_MOD_PARTIAL=$out
 	return 0
 }
 
@@ -1238,12 +1300,22 @@ backhaul_apply() {
 	_bt_apply_mss || return 1
 
 	# 2) mtu: one tunnel at a time, each gated before the next is touched
+	#    A failed gate undoes that tunnel alone and stops there: the ones
+	#    already done passed their own gate and stay, the rest is not touched.
+	local stop=0
 	for id in $(_bt_restart_order); do
 		[[ " ${decided[*]} " == *" $id "* ]] && continue # disabled below instead
-		_bt_patch_mtu "$id" || return 1
-		if ! _bt_restart_one "$id"; then
-			_bt_revert_one "$id"
-			return 1
+		if ((stop)); then
+			log_warn "${BH[$id/unit]}: not touched after the failure above (mtu stays ${BT_CUR[$id]})"
+			BT_ACT[$id]=deferred BT_NEW[$id]=${BT_CUR[$id]}
+			continue
+		fi
+		if ! _bt_patch_mtu "$id"; then
+			BT_REVERTED+=("${BH[$id/unit]}: its config could not be edited, not restarted")
+			BT_ACT[$id]=deferred BT_NEW[$id]=${BT_CUR[$id]} stop=1
+		elif ! _bt_restart_one "$id"; then
+			_bt_revert_one "$id" "the new mtu ${BT_NEW[$id]} failed its health gate"
+			stop=1
 		fi
 	done
 
@@ -1255,10 +1327,11 @@ backhaul_apply() {
 			BT_ACT[$id]=disabled
 		else
 			log_error "$u: disable --now failed"
-			return 1
+			BT_REVERTED+=("$u: could not be disabled")
 		fi
 	done
 	_bt_write_state
+	_bt_partial
 	return 0
 }
 
@@ -1266,12 +1339,17 @@ backhaul_apply() {
 # Verify (closed loop) + Before/After table
 # ===========================================================================
 _BT_FAIL=0 _BT_WARN=0
+# A FAIL inside a unit's block belongs to that unit alone (_BT_VID = its id);
+# everything else (the shared MSS table) counts in _BT_FAIL_HOST.
+_BT_VID="" _BT_FAIL_HOST=0
+declare -gA _BT_FAIL_IDS=()
 _bt_vrow() { # CHECK BEFORE AFTER STATUS [detail]
 	local c=$C_GREEN
 	case "$4" in
 	FAIL)
 		c=$C_RED
 		_BT_FAIL=$((_BT_FAIL + 1))
+		if [[ -n "$_BT_VID" ]]; then _BT_FAIL_IDS[$_BT_VID]=1; else _BT_FAIL_HOST=$((_BT_FAIL_HOST + 1)); fi
 		;;
 	WARN)
 		c=$C_YELLOW
@@ -1284,16 +1362,18 @@ _bt_vrow() { # CHECK BEFORE AFTER STATUS [detail]
 
 # MSS clamp rows (only when qzop manages the table)
 _bt_verify_mss() {
-	local f i live
+	local f i live sev=FAIL
 	f=$(bt_path "$BT_F_MSS")
 	[[ -f "$f" ]] || return 0
+	# a clamp this run did not write is not its failure
+	[[ "$QZ_MOD_MODE" == apply ]] && ((!BT_MSS_WRITE)) && sev=WARN
 	if ! have nft || ! has_systemd; then
 		_bt_vrow "TCP MSS clamp ($BT_MSS_TABLE)" "-" "unverifiable" SKIP "nft/systemd missing"
 		return 0
 	fi
 	live=$(run_to 10 nft list table "$BT_MSS_TABLE" 2>/dev/null || true)
 	if [[ -z "$live" ]]; then
-		_bt_vrow "TCP MSS clamp ($BT_MSS_TABLE)" "-" "table missing" FAIL "systemctl restart $BT_MSS_UNIT"
+		_bt_vrow "TCP MSS clamp ($BT_MSS_TABLE)" "-" "table missing" "$sev" "systemctl restart $BT_MSS_UNIT"
 		return 0
 	fi
 	while IFS= read -r i; do
@@ -1303,19 +1383,57 @@ _bt_verify_mss() {
 		if [[ -n "$set" ]]; then
 			_bt_vrow "  MSS clamp $i" "-" "MSS ${set} (nft)" OK "$(is_uint "$set" && echo "mtu $(_bt_if_mtu "$i") now")"
 		else
-			_bt_vrow "  MSS clamp $i" "-" "rule missing" FAIL "table $BT_MSS_TABLE drifted"
+			_bt_vrow "  MSS clamp $i" "-" "rule missing" "$sev" "table $BT_MSS_TABLE drifted"
 		fi
 	done < <(bt_mss_ifaces "$f")
 	if qz_svc_enabled "$BT_MSS_UNIT"; then
 		_bt_vrow "  $BT_MSS_UNIT" "-" "enabled (boot)" OK
 	else
-		_bt_vrow "  $BT_MSS_UNIT" "-" "not enabled" FAIL "the clamp would be gone after a reboot"
+		_bt_vrow "  $BT_MSS_UNIT" "-" "not enabled" "$sev" "the clamp would be gone after a reboot"
+	fi
+}
+
+# What a problem on a unit means here:
+#   apply   FAIL only for a unit this run restarted; any other tunnel cannot
+#           have been broken by it, so its state is reported (WARN) and never
+#           rolls back the tunnels that are fine
+#   verify  FAIL for a unit whose mtu qzop manages
+_bt_sev() { # ID STATE_ACTION
+	if [[ "$QZ_MOD_MODE" == apply ]]; then
+		if [[ " ${BT_RESTART[*]} " == *" $1 "* && "${BT_ACT[$1]:-}" =~ ^(lower|raise)$ ]]; then echo FAIL; else echo WARN; fi
+	elif [[ "$2" =~ ^(lower|raise)$ ]]; then
+		echo FAIL
+	else
+		echo WARN
+	fi
+}
+
+# _bt_unit_sev ID UNIT VERDICT VERDICT_BEFORE -> "SEV<TAB>detail" for a unit
+# that is STALLED / FAILED / CRASH-LOOP now
+_bt_unit_sev() {
+	local id=$1 u=$2 v=$3 b=${4:-} act=${BH[$1/active]:-}
+	if [[ "${BH[$id/enabled]:-}" =~ ^(disabled|masked) ]]; then
+		printf 'INFO\tdisabled unit, not running: ignored\n'
+	elif [[ -n "${BH[$id/collides]:-}" ]]; then
+		printf 'WARN\tleftover unit: %s belongs to the running %s (consider: systemctl disable %s)\n' "${BH[$id/collides]%% *}" "${BH[$id/collides]##* }" "$u"
+	elif [[ "$v" == CRASH-LOOP && "$act" == active && "${BH[$id/sub]:-}" == running ]]; then
+		printf 'WARN\t%s restarts since boot, running now\n' "${BH[$id/restarts]:-?}"
+	elif [[ "$QZ_MOD_MODE" == apply ]]; then
+		if [[ "$(_bt_sev "$id" "")" == FAIL ]]; then
+			printf 'FAIL\tjournalctl -u %s -n 50\n' "$u"
+		else
+			printf 'WARN\tnot changed by this run%s: journalctl -u %s -n 50\n' "$([[ "$b" == "$v" ]] && echo " ($v before it, too)")" "$u"
+		fi
+	elif [[ -z "$b" || "$b" == - || "$b" == "$v" || "$b" =~ ^(STALLED|FAILED|CRASH-LOOP)$ ]]; then
+		printf 'WARN\talready in trouble when qzop looked at it: journalctl -u %s -n 50\n' "$u"
+	else
+		printf 'FAIL\tjournalctl -u %s -n 50\n' "$u"
 	fi
 }
 
 backhaul_verify() {
 	[[ "$QZ_MOD_MODE" == verify ]] && _bt_args "$@"
-	_BT_FAIL=0 _BT_WARN=0
+	_BT_FAIL=0 _BT_WARN=0 _BT_VID="" _BT_FAIL_HOST=0 _BT_FAIL_IDS=()
 	# fresh discovery: restarted tunnels have new pids (and maybe interfaces)
 	BH_IDS=() BH=()
 	audit_collect "$BT_WINDOW" >/dev/null
@@ -1337,8 +1455,9 @@ backhaul_verify() {
 		log_ok "tunnel verify: nothing to check"
 		return 0
 	fi
-	local id v ia nm cm want pid nf rules=""
+	local id v ia nm cm want pid nf rules="" sev us ud
 	for id in "${BH_IDS[@]}"; do
+		_BT_VID=$id
 		u=${BH[$id/unit]:-$id}
 		[[ -n "$BT_ONLY" && "$u" != "$BT_ONLY" ]] && continue
 		v=$(m_get "backhaul/$id/verdict")
@@ -1360,16 +1479,24 @@ backhaul_verify() {
 			[[ "${st_verd[$u]:-}" == LIVE && "$v" != LIVE ]] && _BT_WARN=$((_BT_WARN + 1))
 			;;
 		STALLED | FAILED | CRASH-LOOP)
-			_bt_vrow "$u" "${st_verd[$u]:--}" "$ia, $v" FAIL "journalctl -u $u -n 50"
+			IFS=$'\t' read -r us ud <<<"$(_bt_unit_sev "$id" "$u" "$v" "${st_verd[$u]:-}")"
+			_bt_vrow "$u" "${st_verd[$u]:--}" "$ia, $v" "$us" "$ud"
 			;;
 		*)
 			if [[ "${st_verd[$u]:-}" =~ ^(LIVE|IDLE|IDLE-BURNING|UNKNOWN)$ ]]; then
-				_bt_vrow "$u" "${st_verd[$u]}" "$ia, $v" FAIL "was running when qzop changed it"
+				# (apply mode: only a unit this run restarted can be its fault)
+				us=FAIL
+				[[ "$QZ_MOD_MODE" == apply ]] && us=$(_bt_sev "$id" "")
+				[[ "${BH[$id/enabled]:-}" =~ ^(disabled|masked) ]] && us=INFO
+				_bt_vrow "$u" "${st_verd[$u]}" "$ia, $v" "$us" "was running when qzop looked at it"
 			else
 				_bt_vrow "$u" "${st_verd[$u]:--}" "$ia, $v" INFO "not running before either"
 			fi
 			;;
 		esac
+		# a unit that does not run has no interface of its own to judge
+		sev=$(_bt_sev "$id" "$act")
+		[[ "$ia" =~ ^(active|running)$ ]] || sev=WARN
 		# --- mtu: config vs what qzop set vs the live interface --------------
 		cfg=${BH[$id/config]:-}
 		sec=${BH[$id/mode]:-}
@@ -1390,7 +1517,7 @@ backhaul_verify() {
 			if [[ "$cm" == "$want" ]]; then
 				_bt_vrow "  mtu (config)" "${st_mb[$u]}" "$cm" OK "set by qzop (PMTU-sized)"
 			else
-				_bt_vrow "  mtu (config)" "${st_mb[$u]}" "${cm:-none}" FAIL "drift: qzop set $want"
+				_bt_vrow "  mtu (config)" "${st_mb[$u]}" "${cm:-none}" "$sev" "drift: qzop set $want"
 			fi
 		elif [[ -n "$cm" ]]; then
 			_bt_vrow "  mtu (config)" "${st_mb[$u]:-$cm}" "$cm" INFO "${st_act[$u]:-not managed}"
@@ -1398,15 +1525,15 @@ backhaul_verify() {
 		if [[ -n "$ifc" && -e "/sys/class/net/$ifc" ]]; then
 			nm=$(_bt_if_mtu "$ifc")
 			if ! _bt_if_up "$ifc"; then
-				_bt_vrow "  $ifc" "-" "DOWN" FAIL "interface is down"
+				_bt_vrow "  $ifc" "-" "DOWN" "$sev" "interface is down"
 			elif [[ -n "$cm" && "$nm" != "$cm" && ( -n "$want" || "${st_mb[$u]:-}" == "$nm" ) ]]; then
-				_bt_vrow "  $ifc mtu" "${st_mb[$u]:--}" "$nm" FAIL "config says $cm"
+				_bt_vrow "  $ifc mtu" "${st_mb[$u]:--}" "$nm" "$sev" "config says $cm"
 			else
 				_bt_vrow "  $ifc UP, mtu" "${st_mb[$u]:--}" "$nm" OK
 			fi
 			txq=$(_bt_if_txq "$ifc")
 			if is_uint "${st_txq[$u]:-}" && is_uint "$txq" && ((txq < st_txq[$u])); then
-				_bt_vrow "  $ifc txqueuelen" "${st_txq[$u]}" "$txq" FAIL "lower than before the restart"
+				_bt_vrow "  $ifc txqueuelen" "${st_txq[$u]}" "$txq" "$sev" "lower than when qzop looked at it"
 			else
 				_bt_vrow "  $ifc txqueuelen" "${st_txq[$u]:--}" "${txq:-?}" OK
 			fi
@@ -1423,7 +1550,7 @@ backhaul_verify() {
 				fi
 			fi
 		elif [[ -n "$want" && "$ia" == active ]]; then
-			_bt_vrow "  interface" "${st_if[$u]:--}" "missing" FAIL "the tunnel interface is gone"
+			_bt_vrow "  interface" "${st_if[$u]:--}" "missing" "$sev" "the tunnel interface is gone"
 		elif [[ -n "$want" ]]; then
 			# a stopped/disabled unit has no TUN/GRE device; whether it SHOULD be
 			# running is judged by the unit row above
@@ -1438,7 +1565,7 @@ backhaul_verify() {
 				elif [[ "$nf" == "$BT_NOFILE" ]]; then
 					_bt_vrow "  LimitNOFILE" "${BT_NOFILE_BEFORE[$u]:--}" "$nf" OK "drop-in loaded"
 				else
-					_bt_vrow "  LimitNOFILE" "${BT_NOFILE_BEFORE[$u]:--}" "${nf:-?}" FAIL "systemd did not load $BT_DROPIN"
+					_bt_vrow "  LimitNOFILE" "${BT_NOFILE_BEFORE[$u]:--}" "${nf:-?}" WARN "another drop-in overrides $BT_DROPIN (systemctl cat $u)"
 				fi
 			fi
 			pid=${BH[$id/pid]:-}
@@ -1452,8 +1579,31 @@ backhaul_verify() {
 			fi
 		fi
 	done
+	_BT_VID=""
 	_bt_verify_mss
 	printf '\n'
+	# Per tunnel, never the whole host: a unit this run restarted and that is
+	# not well now goes back alone; the others keep running untouched. Only
+	# when no tunnel was changed is a host-level failure (MSS table) left to
+	# the runner's rollback - it then has no tunnel to restart.
+	if ((_BT_FAIL)) && [[ "$QZ_MOD_MODE" == apply ]]; then
+		local changed=0
+		for id in "${BT_RESTART[@]}"; do
+			[[ "${BT_ACT[$id]:-}" =~ ^(lower|raise)$ ]] || continue
+			if [[ -n "${_BT_FAIL_IDS[$id]:-}" ]]; then
+				_bt_revert_one "$id" "not healthy after the restart"
+			else
+				changed=1
+			fi
+		done
+		if ((changed || (_BT_FAIL_HOST == 0 && ${#BT_REVERTED[@]} > 0))); then
+			((_BT_FAIL_HOST)) && BT_REVERTED+=("$BT_MSS_TABLE: the MSS clamp is not fully in effect, re-run qzop --tune-tunnels")
+			((${#BT_REVERTED[@]})) || BT_REVERTED+=("$_BT_FAIL check(s) failed, see the table above")
+			_bt_write_state
+			_bt_partial
+			return 0
+		fi
+	fi
 	if ((_BT_FAIL)); then
 		log_error "tunnel verify: $_BT_FAIL check(s) failed"
 		return 1

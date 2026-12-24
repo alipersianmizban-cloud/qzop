@@ -95,7 +95,7 @@ ${C_BOLD}USAGE${C_RESET}
                                 printed once; --watch refreshes; --live = per-interface/process rates
   qzop --backup [--reason TEXT] atomic snapshot to $QZOP_BACKUP_ROOT/<timestamp>/
   qzop --list-backups           list snapshots
-  qzop --rollback [latest|undo|baseline|ID] [--dry-run] [--diff] [--yes] [--no-restart] [--include-db]
+  qzop --rollback [latest|undo|baseline|ID] [--dry-run] [--diff] [--yes] [--no-restart] [--include-db] [--full]
                                 restore a snapshot (a safety snapshot is taken first)
   qzop --update [--ref REF] [--from FILE] [--check] [--force] [--revert]
                                 atomic self-update from GitHub (snapshots/config kept)

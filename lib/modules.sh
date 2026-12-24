@@ -62,9 +62,21 @@ qz_module_by_flag() {
 # Runner mode, visible to modules: apply | dry-run | verify
 QZ_MOD_MODE=apply
 
+# Set by a module during apply/verify, read by the runner:
+#   QZ_MOD_PARTIAL       why a part of the change was reverted on its own while
+#                        the rest stays (one tunnel of several)
+#   QZ_MOD_XUI_WRITTEN   1 once the module has written x-ui.db: only then may
+#                        the automatic rollback stop x-ui and restore the DB
+QZ_MOD_PARTIAL="" QZ_MOD_XUI_WRITTEN=0
+
 # Callers that drive the runner unattended (qzop-guardian, qzop --apply) set:
 #   QZOP_RUN_RESULT_FILE  the runner writes one line there:
-#                         noop | aborted | applied <snap> | rolledback <snap> | failed
+#                         noop | aborted | applied <snap> | failed
+#                         rolledback <snap>       undone, verified
+#                         rollback-failed <snap>  NOT (completely) undone
+#                         partial <snap>          verified, but one part was
+#                                                 put back by the module itself
+#                                                 (QZ_MOD_PARTIAL says which)
 #   QZ_POST_VERIFY_HOOK   a function run after a successful verify; non-zero
 #                         rolls the change back like a failed verify (the SSH
 #                         dead-man switch)
@@ -77,7 +89,8 @@ _qz_run_result() {
 
 # qz_module_run <id> [--dry-run|--plan] [--verify] [--yes] [module options...]
 #   apply   (default) root -> lock -> plan -> confirm -> snapshot -> apply ->
-#           verify -> auto-rollback (incl. x-ui.db) when apply or verify fails
+#           verify -> auto-rollback of the module's own scope when apply or
+#           verify fails (x-ui.db only if this run wrote it)
 #   dry-run read-only: evidence + plan, nothing is written, no snapshot
 #   verify  read-only: closed-loop check of what qzop persisted against the
 #           live kernel/service state; rc 0 = in effect, 1 = drift
@@ -139,20 +152,30 @@ qz_module_run() {
 		die "aborted by user" 1
 	fi
 
-	# Snapshot = discovered roots + module-specific roots, replayable on rollback.
-	local roots
+	# Snapshot = discovered roots + module-specific roots, replayable on
+	# rollback. The module's own roots (plus the sysctl keys / NIC settings of
+	# its optional <id>_rollback_scope) are the rollback scope: see scope.tsv in
+	# lib/backup.sh.
+	local roots scope mroots
 	roots=$(mktemp)
+	scope=$(mktemp)
+	_QZ_ROOTS_TMP=("$roots" "$scope")
 	qz_on_exit "_qz_rm_roots_tmp"
-	_QZ_ROOTS_TMP=$roots
+	mroots=$("${id}_backup_roots") || die "$id: could not list what it changes: nothing was changed"
 	{
 		bk_collect_roots
-		"${id}_backup_roots" 2>/dev/null || true
+		printf '%s\n' "$mroots"
 	} >"$roots"
-	backup_create "phase${QZ_MOD_PHASE[$id]}:$id" "$roots" >/dev/null
+	{
+		awk 'NF { print "root\t" $0 }' <<<"$mroots"
+		if declare -F "${id}_rollback_scope" >/dev/null; then "${id}_rollback_scope"; fi
+	} >"$scope" || die "$id: could not list what it changes: nothing was changed"
+	backup_create "phase${QZ_MOD_PHASE[$id]}:$id" "$roots" "$scope" >/dev/null
 	local snap=$QZOP_LAST_SNAPSHOT
 	log_info "pre-change snapshot: $snap"
 
 	rc=0
+	QZ_MOD_PARTIAL="" QZ_MOD_XUI_WRITTEN=0
 	"${id}_apply" "${margs[@]}" || rc=$?
 	if ((rc == 0)); then
 		"${id}_verify" "${margs[@]}" || rc=$?
@@ -169,10 +192,28 @@ qz_module_run() {
 		log_error "$id: apply step failed (rc=$rc)"
 	fi
 	if ((rc != 0)); then
-		log_error "$id: apply/verify failed; rolling back to $snap automatically"
-		# --include-db: a failed module may have patched x-ui.db (Phase 3)
-		QZOP_ASSUME_YES=1 rollback_main "$snap" --include-db || true
-		_qz_run_result rolledback "$snap"
+		log_error "$id: apply/verify failed; rolling back to $snap automatically (only what $id changes)"
+		local -a rbargs=("$snap")
+		((QZ_MOD_XUI_WRITTEN)) && rbargs+=(--include-db)
+		# recorded before the attempt: a rollback that dies half-way must not
+		# be reported as done. The subshell keeps such a `die` from ending us.
+		_qz_run_result rollback-failed "$snap"
+		local rrc=0
+		(
+			qz_subshell_init
+			QZOP_ASSUME_YES=1 rollback_main "${rbargs[@]}"
+		) || rrc=$?
+		if ((rrc == 0)); then
+			_qz_run_result rolledback "$snap"
+			log_warn "$id: not applied; the host is back to $snap (rolled back and verified)"
+		else
+			log_error "$id: the automatic rollback did NOT complete (rc=$rrc): check the errors above, then run qzop --rollback $snap"
+		fi
+		return 1
+	fi
+	if [[ -n "$QZ_MOD_PARTIAL" ]]; then
+		_qz_run_result partial "$snap"
+		log_warn "$id: applied in part: $QZ_MOD_PARTIAL. Everything else is verified and stays. Undo: qzop --rollback $snap"
 		return 1
 	fi
 	_qz_run_result applied "$snap"
@@ -180,8 +221,8 @@ qz_module_run() {
 	return 0
 }
 
-_QZ_ROOTS_TMP=""
+declare -ga _QZ_ROOTS_TMP=()
 _qz_rm_roots_tmp() {
-	[[ -n "$_QZ_ROOTS_TMP" ]] && rm -f -- "$_QZ_ROOTS_TMP"
+	((${#_QZ_ROOTS_TMP[@]})) && rm -f -- "${_QZ_ROOTS_TMP[@]}"
 	return 0
 }

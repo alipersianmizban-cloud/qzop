@@ -252,7 +252,7 @@ _dk_su_for() {
 declare -gA DK_FILE=() DK_BEFORE=()
 declare -ga DK_FILE_ORDER=() DK_ACTIONS_L=() DK_NOTES=() DK_LR_PATHS=() DK_LR_SKIPPED=() DK_BIG_LOGS=()
 DK_PLANNED=0 DK_NO_SWAP=0 DK_NO_APT=0
-DK_JTARGET="" DK_JWHY="" DK_JOURNAL=0 DK_VACUUM=0 DK_LR=0 DK_APT=0 DK_SWAP=0 DK_SWAP_WHY="" DK_SMALL=0
+DK_JTARGET="" DK_JWHY="" DK_JOURNAL=0 DK_VACUUM=0 DK_LR=0 DK_LR_INSTALL=0 DK_APT=0 DK_SWAP=0 DK_SWAP_WHY="" DK_SMALL=0
 DK_CTR="none" DK_VIRT="" DK_MEM=0 DK_SWAPKB=0 DK_FS="" DK_SIZE=0 DK_FREE=0 DK_JUSE=0 DK_APTB=0 DK_ROTATE_NOW=0
 
 disk_usage() {
@@ -285,7 +285,7 @@ _dk_args() {
 
 _dk_reset() {
 	DK_FILE=() DK_FILE_ORDER=() DK_ACTIONS_L=() DK_NOTES=() DK_LR_PATHS=() DK_LR_SKIPPED=() DK_BIG_LOGS=()
-	DK_JOURNAL=0 DK_VACUUM=0 DK_LR=0 DK_APT=0 DK_SWAP=0 DK_ROTATE_NOW=0
+	DK_JOURNAL=0 DK_VACUUM=0 DK_LR=0 DK_LR_INSTALL=0 DK_APT=0 DK_SWAP=0 DK_ROTATE_NOW=0
 	return 0
 }
 _dk_action() { DK_ACTIONS_L+=("$*"); }
@@ -363,8 +363,14 @@ ${extra:+$extra
 
 _dk_plan_logrotate() {
 	if ! have logrotate; then
-		_dk_note "logrotate is not installed: log rotation skipped (apt-get install logrotate)"
-		return 0
+		# minimal Ubuntu 26.04 images ship without it: every log would grow
+		# until the disk is full
+		if ! have apt-get || ! is_root; then
+			_dk_note "logrotate is not installed: log rotation skipped (apt-get install logrotate)"
+			return 0
+		fi
+		DK_LR_INSTALL=1
+		_dk_action "install logrotate (apt-get, needrestart suspended: no service is restarted)"
 	fi
 	local -a others=() cands=()
 	local f p pats su xmax xrot sz
@@ -462,6 +468,11 @@ disk_backup_roots() {
 	printf 'noclone\t%s\t-\n' "$DK_SWAPFILE"
 }
 
+disk_rollback_scope() {
+	((DK_SWAP)) && printf 'sysctl\tvm.swappiness\n'
+	return 0
+}
+
 disk_plan() {
 	_dk_args "$@"
 	audit_collect 1 >/dev/null # 3x-ui discovery: XRAY_CONFIG for the log paths
@@ -525,7 +536,26 @@ _dk_apply_journal() {
 	return 0
 }
 
+# The package is the one thing a rollback leaves behind (qzop never removes
+# packages): a host with logrotate is no worse off. No network is no reason to
+# fail the journald cap and the swapfile: the config waits for the package.
+_dk_install_logrotate() {
+	((DK_LR_INSTALL)) || return 0
+	log_info "installing logrotate with apt-get ..."
+	if ! qz_apt_install logrotate || ! { hash -r && have logrotate; }; then
+		log_warn "logrotate could not be installed (no network / apt lock?): $DK_F_LOGROTATE is not written now; the next qzop --tune-disk tries again"
+		DK_LR=0 DK_ROTATE_NOW=0
+		return 0
+	fi
+	log_ok "logrotate installed"
+	# the package brings its own stanzas: plan again against them
+	DK_LR=0 DK_ROTATE_NOW=0 DK_LR_PATHS=() DK_LR_SKIPPED=() DK_BIG_LOGS=()
+	_dk_plan_logrotate
+	return 0
+}
+
 _dk_apply_logrotate() {
+	_dk_install_logrotate
 	((DK_LR || DK_ROTATE_NOW)) || return 0
 	local out
 	if ((DK_LR)); then

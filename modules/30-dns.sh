@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # shellcheck shell=bash
+# shellcheck disable=SC2034  # QZ_MOD_XUI_WRITTEN is read by lib/modules.sh
 #
 # qzop :: modules/30-dns.sh  -  PHASE 3: smart local DNS cache + 3x-ui sync
 # ---------------------------------------------------------------------------
@@ -70,10 +71,10 @@ _dz_py_dns() {
 	cat <<'PY'
 import ipaddress, random, socket, statistics, struct, sys, threading, time
 
-def build(name, qtype=1):
+def build(name, qtype=1, qclass=1):
     tid = random.randint(0, 65535)
     q = b"".join(bytes([len(p)]) + p.encode() for p in name.rstrip(".").split(".")) + b"\0"
-    return tid, struct.pack(">HHHHHH", tid, 0x0100, 1, 0, 0, 0) + q + struct.pack(">HH", qtype, 1)
+    return tid, struct.pack(">HHHHHH", tid, 0x0100, 1, 0, 0, 0) + q + struct.pack(">HH", qtype, qclass)
 
 def skip_name(buf, off):
     while True:
@@ -142,6 +143,37 @@ def query(spec, name, timeout, tcp=False):
     rcode, ips = parse(data, tid)
     return (time.monotonic() - t0) * 1000.0, rcode, ips
 
+def ask(spec, pkt, tid, timeout):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(timeout)
+    try:
+        s.sendto(pkt, split_spec(spec))
+        while True:
+            data, _ = s.recvfrom(4096)
+            if len(data) >= 12 and struct.unpack(">H", data[:2])[0] == tid:
+                return data
+    finally:
+        s.close()
+
+# dnsmasq answers "<counter>.bind" (class CHAOS, type TXT) from its own
+# memory: no upstream, no journal, no signal. Raises when it does not (other
+# server, --no-ident), returns the TXT strings otherwise.
+def chaos(spec, name, timeout):
+    tid, pkt = build(name + ".bind", 16, 3)
+    buf = ask(spec, pkt, tid, timeout)
+    an, off, out = struct.unpack(">H", buf[6:8])[0], skip_name(buf, 12) + 4, []
+    for _ in range(an):
+        off = skip_name(buf, off)
+        t, _c, _ttl, rdl = struct.unpack(">HHIH", buf[off:off + 10])
+        off, end = off + 10, off + 10 + rdl
+        while t == 16 and off < end:
+            out.append(buf[off + 1:off + 1 + buf[off]].decode("ascii", "replace"))
+            off += 1 + buf[off]
+        off = end
+    if not out:
+        raise ValueError("no answer")
+    return out
+
 def classify(ip):
     a = ipaddress.ip_address(ip)
     if a in ipaddress.ip_network("10.10.34.0/24"):
@@ -203,6 +235,64 @@ def main():
             print("%d %.1f %s" % (rc, ms, ",".join(ips) or "-"))
         except Exception:
             print("timeout")
+        return
+    if mode == "alive":  # alive SERVER NAME TIMEOUT -> any reply at all counts
+        for name, qt, qc in (("version.bind", 16, 3), (sys.argv[3], 1, 1)):
+            tid, pkt = build(name, qt, qc)
+            try:
+                ask(sys.argv[2], pkt, tid, float(sys.argv[4]))
+                print("alive")
+                return
+            except Exception:
+                pass
+        print("silent")
+        return
+    if mode == "stats":  # stats SERVER TIMEOUT -> dz_parse_stats' key=value lines
+        spec, tmo = sys.argv[2], float(sys.argv[3])
+        try:
+            v = [chaos(spec, n, tmo) for n in ("cachesize", "insertions", "evictions", "servers", "misses", "hits")]
+            print("source=chaos\nself=%d" % len(v))
+            print("cache_size=%d\ninsertions=%d\nreused=%d\nforwarded=%d\nlocal=%d" % tuple(
+                int(v[i][0]) for i in (0, 1, 2, 4, 5)))
+            for line in v[3]:
+                w = line.split()
+                if len(w) == 3:
+                    print("server=%s sent=%d retried=0 failed=%d" % (w[0], int(w[1]), int(w[2])))
+        except Exception:
+            sys.exit(1)
+        return
+    if mode == "hit":  # hit SERVER NAME TIMEOUT REPEATS
+        # -> "rc1 ms1 rc2 ms2 l1 l2 f0 f1 f2": a miss, then REPEATS repeats
+        # (ms2 = the fastest: one scheduling hiccup is not a slow cache), with
+        # the counters around them ("-" = not available). l2 is corrected for
+        # our own two counter queries, which dnsmasq counts as local answers.
+        spec, name, tmo, n = sys.argv[2], sys.argv[3], float(sys.argv[4]), int(sys.argv[5])
+        def counters():
+            try:
+                f = int(chaos(spec, "misses", 1)[0])
+                return f, int(chaos(spec, "hits", 1)[0])
+            except Exception:
+                return None
+        def one():
+            try:
+                ms, rc, _ips = query(spec, name, tmo)
+                return str(rc), ms
+            except Exception:
+                return "timeout", -1
+        c0 = counters()
+        rc1, ms1 = one()
+        c1 = counters()
+        rc2, ms2 = "timeout", -1
+        if rc1 != "timeout":
+            got = [one() for _ in range(n)]
+            good = [ms for rc, ms in got if rc == rc1]
+            rc2, ms2 = (rc1, min(good)) if good else got[0]
+        c2 = counters()
+        if c0 and c1 and c2:
+            cnt = "%d %d %d %d %d" % (c1[1], c2[1] - 2, c0[0], c1[0], c2[0])
+        else:
+            cnt = "- - - - -"
+        print("%s %.1f %s %.1f %s" % (rc1, ms1, rc2, ms2, cnt))
         return
     # bench N TIMEOUT "domains" "poison" kind=spec ...
     n, timeout = int(sys.argv[2]), float(sys.argv[3])
@@ -371,6 +461,7 @@ try:
     else:
         con.execute("INSERT INTO settings (key, value) VALUES ('xrayTemplateConfig', ?)", (text,))
     con.execute("COMMIT")
+    print("committed=1")
     back = con.execute("SELECT value FROM settings WHERE key = 'xrayTemplateConfig'").fetchall()
     if not back or any(canon(json.loads(v[0])) != canon(new) for v in back):
         print("error=read-back mismatch")
@@ -513,6 +604,7 @@ try:
     con.execute("BEGIN IMMEDIATE")
     con.execute("UPDATE settings SET value = ? WHERE key = 'xrayTemplateConfig'", (text,))
     con.execute("COMMIT")
+    print("committed=1")
     back = con.execute("SELECT value FROM settings WHERE key = 'xrayTemplateConfig'").fetchall()
     if not back or any(canon(json.loads(v[0])) != canon(new) for v in back):
         print("error=read-back mismatch")
@@ -549,6 +641,22 @@ PY
 dz_query() {
 	run_to 10 python3 -I -c "$(_dz_py_dns)" q "$1" "$2" "${3:-2}" 2>/dev/null || echo timeout
 }
+
+# dz_alive [SERVER] -> rc 0 when a DNS server process replies there, whatever
+# it says: dnsmasq answers this one from memory, so a dead upstream (or a dead
+# uplink) is not mistaken for a dead cache.
+dz_alive() {
+	[[ "$(run_to 10 python3 -I -c "$(_dz_py_dns)" alive "${1:-127.0.0.1}" "$QZOP_DNS_TEST_DOMAIN" 1.5 2>/dev/null || true)" == alive ]]
+}
+
+# dz_hit_probe SERVER NAME -> "rc1 ms1 rc2 ms2 l1 l2 f0 f1 f2" (see the script)
+dz_hit_probe() {
+	run_to 30 python3 -I -c "$(_dz_py_dns)" hit "$1" "$2" 3 5 2>/dev/null || echo "timeout -1 timeout -1 - - - - -"
+}
+
+# dz_chaos_stats -> the lines of dz_parse_stats, read from dnsmasq's
+# own counters; rc 1 when it does not offer them (--no-ident)
+dz_chaos_stats() { run_to 10 python3 -I -c "$(_dz_py_dns)" stats 127.0.0.1 1 2>/dev/null; }
 
 # dz_bench N "kind=spec ..." -> benchmark TSV (see dz_select)
 dz_bench() {
@@ -713,15 +821,21 @@ dz_stats_since() {
 # True when the dump text carries dnsmasq's "time <epoch>" stamp at all
 dz_stats_stamped() { awk '{ sub(/^.*dnsmasq\[[0-9]*\]: /, "") } /^time [0-9]+$/ { f = 1 } END { exit !f }'; }
 
+# True when the dump (stdin) is there to the end: dnsmasq logs the cache lines
+# first and one line per upstream last, so a dump read while it is still being
+# written has the counters but no "server ..." line.
+dz_stats_complete() { grep -Eq 'server [^ ]+: queries sent'; }
+
 # Value of KEY from dz_parse_stats output
 dz_stat() { awk -F= -v k="$1" '$1 == k { print $2; exit }' <<<"$2"; }
 
 # dz_hit_judge RC1 RC2 MS1 MS2 L1 L2 F1 F2 -> "STATE<TAB>detail"
 # Was the repeat of a never-asked name answered from the cache? Counters are
-# taken around the repeat (L = answered locally, F = forwarded). On an idle
-# host F must not move; on a busy exit xray's own lookups move F inside the
-# same window (200+/s), so there the repeat must be counted locally AND be
-# as fast as a cache answer. The latency bar is the same in both cases.
+# taken around the repeats (L = answered locally, F = forwarded; MS2 = the
+# fastest repeat). F unmoved proves the cache answered, however slow the vCPU
+# was (steal, softirq bursts: 3-9 ms seen live). On a busy exit xray's own
+# lookups move F inside the same window (200+/s): there latency decides, and a
+# repeat well below the miss but over the bar is a warning, not a drift.
 dz_hit_judge() {
 	local rc1=$1 rc2=$2 ms1=$3 ms2=$4 l1=$5 l2=$6 f1=$7 f2=$8
 	if [[ "$rc2" != "$rc1" ]] || ! is_num "$ms2"; then
@@ -731,10 +845,14 @@ dz_hit_judge() {
 	if is_uint "$l1" && is_uint "$l2" && is_uint "$f1" && is_uint "$f2"; then
 		if ((l2 <= l1)); then
 			printf 'FAIL\tthe repeat was not answered from the cache (answered locally +0)\n'
-		elif fcmp "$ms2" ">" 3; then
-			printf 'FAIL\tthe repeat took %s ms: forwarded, not from the cache\n' "$ms2"
 		elif ((f2 == f1)); then
-			printf 'OK\tanswered locally +%d, forwarded +0\n' "$((l2 - l1))"
+			printf 'OK\tanswered locally +%d, forwarded +0%s\n' "$((l2 - l1))" "$(fcmp "$ms2" ">" 3 && echo " (slow answer: CPU busy/steal)")"
+		elif fcmp "$ms2" ">" 3; then
+			if is_num "$ms1" && fcmp "$ms2" "<=" 20 && fcmp "$ms1" ">" "$(fcalc 2 "$ms2" "*" 2)"; then
+				printf 'WARN\tbusy: %s ms is slow for a cache answer but far below the miss (%s ms): CPU busy/steal\n' "$ms2" "$ms1"
+			else
+				printf 'FAIL\tthe repeat took %s ms: forwarded, not from the cache\n' "$ms2"
+			fi
 		else
 			printf 'OK\tbusy: answered locally +%d, forwarded +%d by live traffic in the window (miss %s ms)\n' \
 				"$((l2 - l1))" "$((f2 - f1))" "${ms1:-?}"
@@ -1025,7 +1143,7 @@ dns_usage() {
 qzop --tune-dns [--dry-run | --verify] [--yes] [options]
 
   --dry-run             benchmark + plan; change nothing
-  --verify              closed loop: dnsmasq cache MISS/HIT, SIGUSR1 stats
+  --verify              closed loop: dnsmasq cache MISS/HIT, its own counters
                         (cache size, upstream errors), resolv.conf, x-ui
                         config.json; prints a Before/After table
   --yes                 do not ask for confirmation
@@ -1510,8 +1628,9 @@ dns_backup_roots() {
 	printf 'auto\t%s\t-\n' "$DZ_RESOLV" "$DZ_MAIN" /etc/default/dnsmasq \
 		/etc/systemd/resolved.conf.d "${DZ_F_UNIT%/*}" "$DZ_F_NM" "$DZ_F_DHCLIENT"
 	printf 'auto\t%s\tdnsmasq.service\n' "$DZ_DIR"
-	# x-ui.db is always captured (SQLite backup API) so the automatic
-	# rollback can put the template back
+	printf 'unit\tdnsmasq.service\t-\n'
+	# x-ui.db is always captured (SQLite backup API); the automatic rollback
+	# restores it only when this run wrote it (QZ_MOD_XUI_WRITTEN)
 	printf 'sqlite\t%s\tx-ui.service\n' "${XUI_DB:-/etc/x-ui/x-ui.db}"
 }
 
@@ -1524,6 +1643,9 @@ dns_plan() {
 	_dz_benchmark
 	_dz_plan_upstreams
 	if [[ -z "$DZ_SKIP_ALL" ]]; then _dz_plan_dnsmasq; fi
+	if [[ -z "$DZ_SKIP_ALL" ]] && have dnsmasq && [[ -f "$(dz_path "$DZ_MAIN")" ]]; then
+		_dz_conf_test foreign || die "dnsmasq would not survive a restart with the file above: fix it first (nothing was changed)" 1
+	fi
 	if [[ -z "$DZ_SKIP_ALL" ]]; then
 		_dz_plan_xui
 		local dcache
@@ -1716,10 +1838,13 @@ _dz_switch_resolv() {
 _dz_apply_xui() {
 	[[ "$DZ_XUI" == patch || "$DZ_XUI" == release ]] || return 0
 	local db=${XUI_DB:-/etc/x-ui/x-ui.db} out rc=0 cfg=${XRAY_CONFIG:-$XUI_HOME/bin/config.json} srv strat fr
+	# killed half-way (timeout) counts as written until the script says otherwise
+	QZ_MOD_XUI_WRITTEN=1
 	if [[ "$DZ_XUI" == release ]]; then
 		read -r srv strat fr <<<"$(_dz_conf_xui_before)"
 		out=$(run_to 60 python3 -I -c "$(_dz_py_xui_release)" "$db" apply "$srv" "$strat" "$fr" 2>&1) || rc=$?
 		if ((rc != 0)) || [[ "$out" != *written=1* ]]; then
+			[[ "$out" == *error=* && "$out" != *committed=1* ]] && QZ_MOD_XUI_WRITTEN=0
 			log_error "x-ui.db release failed: $(awk -F= '$1 == "error" { print $2 }' <<<"$out")"
 			return 1
 		fi
@@ -1727,6 +1852,7 @@ _dz_apply_xui() {
 	else
 		out=$(run_to 60 python3 -I -c "$(_dz_py_xui)" "$db" apply "$DZ_STRATEGY" "$cfg" "$(_dz_xfb_list)" "$DZ_FREEDOM" "$DZ_FREEDOM_ORIG" 2>&1) || rc=$?
 		if ((rc != 0)) || [[ "$out" != *written=1* ]]; then
+			[[ "$out" == *error=* && "$out" != *committed=1* ]] && QZ_MOD_XUI_WRITTEN=0
 			log_error "x-ui.db patch failed: $(awk -F= '$1 == "error" { print $2 }' <<<"$out")"
 			return 1
 		fi
@@ -1770,6 +1896,62 @@ _dz_start_diag() {
 	return 0
 }
 
+# The -7 value the service passes ("" = none): the last CONFIG_DIR= of
+# /etc/default/dnsmasq, else the packaged helper's own default.
+_dz_service_confdir() {
+	local h f v=""
+	v=$(sed -n 's/^[[:space:]]*CONFIG_DIR=//p' "$(dz_path /etc/default/dnsmasq)" 2>/dev/null | tail -n1 || true)
+	if [[ -z "$v" ]] && ! grep -q '^[[:space:]]*CONFIG_DIR=' "$(dz_path /etc/default/dnsmasq)" 2>/dev/null; then
+		for h in /usr/share/dnsmasq/init-system-common /usr/share/dnsmasq/systemd-helper /etc/init.d/dnsmasq; do
+			f=$(dz_path "$h")
+			v=$(sed -n 's/^[[:space:]]*CONFIG_DIR=\(\/[^[:space:]]*\).*/\1/p' "$f" 2>/dev/null | tail -n1 || true)
+			[[ -n "$v" ]] && break
+		done
+	fi
+	printf '%s\n' "${v//[\"\']/}"
+}
+
+# Syntax check of what will really run. Plain `dnsmasq --test` reads only
+# /etc/dnsmasq.conf: on Ubuntu the conf-dir comes from the command line, so it
+# said "OK" without ever opening qzop's drop-in. First our own file, then the
+# complete set exactly as the unit loads it. With "foreign": everything but
+# our file, asked while planning. A file of the admin's that dnsmasq rejects
+# would keep it down after ANY restart, the one of a rollback included.
+_dz_conf_test() { # [foreign]
+	local out dir
+	local -a args=(--test "--conf-file=$(dz_path "$DZ_F_CONF")")
+	if [[ "${1:-}" != foreign ]] && ! out=$(run_to 20 dnsmasq "${args[@]}" 2>&1); then
+		log_error "dnsmasq --test rejects $DZ_F_CONF: $(grep -m1 . <<<"$out" || true)"
+		return 1
+	fi
+	args=(--test "--conf-file=$(dz_path "$DZ_MAIN")")
+	dir=$(_dz_service_confdir)
+	# an extra ",SUFFIX" makes dnsmasq skip the files that end in it (and are
+	# longer: hence without the first character)
+	[[ -n "$dir" && "${1:-}" == foreign ]] && dir+=",${DZ_F_CONF##*/9}"
+	[[ -n "$dir" ]] && args+=("--conf-dir=$QZOP_DZ_ROOT$dir")
+	if ! out=$(run_to 20 dnsmasq "${args[@]}" 2>&1); then
+		log_error "dnsmasq --test rejects the complete configuration ($DZ_MAIN${dir:+ + ${dir%%,*}}): $(grep -m1 . <<<"$out" || true)"
+		return 1
+	fi
+	return 0
+}
+
+# _dz_start start|restart: wait for systemd's job (see qz_svc). On failure the
+# unit is stopped and its queued job cancelled, so nothing can start dnsmasq
+# behind the rollback's back on the package's defaults (0.0.0.0:53).
+_dz_start() {
+	if has_systemd && ! qz_svc_active network-online.target &&
+		[[ " $(run_to 10 systemctl show dnsmasq.service -p After --value 2>/dev/null || true) " == *" network-online.target "* ]]; then
+		log_info "network-online.target is still being reached: dnsmasq starts after it (waiting up to ${QZOP_SVC_WAIT}s; Ubuntu's wait-online can take 120 s)"
+	fi
+	qz_svc "$1" dnsmasq && return 0
+	log_error "dnsmasq failed to $1 within ${QZOP_SVC_WAIT}s (resolv.conf untouched)"
+	_dz_start_diag
+	qz_svc_halt dnsmasq || log_error "dnsmasq could not be stopped / its start job is still queued"
+	return 1
+}
+
 dns_apply() {
 	((DZ_PLANNED)) || dns_plan "$@" || true
 	[[ -z "$DZ_SKIP_ALL" ]] || return 0
@@ -1784,27 +1966,16 @@ dns_apply() {
 		_dz_write "$DZ_F_UNIT"
 		run_to 60 systemctl daemon-reload || true
 	fi
-	if ! run_to 20 dnsmasq --test >/dev/null 2>&1; then
-		log_error "dnsmasq --test rejects the configuration: $(dnsmasq --test 2>&1 | head -n1)"
-		return 1
-	fi
+	_dz_conf_test || return 1
 
 	# 1) the cache, while the system still resolves through the old path
 	if ! qz_svc_active dnsmasq; then
-		qz_svc start dnsmasq || {
-			log_error "dnsmasq failed to start (resolv.conf untouched)"
-			_dz_start_diag
-			return 1
-		}
+		_dz_start start || return 1
 		log_ok "dnsmasq started"
 	elif ((conf_changed || DZ_UP_CHANGED)) || ((${#DZ_CONFLICTS[@]})) || ((DZ_INCLUDE)); then
 		# a restart (not SIGHUP) also empties the cache: nothing cached from
 		# a replaced upstream survives
-		qz_svc restart dnsmasq || {
-			log_error "dnsmasq failed to restart (resolv.conf untouched)"
-			_dz_start_diag
-			return 1
-		}
+		_dz_start restart || return 1
 		log_ok "dnsmasq restarted with the new configuration$( ((DZ_UP_CHANGED)) && echo " (cache flushed: upstreams changed)")"
 	fi
 	qz_svc enable dnsmasq || true
@@ -1892,8 +2063,13 @@ _dz_saturation() {
 # _dz_conf_val KEY FILE -> the last active value of KEY in a dnsmasq file
 _dz_conf_val() { _dz_active "$2" | awk -F'\t' -v k="$1" '$2 == k { v = $3 } END { print v }'; }
 
-# SIGUSR1 -> parsed statistics (journal under systemd, log file otherwise)
+# Statistics as key=value lines: dnsmasq's own counters over DNS, or (with
+# --no-ident) a SIGUSR1 dump from the journal / log file.
 _dz_stats() {
+	dz_chaos_stats || _dz_stats_signal
+}
+
+_dz_stats_signal() {
 	local pid since off=0 raw
 	pid=$(_dz_dnsmasq_pid)
 	[[ -n "$pid" ]] || return 1
@@ -1918,7 +2094,9 @@ _dz_stats() {
 		ours=$(dz_stats_since "$since" <<<"$raw")
 		if [[ -n "$ours" ]]; then
 			raw=$ours
-			break
+			# the upstream lines come last: without them it was cut off
+			dz_stats_complete <<<"$raw" && break
+			continue
 		fi
 		# no stamp at all after 1 s: a pre-2.86 dnsmasq, take what is there
 		((i >= 2)) && ! dz_stats_stamped <<<"$raw" && break
@@ -1987,7 +2165,7 @@ dns_verify() {
 	# A real answer for the test domain, then MISS -> HIT on a name nobody
 	# asked before (a nonce under the test domain: NOERROR or NXDOMAIN both
 	# prove the forward path, and the repeat must come from the cache).
-	local s0 s1 s2 r0 r1 r2 ms0 ms1 ms2 rc1 rc2 f0 f1 f2 l1 l2 nonce try
+	local s2 r0 ms0 ms1 ms2 rc1 rc2 f0 f1 f2 l1 l2 nonce try
 	r0=$(dz_query 127.0.0.1 "$QZOP_DNS_TEST_DOMAIN" 3)
 	read -r _ ms0 _ <<<"$r0"
 	if [[ "$r0" == "0 "* && "$r0" != *" -" ]]; then
@@ -1999,47 +2177,27 @@ dns_verify() {
 	# cache: a timed-out MISS is retried once with a fresh name.
 	for try in 1 2; do
 		nonce="qzop-$(date +%s)-$RANDOM.$QZOP_DNS_TEST_DOMAIN"
-		s0=$(_dz_stats || true)
-		r1=$(dz_query 127.0.0.1 "$nonce" 3)
-		s1=$(_dz_stats || true)
-		r2=$(dz_query 127.0.0.1 "$nonce" 3)
-		s2=$(_dz_stats || true)
-		read -r rc1 ms1 _ <<<"$r1"
-		read -r rc2 ms2 _ <<<"$r2"
+		read -r rc1 ms1 rc2 ms2 l1 l2 f0 f1 f2 <<<"$(dz_hit_probe 127.0.0.1 "$nonce")"
 		[[ "$rc1" == 0 || "$rc1" == 3 ]] && break
-		((try == 1)) && log_info "cache-miss probe got '$r1': retrying once with a fresh name"
+		((try == 1)) && log_info "cache-miss probe got '$rc1': retrying once with a fresh name"
 	done
-	f0=$(dz_stat forwarded "$s0")
-	f1=$(dz_stat forwarded "$s1")
-	f2=$(dz_stat forwarded "$s2")
-	l1=$(dz_stat local "$s1")
-	l2=$(dz_stat local "$s2")
 	if [[ "$rc1" == 0 || "$rc1" == 3 ]]; then
 		_dz_vrow "1st query (cache miss)" "-" "${ms1} ms, forwarded" OK "$( is_uint "$f0" && is_uint "$f1" && echo "forwarded +$((f1 - f0))")"
 	else
-		_dz_vrow "1st query (cache miss)" "-" "$r1" FAIL "upstream path broken (timeout/SERVFAIL)"
+		_dz_vrow "1st query (cache miss)" "-" "$rc1" FAIL "upstream path broken (timeout/SERVFAIL)"
 	fi
-	# a busy exit adds its own queries between the dumps: one scheduling
-	# hiccup must not read as a miss, so a slow repeat is asked twice more
-	# (still cached) and the fastest answer counts
-	local rr rrc rms k
-	if [[ "$rc2" == "$rc1" ]] && is_num "$ms2" && fcmp "$ms2" ">" 3; then
-		for k in 1 2; do
-			rr=$(dz_query 127.0.0.1 "$nonce" 3)
-			read -r rrc rms _ <<<"$rr"
-			[[ "$rrc" == "$rc1" ]] && is_num "$rms" && fcmp "$rms" "<" "$ms2" && ms2=$rms
-		done
-	fi
+	s2=$(_dz_stats || true)
 	local hv hstate hdet
 	hv=$(dz_hit_judge "$rc1" "$rc2" "$ms1" "$ms2" "$l1" "$l2" "$f1" "$f2")
 	IFS=$'\t' read -r hstate hdet <<<"$hv"
-	_dz_vrow "2nd query (cache hit)" "-" "${ms2:-$r2} ms$([[ "$hstate" == OK ]] && echo ", from cache")" "$hstate" "$hdet"
+	_dz_vrow "2nd query (cache hit)" "-" "${ms2} ms$([[ "$hstate" != FAIL ]] && echo ", from cache")" "$hstate" "$hdet"
 
-	# effective cache size and upstream health from SIGUSR1
+	# effective cache size and upstream health, from dnsmasq's counters.
+	# Unreadable statistics are no evidence of a drift: a warning only.
 	local cs
 	cs=$(dz_stat cache_size "$s2")
 	if [[ -z "$s2" ]]; then
-		_dz_vrow "cache size" "${b_cache:-?}" "unknown" FAIL "no SIGUSR1 statistics (log/journal unreadable)"
+		_dz_vrow "cache size" "${b_cache:-?}" "unknown" WARN "no statistics (no *.bind answers, log/journal unreadable)"
 	elif [[ "$cs" == "$cache" ]]; then
 		_dz_vrow "cache size" "${b_cache:-?}" "$cs" OK
 	else
@@ -2057,10 +2215,13 @@ dns_verify() {
 		[[ " $ups " == *" ${srv%#53} "* ]] || extra+=" ${srv%#53}"
 		tot_sent=$((tot_sent + sent))
 		tot_fail=$((tot_fail + fl))
-		if ((sent > 0 && fl >= sent)); then bad=$((bad + 1)); fi
+		# a single lost packet right after a restart is not a dead upstream
+		if ((sent >= 5 && fl >= sent)); then bad=$((bad + 1)); fi
 	done <<<"$s2"
-	if [[ -z "$live_ups" ]]; then
-		_dz_vrow "active upstreams" "${b_ups:-?}" "none in stats" FAIL
+	if [[ -z "$live_ups" && "$s2" == *source=chaos* ]]; then
+		_dz_vrow "active upstreams" "${b_ups:-?}" "none" FAIL "the running dnsmasq has no upstream"
+	elif [[ -z "$live_ups" ]]; then
+		_dz_vrow "active upstreams" "${b_ups:-?}" "unknown" WARN "statistics incomplete (dump cut off?)"
 	elif ((bad > 0)); then
 		_dz_vrow "active upstreams" "${b_ups:-?}" "${live_ups%,}" FAIL "$bad upstream(s) failing every query"
 	elif [[ -n "$extra" ]]; then
@@ -2153,8 +2314,11 @@ dns_verify() {
 		local s3 lv
 		sleep 4
 		s3=$(_dz_stats || true)
-		lv=$(dz_live_judge "$(dz_stat local "$s2")" "$(dz_stat forwarded "$s2")" \
-			"$(dz_stat local "$s3")" "$(dz_stat forwarded "$s3")")
+		# our own counter queries are local answers too
+		local la self
+		la=$(dz_stat local "$s3") self=$(dz_stat self "$s3")
+		if is_uint "$la" && is_uint "$self" && ((la >= self)); then la=$((la - self)); fi
+		lv=$(dz_live_judge "$(dz_stat local "$s2")" "$(dz_stat forwarded "$s2")" "$la" "$(dz_stat forwarded "$s3")")
 		IFS=$'\t' read -r hstate hv hdet <<<"$lv"
 		_dz_vrow "live DNS traffic" "-" "$hv" "$hstate" "$xe xray connections${hdet:+, $hdet}"
 	fi

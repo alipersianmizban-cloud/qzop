@@ -1499,6 +1499,23 @@ kernel_backup_roots() {
 	return 0
 }
 
+# Runtime state this run changes (exactly the plan's "~" lines): a rollback
+# restores these keys / NIC settings and no others.
+kernel_rollback_scope() {
+	local k i
+	for k in "${KZ_KEYS[@]}"; do
+		[[ "${KZ_STATE[$k]:-}" == change ]] && printf 'sysctl\t%s\n' "$k"
+	done
+	for i in "${!KZ_TXQ[@]}"; do
+		[[ "${KZ_TXQ[$i]}" != "${KZ_TXQ_BEFORE[$i]:-}" ]] && printf 'netdev\ttxqlen\t%s\n' "$i"
+	done
+	for i in "${KZ_QDISC_IFACES[@]}"; do
+		case "${KZ_QD_BEFORE[$i]:-}" in fq | mq:fq) ;; *) printf 'netdev\tqdisc\t%s\n' "$i" ;; esac
+	done
+	[[ "$KZ_RPS" == on ]] && printf 'netdev\trps\t%s\n' "$KZ_RPS_DEV"
+	return 0
+}
+
 kernel_plan() {
 	_kz_args "$@"
 	audit_collect "$KZ_WINDOW"

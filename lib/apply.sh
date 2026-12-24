@@ -38,7 +38,8 @@ Runs the whole pipeline: baseline snapshot, then ${QZ_APPLY_STEPS[*]}.
                  (re-attach: journalctl -fu qzop-apply-<time>)
 A plain run survives an SSH drop too: it finishes (verify or rollback) with
 its output in /var/log/qzop/qzop.log.
-Each module snapshots first and rolls itself back when its verify fails.
+Each module snapshots first and rolls its own changes back when its verify
+fails (never another module's, never x-ui unless that run changed it).
 Undo everything: qzop --rollback <baseline id printed at the end>
 EOF
 }
@@ -168,6 +169,11 @@ apply_main() {
 		*) failed=$((failed + 1)) ;;
 		esac
 		rows+=("$id"$'\t'"$res"$'\t'"${snap:--}")
+		if [[ "$res" == rollback-failed ]]; then
+			# an unknown state is no base for more changes
+			log_error "$id could not be rolled back completely: the remaining steps are not run (see: qzop --rollback $snap)"
+			break
+		fi
 	done
 	_ap_summary "$base" "${rows[@]}"
 	# a module that rolled itself back is a reported result, not a crash:
@@ -229,6 +235,7 @@ _ap_summary() {
 		applied | planned) c=$C_GREEN ;;
 		noop) c=$C_DIM res="no change needed" ;;
 		aborted) c=$C_YELLOW res="declined" ;;
+		partial) c=$C_YELLOW res="partial (see above)" ;;
 		*) c=$C_RED ;;
 		esac
 		printf '%-10s %s%-22s%s %s\n' "$id" "$c" "$res" "$C_RESET" "$snap"

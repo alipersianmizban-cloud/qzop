@@ -22,7 +22,7 @@ _QZOP_COMMON_LOADED=1
 # ---------------------------------------------------------------------------
 # Constants & tunables (all overridable through the environment)
 # ---------------------------------------------------------------------------
-QZOP_VERSION="1.0.4"
+QZOP_VERSION="1.0.5"
 QZOP_PHASE="5"
 : "${QZOP_CONFIG:=/etc/qzop/qzop.conf}"
 : "${QZOP_HOME:=/opt/qzop}"
@@ -531,12 +531,20 @@ qz_unit() {
 # Service control that also works without systemd (LXC/OpenVZ guests and
 # containers ship sysvinit/OpenRC scripts): start|stop|restart|enable|disable.
 # enable/disable are boot-time settings and a no-op without systemd.
+#
+# start/restart wait for systemd's job itself, up to QZOP_SVC_WAIT seconds:
+# Ubuntu 26.04's dnsmasq.service requires network-online.target, and
+# systemd-networkd-wait-online gives up only after 120 s, so its start job can
+# be queued (not failed) for more than two minutes. Killing `systemctl start`
+# does not cancel the job: callers that give up use qz_svc_halt.
+: "${QZOP_SVC_WAIT:=150}"
 qz_svc() {
 	local act=$1 name=${2%.service} unit
 	unit=$(qz_unit "$2")
 	if has_systemd; then
 		case "$act" in
 		enable | disable) run_to 60 systemctl "$act" --quiet "$unit" 2>/dev/null ;;
+		start | restart) run_to "$QZOP_SVC_WAIT" systemctl "$act" "$unit" ;;
 		*) run_to 90 systemctl "$act" "$unit" ;;
 		esac
 		return
@@ -574,6 +582,29 @@ qz_svc_active() {
 		[[ -n "$st" && "$st" != Z && "$st" != X ]] && return 0
 	done
 	return 1
+}
+
+# qz_svc_pending UNIT -> rc 0 when a job is queued for it or it is starting:
+# `is-active` says "inactive" for a unit whose start job still waits for
+# another unit, yet that job will start it later.
+qz_svc_pending() {
+	has_systemd || return 1
+	local k v
+	while IFS='=' read -r k v; do
+		case "$k" in
+		Job) is_uint "$v" && ((v > 0)) && return 0 ;;
+		ActiveState) [[ "$v" == activating || "$v" == reloading ]] && return 0 ;;
+		esac
+	done < <(run_to 10 systemctl show -p Job -p ActiveState "$(qz_unit "$1")" 2>/dev/null || true)
+	return 1
+}
+
+# qz_svc_halt UNIT: stopped for certain - no process and no queued start job
+# (`systemctl stop` replaces a waiting start job). rc 1 when it is not.
+qz_svc_halt() {
+	qz_svc stop "$1" >/dev/null 2>&1 || true
+	if has_systemd; then run_to 10 systemctl reset-failed "$(qz_unit "$1")" >/dev/null 2>&1 || true; fi
+	! qz_svc_active "$1" && ! qz_svc_pending "$1"
 }
 
 qz_svc_enabled() {

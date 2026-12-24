@@ -349,6 +349,49 @@ discover_backhaul() {
 	# tunnels claim (no cross-matching between backhaul, backhaulye, ...)
 	for id in "${BH_IDS[@]}"; do bh_parse_config "$id"; done
 	for id in "${BH_IDS[@]}"; do bh_resolve_ifaces "$id"; done
+	bh_settle_owners
+	return 0
+}
+
+# One interface belongs to one tunnel. A leftover unit (failed, disabled or
+# crash-looping) whose config names a TUN device that another, running unit
+# holds must not report, restart or fail on that unit's interface: the claim
+# is dropped and BH[id/collides] = "iface unit" remembers whose it is.
+#   strongest claim: an open TUN fd (BH[id/if_src] = fd), then a live process
+# A shared config file is a collision too. Ports (health_port, bind_addr) are
+# deliberately no criterion: several healthy tunnels may share a health_port.
+bh_settle_owners() {
+	local id o i rank best bestid keep
+	local -A own=() ownrank=()
+	for id in "${BH_IDS[@]}"; do
+		rank=1
+		[[ -n "${BH[$id/pid]:-}" ]] && rank=2
+		[[ "${BH[$id/if_src]:-}" == fd ]] && rank=3
+		BH["$id/rank"]=$rank
+		for i in ${BH[$id/ifaces]:-}; do
+			if ((rank > ${ownrank[$i]:-0})); then own[$i]=$id ownrank[$i]=$rank; fi
+		done
+	done
+	for id in "${BH_IDS[@]}"; do
+		rank=${BH[$id/rank]} keep="" best="" bestid=""
+		for i in ${BH[$id/ifaces]:-}; do
+			o=${own[$i]}
+			if [[ "$o" != "$id" ]] && ((${ownrank[$i]} >= 2 && ${ownrank[$i]} > rank)); then
+				best=$i bestid=$o
+			else
+				keep+="$i "
+			fi
+		done
+		BH["$id/ifaces"]=$(trim "$keep")
+		if [[ -z "$bestid" && -z "${BH[$id/pid]:-}" && -n "${BH[$id/config]:-}" ]]; then
+			for o in "${BH_IDS[@]}"; do
+				[[ "$o" != "$id" && -n "${BH[$o/pid]:-}" && "${BH[$o/config]:-}" == "${BH[$id/config]}" ]] || continue
+				best="config" bestid=$o
+				break
+			done
+		fi
+		[[ -n "$bestid" ]] && BH["$id/collides"]="$best ${BH[$bestid/unit]:-$bestid}"
+	done
 	return 0
 }
 
@@ -544,6 +587,7 @@ bh_resolve_ifaces() {
 	local id=$1 pid=${BH[$1/pid]:-} ifs="" i k v base o
 	if [[ -n "$pid" && -d "/proc/$pid" ]]; then
 		ifs=$(mx_pid_tun_ifaces "$pid" | tr '\n' ' ')
+		[[ -n "$ifs" ]] && BH["$id/if_src"]=fd
 	fi
 	if [[ -z "$ifs" ]]; then
 		for k in tun_name tunnel_name tun device dev iface interface interface_name tun_dev gre_name; do
@@ -2237,6 +2281,10 @@ audit_collect() {
 	local window=${1:-$AUDIT_WINDOW}
 	local saved_silent=$AUDIT_SILENT
 	AUDIT_SILENT=1 AUDIT_QUICK=1 AUDIT_PMTU=0
+	# every run is a fresh measurement: --status --watch calls this once per
+	# refresh, and findings (points), metrics or tunnels left over from the
+	# previous one would lower the score each time (88 -> 76 -> 64)
+	FINDINGS=() M=() M_KEYS=() BH=() BH_IDS=()
 	_qz_init_glyphs
 	detect_os
 	discover_processes

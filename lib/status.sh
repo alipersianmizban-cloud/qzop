@@ -226,7 +226,7 @@ _st_xui() {
 }
 
 _st_tunnels() {
-	local id u v ifc mtu good=0 bad=0 st=OK
+	local id u v ifc mtu good=0 bad=0 left=0 st=OK
 	local -a lines=()
 	if ((${#BH_IDS[@]} == 0)); then
 		_st_row Tunnels - "no Backhaul units found" "${_ST_GD[tunnels]:-}"
@@ -241,13 +241,17 @@ _st_tunnels() {
 		[[ -n "$ifc" && -r "/sys/class/net/$ifc/mtu" ]] && mtu=$(read_first_line "/sys/class/net/$ifc/mtu")
 		case "$v" in
 		LIVE | IDLE) good=$((good + 1)) ;;
-		STALLED | FAILED | CRASH-LOOP | IDLE-BURNING) bad=$((bad + 1)) ;;
+		STALLED | FAILED | CRASH-LOOP | IDLE-BURNING)
+			# a leftover unit on a running tunnel's interface is no outage
+			if [[ -n "${BH[$id/collides]:-}" ]]; then left=$((left + 1)); else bad=$((bad + 1)); fi
+			;;
 		esac
 		lines+=("$(printf '   %-34s %-12s %-10s mtu %-5s RX %-11s TX %s' "${u:0:34}" "${v:-?}" "${ifc:--}" "${mtu:--}" \
 			"$(human_rate "${W_RX_BPS[${ifc:-_}]:-0}")" "$(human_rate "${W_TX_BPS[${ifc:-_}]:-0}")")")
 	done
+	((left)) && st=WARN
 	((bad)) && st=FAIL
-	_st_row Tunnels "$st" "$good healthy, $bad unhealthy (of ${#BH_IDS[@]})" "${_ST_GD[tunnels]:-}"
+	_st_row Tunnels "$st" "$good healthy, $bad unhealthy$( ((left)) && echo ", $left leftover") (of ${#BH_IDS[@]})" "${_ST_GD[tunnels]:-}"
 	printf '%s\n' "${lines[@]}"
 }
 
