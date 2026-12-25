@@ -559,6 +559,9 @@ socket was opened; the `log_*` counts of aborted TCP connections are lower
 bounds (the kernel limits its own messages); `dns.stale_answers` is read at most every 30
 minutes, because dnsmasq gives it only by writing to the journal.
 
+A DNS server that does not answer shows as `state.dns.cache_answers` (dnsmasq)
+or `upstream_answers`: `false`, with the latency `null`.
+
 Not in any document: tunnel tokens, and the user names of failed logins (people
 type passwords there). `--audit --compare --json` has a format of its own and is
 not part of this schema.

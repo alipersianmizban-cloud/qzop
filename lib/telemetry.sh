@@ -476,26 +476,28 @@ tm_sec_sockets() { # the UDP sockets that lose most
 }
 
 # tm_btmp FILE NOW AUDIT -> records. struct utmp has 384 bytes: tv_sec at 340,
-# the address at 348 (network byte order). Names are not even read.
+# the address at 348 (network byte order): both in the third of three lines of
+# 128 bytes. (Not one line of 384: the od of Ubuntu 26.04, uutils 0.7, breaks
+# lines whose length does not divide its 8 KiB buffer.) No name is looked at.
 tm_btmp() {
 	local size n skip mt
 	size=$(stat -c %s -- "$1" 2>/dev/null) && mt=$(stat -c %Y -- "$1" 2>/dev/null) || return 0
 	n=$((size / 384)) skip=0
 	((n > TM_BTMP_MAX)) && skip=$((n - TM_BTMP_MAX))
-	tail -c "+$((skip * 384 + 1))" -- "$1" 2>/dev/null | head -c $(((n - skip) * 384)) | od -An -v -w384 -tu4 |
+	tail -c "+$((skip * 384 + 1))" -- "$1" 2>/dev/null | head -c $(((n - skip) * 384)) | od -An -v -w128 -tu4 |
 		awk -v now="$2" -v audit="$3" -v mt="$mt" '
 		function oct(x) { return x % 256 "." int(x / 256) % 256 "." int(x / 65536) % 256 "." int(x / 16777216) }
 		function grp(x,   s) { # two 16 bit groups of an IPv6 address
 			s = (x % 256) * 256 + int(x / 256) % 256
 			return sprintf("%x:%x", s, (int(x / 65536) % 256) * 256 + int(x / 16777216))
 		}
-		$86 > 0 {
+		NR % 3 == 0 && $22 > 0 {
 			any = 1
-			if ($86 < now - 86400 || $86 > now + 60) next
-			n++; if (!first || $86 < first) first = $86
-			if (!$89 && !$90 && !$91) a = $88 ? oct($88) : "local"
-			else if (!$88 && !$89 && $90 == 4294901760) a = oct($91)
-			else a = grp($88) ":" grp($89) ":" grp($90) ":" grp($91)
+			if ($22 < now - 86400 || $22 > now + 60) next
+			n++; if (!first || $22 < first) first = $22
+			if (!$25 && !$26 && !$27) a = $24 ? oct($24) : "local"
+			else if (!$24 && !$25 && $26 == 4294901760) a = oct($27)
+			else a = grp($24) ":" grp($25) ":" grp($26) ":" grp($27)
 			if (!c[a]++) src++
 		}
 		END {
@@ -601,14 +603,23 @@ tm_sec_dns() {
 	r=$(dz_query 127.0.0.1 "$QZOP_DNS_TEST_DOMAIN" 2)
 	[[ "$r" == "0 "* ]] && r=$(dz_query 127.0.0.1 "$QZOP_DNS_TEST_DOMAIN" 2)
 	read -r k ms _ <<<"$r"
-	[[ "$k" == 0 ]] && tm_put state.dns.cache_latency_ms "$ms"
+	_tm_dns_answer cache "$k" "$ms"
 	if [[ -n "$fd" ]]; then
 		read -r k ms _ <&"$fd" || true
 		exec {fd}<&-
 		tm_put state.dns.upstream "$u"
-		[[ "$k" == 0 ]] && tm_put state.dns.upstream_latency_ms "$ms"
+		_tm_dns_answer upstream "$k" "$ms"
 	fi
 	return 0
+}
+_tm_dns_answer() { # cache|upstream RCODE|timeout MS
+	have python3 || return 0 # not asked
+	if [[ "$2" == 0 ]]; then
+		tm_put "state.dns.$1_answers" 1
+		tm_put "state.dns.$1_latency_ms" "$3"
+	else
+		tm_put "state.dns.$1_answers" 0
+	fi
 }
 _tm_dns_stale_put() { # "EPOCH LOCAL FORWARDED STALE" LOCAL-NOW FORWARDED-NOW
 	local ep l f s

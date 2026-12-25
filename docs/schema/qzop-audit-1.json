@@ -172,12 +172,14 @@
             "used_pct": {"type": ["number", "null"]}
           }},
         "dns": {"type": "object",
-          "required": ["service_active", "resolv_conf_ok", "cache_latency_ms", "upstream", "upstream_latency_ms", "answered_without_waiting_pct", "stale_pct"],
+          "required": ["service_active", "resolv_conf_ok", "cache_answers", "cache_latency_ms", "upstream", "upstream_answers", "upstream_latency_ms", "answered_without_waiting_pct", "stale_pct"],
           "properties": {
             "service_active": {"type": ["boolean", "null"]},
             "resolv_conf_ok": {"description": "the first nameserver is the local cache", "type": ["boolean", "null"]},
+            "cache_answers": {"description": "a test query to 127.0.0.1 was answered; null = not asked (no python3, --quick)", "type": ["boolean", "null"]},
             "cache_latency_ms": {"description": "a name the cache already has", "type": ["number", "null"]},
             "upstream": {"description": "the server upstream_latency_ms was measured at", "type": ["string", "null"]},
+            "upstream_answers": {"type": ["boolean", "null"]},
             "upstream_latency_ms": {"type": ["number", "null"]},
             "answered_without_waiting_pct": {"description": "from cache or stale cache, since dnsmasq started", "type": ["number", "null"]},
             "stale_pct": {"description": "the stale part of it", "type": ["number", "null"]}

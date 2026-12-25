@@ -1064,7 +1064,7 @@ PY
 	must "each with its own MSS clamp" [ "$(jd "$T/j" '[x["state"]["mss_clamp"]["active"] for x in (a, b)] + [a["state"]["mss_clamp"]["ipv4"] < b["state"]["mss_clamp"]["ipv4"]]')" == "[True, True, True]" ]
 	must "start hook on both" [ "$(jd "$T/j" '[x["config"]["start_hook"] for x in (a, b)]')" == "[True, True]" ]
 	must "their queues are in interfaces[]" [ "$(jd "$T/j" '{"backhaulqa", "backhaulqb"} <= {i["name"] for i in d["interfaces"] if i["role"] == "tunnel" and i["queues"]}')" == True ]
-	must "DNS: managed, both latencies, stale cache on" [ "$(jd "$T/j" '[d["config"]["dns"]["managed_by_qzop"], d["state"]["dns"]["cache_latency_ms"] is not None, d["state"]["dns"]["upstream_latency_ms"] is not None, d["config"]["dns"]["stale_cache_s"], d["boot_cumulative"]["dns"]["stale_answers"] is not None]')" == "[True, True, True, 3600, True]" ]
+	must "DNS: managed, both latencies, stale cache on" [ "$(jd "$T/j" '[d["config"]["dns"]["managed_by_qzop"], d["state"]["dns"]["cache_answers"] and d["state"]["dns"]["cache_latency_ms"] is not None, d["state"]["dns"]["upstream_latency_ms"] is not None, d["config"]["dns"]["stale_cache_s"], d["boot_cumulative"]["dns"]["stale_answers"] is not None]')" == "[True, True, True, 3600, True]" ]
 	must "kernel: no drift" [ "$(jd "$T/j" '[d["config"]["kernel"]["managed_by_qzop"], d["state"]["kernel"]["drifted_keys"]]')" == "[True, []]" ]
 	jrun "--audit --json" audit "$QZ" --role iran --audit --json
 	must "audit: the same tunnels" [ "$(jd "$T/j" 'sorted(t)')" == "['backhaulqa.service', 'backhaulqb.service']" ]
@@ -1086,7 +1086,7 @@ PY
 	kill -STOP "$p"
 	jrun "dnsmasq hangs" status "$QZ" --status --json
 	kill -CONT "$p"
-	must "dnsmasq hangs: the tunnels are there all the same" [ "$(jd "$T/j" '[a["class"], b["class"]] == [None, None] or len(t)')" == 2 ]
+	must "dnsmasq hangs: said so, and the tunnels are there all the same" [ "$(jd "$T/j" '[d["state"]["dns"]["cache_answers"], d["state"]["dns"]["upstream_answers"], len(t)]')" == "[False, True, 2]" ]
 
 	# (4) the guardian's file
 	was=$(both)

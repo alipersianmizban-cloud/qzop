@@ -139,8 +139,10 @@ state.conntrack.entries|int|S|
 state.conntrack.used_pct|num|S|
 state.dns.service_active|bool|S|
 state.dns.resolv_conf_ok|bool|S|the first nameserver is the local cache
+state.dns.cache_answers|bool|S|a test query to 127.0.0.1 was answered; null = not asked (no python3, --quick)
 state.dns.cache_latency_ms|num|S|a name the cache already has
 state.dns.upstream|str|S|the server upstream_latency_ms was measured at
+state.dns.upstream_answers|bool|S|
 state.dns.upstream_latency_ms|num|S|
 state.dns.answered_without_waiting_pct|num|S|from cache or stale cache, since dnsmasq started
 state.dns.stale_pct|num|S|the stale part of it

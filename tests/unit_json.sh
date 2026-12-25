@@ -310,6 +310,13 @@ dns_stubs() {
 yes_ "dns: valid" valid status "$T/doc"
 eq "dns: share, stale, latencies" "$(j "$T/doc" '[d["state"]["dns"][k] for k in ("answered_without_waiting_pct", "stale_pct", "cache_latency_ms", "upstream_latency_ms", "upstream")] + [d["boot_cumulative"]["dns"]["stale_answers"], d["boot_cumulative"]["dns"]["counted_from"]]')" \
 	"[95.0, 5.0, 0.4, 41.5, '192.0.2.1', 50, 'service_start']"
+eq "dns: both answered" "$(j "$T/doc" '[d["state"]["dns"]["cache_answers"], d["state"]["dns"]["upstream_answers"]]')" "[True, True]"
+eq "dns: a dead upstream behind a live cache" "$(
+	dns_stubs
+	dz_query() { [[ "$1" == 127.0.0.1 ]] && echo "0 0.4 192.0.2.80" || echo timeout; }
+	TM_FD=1 tm_sec_dns | js_render status >"$T/doc"
+	j "$T/doc" '[d["state"]["dns"][k] for k in ("cache_answers", "upstream_answers", "upstream_latency_ms")]'
+)" "[True, False, None]"
 eq "dns: dnsmasq was asked for its journal dump once" "$(wc -l <"$T/signals")" 1
 (
 	dns_stubs
