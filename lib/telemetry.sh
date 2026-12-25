@@ -956,6 +956,7 @@ _tm_prefetch() {
 		done
 	}
 	((AUDIT_PMTU)) || return 0
+	PRE_PMTU_END=$(($(_tm_ms) + 2600))
 	dev=$(awk '$2 == "00000000" { print $1; exit }' /proc/net/route 2>/dev/null || true)
 	_tm_rd v "/sys/class/net/${dev:-lo}/mtu"
 	for id in "${BH_IDS[@]}" 1.1.1.1; do
@@ -971,15 +972,20 @@ _tm_prefetch() {
 	return 0
 }
 
+declare -ga TM_JOBS=()
+_tm_bg() { # NAME: a section next to the others
+	tm_sec "$1" &
+	TM_JOBS+=("$!")
+}
 _tm_window() { # 0 = opens, found = the tunnels are known, 1 = closed
 	if [[ "$1" == 0 ]]; then
 		tm_sample 0
 		# none of these needs what the window measures, and the CPU time they
 		# use is taken out of its numbers (_mx_own_ticks)
-		tm_sec dns &
-		((TM_STALE)) && tm_sec dns_stale &
-		tm_sec kernel_log &
-		tm_sec logins &
+		_tm_bg dns
+		! ((TM_STALE)) || _tm_bg dns_stale
+		_tm_bg kernel_log
+		_tm_bg logins
 	elif [[ "$1" == found ]]; then
 		[[ "$TM_KIND" != audit ]] || _tm_prefetch
 	else
@@ -1003,13 +1009,13 @@ _tm_cuts() { # commands that were stopped: their fields are empty, say why
 _tm_on_section() {
 	case "$1" in
 	# what takes long gets its own shell: the next section need not wait
-	disk) tm_sec host & ;;
+	disk) _tm_bg host ;;
 	role) tm_sec role ;;
 	kernel) tm_sec kernel && tm_sec sockets ;;
-	nic) tm_sec network & ;;
+	nic) _tm_bg network ;;
 	dns) [[ "$TM_KIND" != audit ]] || tm_sec probes ;;
 	xui) tm_sec xray ;;
-	backhaul) tm_sec tunnels & ;;
+	backhaul) _tm_bg tunnels ;;
 	score)
 		_tm_cuts
 		tm_sec health
@@ -1026,7 +1032,7 @@ tm_collector() { # KIND WINDOW, in its own process group, records to TM_FD
 	# no single command may use up the time of all the others
 	QZ_RUN_MAX=3
 	QZ_RUN_FG=1 KZ_ABORT_SKIP=1 QZOP_QUIET=1 QZOP_LOG_FILE=""
-	TM_KIND=$1 TM_STALE=0
+	TM_KIND=$1 TM_STALE=0 TM_JOBS=()
 	for s in config guardian dns host role kernel network kernel_log sockets logins xray tunnels health; do tm_need "$s"; done
 	[[ "$TM_KIND" != audit ]] || tm_need probes
 	is_root || tm_err permissions not_root "process owners, sockets and the guardian's state need root"
@@ -1040,7 +1046,9 @@ tm_collector() { # KIND WINDOW, in its own process group, records to TM_FD
 		((AUDIT_QUICK)) && TM_NET=0 # "zero network traffic"
 	fi
 	audit_collect "$2"
-	wait
+	# only for the sections: a probe they gave up on (a path MTU search where
+	# large packets vanish takes 10 s and more) ends with the process group
+	wait "${TM_JOBS[@]}"
 	printf '!end\n' >&"$TM_FD"
 }
 

@@ -419,6 +419,24 @@ chmod +x "$T/bin2/systemctl" "$T/bin2/nft"
 run_doc "hung systemctl and nft" status "PATH=$T/bin2:\$PATH; has_systemd() { return 0; }; AUDIT_JSON=1"
 eq "hung systemctl and nft: named, everything else is there" "$RC $(j "$T/doc" '[sorted({e["section"] for e in d["errors"]} - {"permissions", "dns", "dns_stale"}), d["host"]["vcpus"] is not None, d["state"]["tcp"]["established"] is not None, d["health"]["score"] is not None]')" "3 [['role', 'tunnels'], True, True, True]"
 no_ "hung systemctl: nothing left running" pgrep -f 'sleep 63$'
+# large packets vanish on the way: each step of the path MTU search takes 1 s,
+# the document does not wait for its end, and several peers do not add up
+mkdir "$T/bin3"
+printf '#!/bin/sh\ncase "$*" in *" do "*) sleep 1.2 && exit 1 ;; esac\n' >"$T/bin3/ping"
+chmod +x "$T/bin3/ping"
+got=$(
+	DEFAULT_MTU=9000 PATH=$T/bin3:$PATH TM_KIND=audit AUDIT_SILENT=1 AUDIT_QUICK=1 AUDIT_PMTU=1
+	BH=() BH_IDS=(10 11 12 13)
+	for u in "${BH_IDS[@]}"; do BH["$u/cfg/peer"]=203.0.113.$u; done
+	_tm_prefetch
+	t0=$(ms)
+	section_pmtu
+	(($(ms) - t0 < 3400)) && echo "in time: ${M[nic/pmtu/203.0.113.10]} ${M[nic/pmtu/203.0.113.13]} ${M[nic/pmtu/1.1.1.1]}"
+	true
+)
+eq "five silent path MTUs: one wait" "$got" "in time: unknown unknown unknown"
+live_cmd "audit, silent path MTU" "$want" "$T/bin3:$PATH" --audit --json
+eq "silent path MTU: unknown, nothing missing" "$(j "$T/doc" '[[p["result"] for p in d["audit"]["path_mtu"] if p["target"] == "1.1.1.1"], [e for e in d["errors"] if e["section"] != "permissions"]]')" "[['unknown'], []]"
 # interrupted: the collector goes with it
 PATH=$T/bin:$PATH "$REPO/qzop" --status --json >/dev/null 2>&1 &
 p=$!

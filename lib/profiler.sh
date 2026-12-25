@@ -48,6 +48,7 @@ declare -ga XRAY_PIDS=() XUI_PIDS=() BH_PIDS=() KSOFT_PIDS=() RELAY_PIDS=()
 declare -ga BH_IDS=() TUN_IFACES=()
 # probes lib/telemetry.sh started during the window: target -> file descriptor
 declare -gA PRE_DNS=() PRE_PMTU=()
+PRE_PMTU_END=0                    # ms: nobody waits for a path MTU after that
 declare -gA BH=()                 # BH[id/field]
 EFFECTIVE_CPUS=1
 # One pass over the socket table (ss_scan_start / ss_scan_load)
@@ -1976,7 +1977,13 @@ section_nic_driver() {
 pmtu_probe() {
 	local host=$1 hi=$((DEFAULT_MTU - 28)) lo=1172 mid best=""
 	if [[ -n "${PRE_PMTU[$host]:-}" ]]; then
-		IFS= read -r -t 1.5 best <&"${PRE_PMTU[$host]}" || best=unknown
+		# all of them were started together and share one end: with 1.5 s for
+		# each, three peers that filter large packets took 4.5 s
+		mid=$((PRE_PMTU_END - ${EPOCHREALTIME/[.,]/} / 1000))
+		((mid > 20)) || mid=20
+		((mid < 3000)) || mid=3000
+		printf -v mid '%d.%03d' $((mid / 1000)) $((mid % 1000))
+		IFS= read -r -t "$mid" best <&"${PRE_PMTU[$host]}" || best=unknown
 		echo "$best"
 		return
 	fi
