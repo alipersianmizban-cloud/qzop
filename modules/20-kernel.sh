@@ -1266,6 +1266,7 @@ _kz_plan_queues() {
 
 # --- time_squeeze evidence ---------------------------------------------------
 KZ_SQ_DELTA=0.2  # squeezes/s in a window or between two samples (1 in 5 s)
+KZ_SQ_MIN=5      # and at least so many in the window: one in 3 s is a blip, not a rate
 KZ_SQ_BOOT=0.05  # squeezes/s on average since boot (about 4300 a day)
 KZ_SQ_KEEP=40    # samples kept (2 h of 3-minute guardian ticks)
 : "${QZOP_KZ_SOFTNET:=/var/lib/qzop/qzop-softnet.tsv}"
@@ -1295,10 +1296,12 @@ kz_softnet_record() {
 
 # kz_squeeze_judge WINDOW_SQUEEZES WINDOW_S "BOOT EPOCH UPTIME SQ DROPS" FILE
 #   -> "raise|ok<TAB>evidence"
+# What it raises is saved for good, so a short window needs more than a blip;
+# a lasting shortage also shows between the guardian's ticks and since boot.
 kz_squeeze_judge() {
 	local f=$4
 	[[ -r "$f" ]] || f=/dev/null
-	awk -v wsq="$1" -v win="$2" -v now="$3" -v lim="$KZ_SQ_DELTA" -v blim="$KZ_SQ_BOOT" '
+	awk -v wsq="$1" -v win="$2" -v now="$3" -v lim="$KZ_SQ_DELTA" -v blim="$KZ_SQ_BOOT" -v min="$KZ_SQ_MIN" '
 		BEGIN { split(now, n, " "); have = 0; peak = 0 }
 		function step(e, q,   r) {
 			if (have && e - pe >= 60 && q >= pq) { r = (q - pq) / (e - pe); if (r > peak) peak = r }
@@ -1309,7 +1312,7 @@ kz_squeeze_judge() {
 			step(n[2] + 0, n[4] + 0)
 			w = (win > 0 ? wsq / win : 0)
 			b = (n[3] > 0 ? n[4] / n[3] : 0)
-			s = (w >= lim || peak >= lim || (b >= blim && n[3] >= 600)) ? "raise" : "ok"
+			s = ((w >= lim && wsq >= min) || peak >= lim || (b >= blim && n[3] >= 600)) ? "raise" : "ok"
 			printf "%s\t%d squeeze(s) in %d s, busiest recent stretch %.2f/s, %d since boot (%.3f/s)\n", s, wsq, win, peak, n[4], b
 		}' "$f"
 }

@@ -1269,6 +1269,7 @@ _bt_restart_one() { # ID
 _bt_ask_idle() { # ID -> rc 0 = disable
 	local ans=""
 	printf '\n%s is IDLE-BURNING: %s\n' "${BH[$1/unit]}" "${BT_IDLE_WHY[$1]}" >/dev/tty
+	qz_drop_typed </dev/tty
 	read -r -p "Disable it now (systemctl disable --now)? [y/N] " ans </dev/tty || return 1
 	[[ "$ans" =~ ^([yY]|[yY][eE][sS])$ ]]
 }

@@ -276,7 +276,9 @@ printf 'net.core.netdev_budget = 600\nnet.core.netdev_budget_usecs=8000\n# net.c
 eq "saved value" "$(_kz_saved net.core.netdev_budget)" 600
 eq "commented out is not saved" "$(_kz_saved net.core.x)" ""
 eq "judge: nothing" "$(kz_squeeze_judge 0 3 "b 100000 90000 10 0" /none | cut -f1)" ok
-eq "judge: window" "$(kz_squeeze_judge 2 3 "b 100000 90000 10 0" /none | cut -f1)" raise
+eq "judge: window" "$(kz_squeeze_judge 5 3 "b 100000 90000 10 0" /none | cut -f1)" raise
+eq "judge: one or a few squeezes in a short window are a blip" "$(for n in 1 2 4; do kz_squeeze_judge "$n" 3 "b 100000 90000 10 0" /none | cut -f1; done | tr '\n' ' ')" "ok ok ok "
+eq "judge: the same count over a long window is still no rate" "$(kz_squeeze_judge 5 60 "b 100000 90000 10 0" /none | cut -f1)" ok
 eq "judge: since boot" "$(kz_squeeze_judge 0 3 "b 100000 90000 9000 0" /none | cut -f1)" raise
 eq "judge: since boot, but it only just booted" "$(kz_squeeze_judge 0 3 "b 100000 300 100 0" /none | cut -f1)" ok
 printf 'b 90000 80000 100 0\nb 90180 80180 400 0\nb 90360 80360 401 0\n' >"$T/sq"

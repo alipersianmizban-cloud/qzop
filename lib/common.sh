@@ -778,6 +778,18 @@ qz_svc_enabled() {
 # ---------------------------------------------------------------------------
 # Interaction
 # ---------------------------------------------------------------------------
+# qz_drop_typed: forget what was typed on the terminal (stdin) so far. Keys hit
+# while qzop was waiting or measuring are no answer to a question nobody had
+# seen yet: an early "y" would turn the real one into "yy" (= no), an early
+# "y" + Enter would agree to changes not shown yet. "read -n" takes the
+# terminal out of line mode, so that a line without its Enter goes as well.
+qz_drop_typed() {
+	local _typed
+	[[ -t 0 ]] || return 0
+	while IFS= read -r -s -d '' -n 1024 -t 0.05 _typed; do :; done
+	return 0
+}
+
 # qz_confirm "Question?" -> 0 on yes. Honours QZOP_ASSUME_YES=1 (--yes).
 qz_confirm() {
 	local q=$1 ans=""
@@ -786,6 +798,7 @@ qz_confirm() {
 		log_warn "non-interactive session: refusing to continue without --yes"
 		return 1
 	fi
+	qz_drop_typed
 	read -r -p "$q [y/N] " ans || return 1
 	[[ "$ans" =~ ^([yY]|[yY][eE][sS])$ ]]
 }

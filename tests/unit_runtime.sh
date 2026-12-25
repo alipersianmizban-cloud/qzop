@@ -351,6 +351,58 @@ else
 	printf 'SKIP --status tty tests (needs root and script(1))\n'
 fi
 
+# --- v2.1.0: keys typed while waiting for the lock are not the answer ----------
+# A real terminal: another run holds the lock, EARLY is typed during the wait,
+# LATE once the question is on the screen.
+cat >"$T/ask.sh" <<'EOF'
+set -euo pipefail
+source "$REPO/lib/common.sh"
+QZOP_LOCK_FILE=$1
+exec 9<>"$1"
+flock 9
+echo "$$" >"$1"
+(exec sleep 2) &
+exec 9>&-
+qz_lock_acquire
+qz_confirm "Go?" && echo "=> yes" || echo "=> no"
+EOF
+cat >"$T/ask.py" <<'EOF'
+import os, pty, select, sys, time
+script, lock, early, late = sys.argv[1:5]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp("bash", ["bash", script, lock])
+out, sent, end = b"", 0, time.time() + 30
+while time.time() < end:
+    if select.select([fd], [], [], 0.1)[0]:
+        try:
+            data = os.read(fd, 4096)
+        except OSError:
+            break
+        if not data:
+            break
+        out += data
+    if sent == 0 and b"waiting up to" in out:
+        os.write(fd, early.encode())
+        sent = 1
+    elif sent == 1 and b"[y/N]" in out:
+        time.sleep(0.3)
+        os.write(fd, late.encode())
+        sent = 2
+os.waitpid(pid, 0)
+print("%d%s" % (sent, "yes" if b"=> yes" in out else "no" if b"=> no" in out else "?"))
+EOF
+if have python3 && have flock; then
+	ask() { REPO=$REPO QZOP_ASSUME_YES=0 timeout 40 python3 -I "$T/ask.py" "$T/ask.sh" "$T/ask.lock" "$1" "$2" 2>&1; }
+	eq "prompt after a lock wait: y" "$(ask '' $'y\n')" 2yes
+	eq "prompt after a lock wait: an early y is not added to the answer" "$(ask y $'y\n')" 2yes
+	eq "prompt after a lock wait: an early Enter is not a no" "$(ask $'\n\n' $'y\n')" 2yes
+	eq "prompt after a lock wait: an early y + Enter is not a yes" "$(ask $'y\n' $'n\n')" 2no
+	eq "prompt after a lock wait: just Enter is still no" "$(ask '' $'\n')" 2no
+else
+	printf 'SKIP prompt tests (need python3 and flock)\n'
+fi
+
 # --- v1.0.5: the audit starts from zero every time ---------------------------
 if [[ $EUID -eq 0 ]]; then
 	ac=$(
