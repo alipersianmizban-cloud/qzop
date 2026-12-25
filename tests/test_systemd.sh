@@ -833,8 +833,9 @@ t_fq() {
 	must "explicit mq root: fq on the kernel's queues, an admin's sfq stays" \
 		[ "$(nfq qztmq)/$(tc qdisc show dev qztmq | grep -c '^qdisc sfq ')" == 3/1 ]
 	tc qdisc del dev qztmq root
-	attach >"$T/out" 2>&1 || bad "ra_fq_attach, kernel's own root: rc $?"
-	must "the kernel's own mq root: fq on all 4 queues" [ "$(nfq qztmq)" == 4 ]
+	# a veth has no mq root of the kernel's (noqueue): a fresh one, as before
+	tc qdisc replace dev qztmq root handle 1: mq
+	must "a fresh mq root: fq on all 4 queues" [ "$(nfq qztmq)" == 4 ]
 	"$QZ" --guardian-tick --only kernel >"$T/out" 2>&1 || true
 	must "guardian: and flow_limit $lim on them" [ "$(fqs qztmq flow_limit)" == "$lim" ]
 
