@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 #
-# Regression tests on a real systemd (v1.0.5, v1.1.0), for throw-away VMs only: it
+# Regression tests on a real systemd (v1.0.5 to v1.2.0), for throw-away VMs only: it
 # installs/purges dnsmasq, creates fake Backhaul units and a fake x-ui.
 #
 #   tests/test_systemd.sh [dnsboot] [xui] [tunnels] [outage]
-#                          [drift] [lock] [bootfix]          (default: all)
+#                          [drift] [lock] [bootfix] [fq] [logs] [stale] [nicring]
+#                          (default: all)
 #
 #   dnsboot  dnsmasq's start job waits for network-online.target (CLY927522:
 #            systemd-networkd-wait-online timed out after 120.17 s): a first
@@ -20,6 +21,16 @@
 #   bootfix  opt-in dnsmasq boot unit; /etc/hosts append / cloud-init skip
 #   outage   dead upstreams do not make the guardian restart dnsmasq or open
 #            the breaker; a wrong drop-in is caught before the restart
+#   fq       flow_limit on a real sch_fq (multi-queue NIC): evidence, all queues,
+#            guardian fast path, start hook, verify, rollback, a snapshot of
+#            v1.1.0; opt-ins stay off; saved targets and reserved ports survive
+#            an overwrite; two tunnels with RPS on one of them
+#   logs     size caps for btmp/syslog/kern.log by the hourly unit; the
+#            distribution's files and sshd unchanged
+#   stale    use-stale-cache on an Iran relay, counted as answered at once
+#   nicring  the ring change comes back by its timer after the session is
+#            killed, stays after --confirm, and is undone on a failure
+# shellcheck disable=SC2016  # small bash -c scripts expand their own variables
 set -euo pipefail
 
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -78,6 +89,8 @@ cleanup() {
 	[[ -z "$OLDHOST" ]] || hostname "$OLDHOST"
 	ip link del qzt0 2>/dev/null || true
 	ip link del qztmq 2>/dev/null || true
+	ip link del qztring 2>/dev/null || true
+	systemctl stop qzop-nicring-revert.timer 2>/dev/null || true
 	ip netns del qztpeer 2>/dev/null || true
 	for u in $holes; do ip route del blackhole "$u" 2>/dev/null || true; done
 	systemctl daemon-reload || true
@@ -707,7 +720,298 @@ t_bootfix() {
 	drop_unit qzop-test-slow
 }
 
-(($#)) || set -- dnsboot xui tunnels outage drift lock bootfix
+# ---------------------------------------------------------------------------
+fqs() { # IFACE KEY -> the values of KEY on all its fq queues, one line
+	tc qdisc show dev "$1" | grep '^qdisc fq ' | sort | sed -n "s/.* $2 \([^ ]*\).*/\1/p" | sed 's/p$//' | sort -u | tr '\n' ' ' | sed 's/ $//'
+}
+nfq() { tc qdisc show dev "$1" | grep -c '^qdisc fq ' || true; }
+wait_fq() { # IFACE LIMIT SECONDS
+	local _
+	for _ in $(seq $(($3 * 4))); do
+		[[ "$(fqs "$1" flow_limit)" == "$2" ]] && return 0
+		sleep 0.25
+	done
+	return 1
+}
+plimit() { tc -s qdisc show dev "$1" | grep -oE 'flows_plimit [0-9]+' | awk '{ n += $2 } END { print n + 0 }'; }
+optins() { # the values only an opt-in may change
+	echo "$(live net.core.rmem_default)/$(live net.ipv4.tcp_max_orphans)/$(live net.ipv4.tcp_mem)/$(cat /sys/class/net/backhaulq[ab]/queues/rx-*/rps_cpus | tr '\n' ' ')"
+}
+
+t_fq() {
+	local was opt lim n id p dev
+	export QZOP_FQ_NICS=qztmq
+	mkdir -p /etc/qzop
+	echo 'QZOP_FQ_NICS=qztmq' >>/etc/qzop/qzop.conf # the hook has no environment of ours
+	tuned_pair
+	was=$(both)
+	modprobe sch_fq
+	# a multi-queue NIC with a peer that swallows everything
+	ip netns add qztpeer
+	ip link add qztmq numtxqueues 4 numrxqueues 4 type veth peer name qztmp numtxqueues 4 numrxqueues 4
+	ip link set qztmp netns qztpeer
+	ip addr add 10.99.0.1/24 dev qztmq
+	ip link set qztmq up
+	ip -n qztpeer addr add 10.99.0.2/24 dev qztmp
+	ip -n qztpeer link set qztmp up
+	ip netns exec qztpeer sysctl -q net.ipv4.icmp_ratelimit=0 || true
+	tc qdisc replace dev qztmq root handle 1: mq
+	for n in 1 2 3 4; do tc qdisc replace dev qztmq parent "1:$n" fq; done
+	must "fq: a NIC with 4 fq queues, flow_limit 100" [ "$(nfq qztmq)/$(fqs qztmq flow_limit)" == 4/100 ]
+	tc qdisc replace dev qztmq parent 1:2 fq quantum 5000
+
+	# (1) no drops: nothing about fq; the opt-ins stay what they were
+	opt=$(optins)
+	"$QZ" --tune-kernel --yes >"$T/out" 2>&1 || bad "tune-kernel: rc $?"
+	must "no evidence: flow_limit stays 100" [ "$(fqs qztmq flow_limit)" == 100 ]
+	must "no evidence: nothing saved" hasnt '^# qzop-fq:' "$SAVED"
+	must "opt-ins are off by default (UDP buffer, orphans, tcp_mem, RPS on TUN)" [ "$(optins)" == "$opt" ]
+	"$QZ" --tune-kernel --rps-tun backhaulqa --udp-rcvbuf --max-orphans --dry-run >"$T/out" 2>&1 || bad "opt-ins without evidence: rc $?"
+	must "opt-ins without evidence are refused" [ "$(grep -cE 'rps-tun .*refused|udp-rcvbuf refused|max-orphans refused' "$T/out")" -ge 2 ]
+	must "opt-ins refused: nothing changed" [ "$(optins)" == "$opt" ]
+
+	# (2) one flow is full
+	python3 "$HERE/fixtures/flood.py" 10.99.0.2 60 &
+	p=$!
+	sleep 2
+	n=$(plimit qztmq)
+	must "flood: flows_plimit rises ($n)" [ "$n" -gt 0 ]
+	"$QZ" --tune-kernel --yes >"$T/out" 2>&1 || bad "tune-kernel under load: rc $?"
+	kill "$p" 2>/dev/null || true
+	wait "$p" 2>/dev/null || true
+	lim=$(sed -n 's/^# qzop-fq:.*qztmq=\([0-9]*\).*/\1/p' "$SAVED")
+	must "flow_limit raised to ${lim:-?} (256 to 2048) and saved" [ "$((${lim:-0} >= 256 && ${lim:-0} <= 2048))" == 1 ]
+	must "all 4 queues have it" [ "$(nfq qztmq)/$(fqs qztmq flow_limit)" == "4/$lim" ]
+	must "the total limit stays 10000 packets" [ "$(fqs qztmq limit)" == 10000 ]
+	must "another parameter of a queue survives (quantum 5000)" grep -q 'quantum 5000' <<<"$(tc qdisc show dev qztmq parent 1:2)"
+	must "TUN interfaces get no fq" [ "$(nfq backhaulqa)$(nfq backhaulqb)" == 00 ]
+	must "neither tunnel restarted" [ "$(both)" == "$was" ]
+	id=$("$QZ" --list-backups 2>/dev/null | grep -oE '[0-9]{8}-[0-9]{6}[^ ]*' | sort | tail -n1)
+	"$QZ" --tune-kernel --verify >"$T/out" 2>&1 || bad "verify: rc $?"
+	must "verify: names the flow_limit" grep -qE "fq flow_limit qztmq .*$lim" "$T/out"
+	n=$(tc qdisc show dev qztmq | sort | md5sum)
+	"$QZ" --tune-kernel --yes >"$T/out" 2>&1 || bad "quiet re-run: rc $?"
+	must "quiet re-run: kept, queues not rebuilt" [ "$(tc qdisc show dev qztmq | sort | md5sum)" == "$n" ]
+
+	# (3) somebody puts plain fq back
+	tc qdisc replace dev qztmq parent 1:1 fq flow_limit 100
+	must "verify sees plain fq" bash -c '! "$QZ" --tune-kernel --verify >/dev/null 2>&1'
+	n=$(snaps)
+	"$QZ" --guardian-tick --only kernel >"$T/out" 2>&1 || true
+	must "guardian fast path: flow_limit $lim again" [ "$(fqs qztmq flow_limit)" == "$lim" ]
+	must "guardian fast path: no snapshot, no full transaction" [ "$(snaps)" == "$n" ]
+	"$QZ" --guardian-tick --only kernel >"$T/out" 2>&1 || true
+	must "guardian: a second pass leaves $lim alone" [ "$(fqs qztmq flow_limit)" == "$lim" ]
+	tc qdisc replace dev qztmq parent 1:3 fq flow_limit 100
+	systemctl restart backhaulqa.service
+	must "start hook: flow_limit back after a tunnel start" wait_fq qztmq "$lim" 25
+	up backhaulqa 1320 || bad "tunnel A back"
+
+	# (4) saved targets and other people's reserved ports survive an overwrite
+	n=$(saved net.core.rmem_max)
+	echo 1111-1112 >/proc/sys/net/ipv4/ip_local_reserved_ports
+	overwrite
+	"$QZ" --guardian-tick --only kernel >"$T/out" 2>&1 || true
+	must "drift repaired" clean
+	must "a third party's reserved ports are still there" grep -q '1111-1112' /proc/sys/net/ipv4/ip_local_reserved_ports
+	overwrite
+	"$QZ" --tune-kernel --yes >"$T/out" 2>&1 || bad "tune-kernel over a drift: rc $?"
+	must "a re-run during a drift keeps the saved rmem_max ($n), not 268435456" [ "$(saved net.core.rmem_max)/$(live net.core.rmem_max)" == "$n/$n" ]
+
+	# (5) RPS on one tunnel's TUN: only there (the evidence gate is unit-tested)
+	printf 'backhaulqa.service\tbackhaulqa\t2\n' >/etc/qzop/99-qzop-rpstun.tsv
+	was=$(one backhaulqb)
+	systemctl restart backhaulqa.service
+	up backhaulqa 1320 || bad "tunnel A back"
+	for n in $(seq 40); do
+		[[ "$(cat /sys/class/net/backhaulqa/queues/rx-0/rps_cpus)" =~ ^0*2$ ]] && break
+		sleep 0.25
+	done
+	must "rps-tun: set on A by its hook" grep -qE '^0*2$' /sys/class/net/backhaulqa/queues/rx-0/rps_cpus
+	must "rps-tun: B's interface untouched" bash -c '! cat /sys/class/net/backhaulqb/queues/rx-*/rps_cpus | grep -q "[1-9a-f]"'
+	must "rps-tun: B not restarted" [ "$(one backhaulqb)" == "$was" ]
+	"$QZ" --tune-kernel --no-rps-tun backhaulqa --yes >"$T/out" 2>&1 || bad "--no-rps-tun: rc $?"
+	must "--no-rps-tun: off again" bash -c '! cat /sys/class/net/backhaulqa/queues/rx-*/rps_cpus | grep -q "[1-9a-f]"'
+
+	# (6) rollback, then the same with a snapshot in v1.1.0's format
+	was=$(both)
+	"$QZ" --rollback "$id" --yes >"$T/out" 2>&1 || bad "rollback to $id: rc $?"
+	must "rollback: flow_limit 100 on all queues" [ "$(nfq qztmq)/$(fqs qztmq flow_limit)" == 4/100 ]
+	must "rollback: neither tunnel restarted" [ "$(both)" == "$was" ]
+	python3 "$HERE/fixtures/flood.py" 10.99.0.2 60 &
+	p=$!
+	sleep 2
+	"$QZ" --tune-kernel --yes >"$T/out" 2>&1 || bad "tune-kernel again: rc $?"
+	kill "$p" 2>/dev/null || true
+	wait "$p" 2>/dev/null || true
+	must "raised again" [ "$(fqs qztmq flow_limit)" -ge 256 ]
+	id=$("$QZ" --list-backups 2>/dev/null | grep -oE '[0-9]{8}-[0-9]{6}[^ ]*' | sort | tail -n1)
+	rm -f "/var/backups/qzop/$id/state/netparam.tsv"
+	sed -i '/netparam\.tsv/d' "/var/backups/qzop/$id/SHA256SUMS"
+	"$QZ" --rollback "$id" --yes >"$T/out" 2>&1 || bad "rollback to a v1.1.0 snapshot: rc $?"
+	must "a v1.1.0 snapshot: rolled back, flow_limit 100" [ "$(fqs qztmq flow_limit)" == 100 ]
+
+	# (7) the machine's own NIC, whose queues the kernel made ("mq 0:")
+	dev=$(ip -4 route show default | awk '{ for (n = 1; n < NF; n++) if ($n == "dev") { print $(n + 1); exit } }')
+	if [[ "$(find "/sys/class/net/$dev/queues" -name 'tx-*' | wc -l)" -gt 1 ]]; then
+		n=$(live net.core.default_qdisc)
+		sysctl -q -w net.core.default_qdisc=fq
+		tc qdisc del dev "$dev" root 2>/dev/null || true
+		must "$dev: the kernel's own mq, handle 0:" grep -q '^qdisc mq 0: root' <<<"$(tc qdisc show dev "$dev")"
+		QZOP_HOME=$(cd "$HERE/.." && pwd) bash -c 'for f in common metrics reassert; do source "$QZOP_HOME/lib/$f.sh"; done; ra_fq_set "$1" 512' _ "$dev" || bad "ra_fq_set $dev"
+		must "$dev: flow_limit 512 on all $(nfq "$dev") queues after the rebuild" [ "$(fqs "$dev" flow_limit)/$(nfq "$dev")" == "512/$(find "/sys/class/net/$dev/queues" -name 'tx-*' | wc -l)" ]
+		must "$dev: the network still works" bash -c 'for i in 1 2 3 4 5; do getent ahostsv4 github.com >/dev/null && exit 0; sleep 2; done; exit 1'
+		sysctl -q -w net.core.default_qdisc="$n"
+	else
+		echo "SKIP mq rebuild: $dev has one queue"
+	fi
+	sed -i '/^QZOP_FQ_NICS=/d' /etc/qzop/qzop.conf
+	unset QZOP_FQ_NICS
+}
+
+fill_btmp() { # RECORDS (384 bytes each)
+	python3 -I - "$1" <<'PY'
+import struct, sys, time
+r = struct.Struct("=hxxi32s4s32s256shhiii16s20x").pack(6, 1, b"ssh:notty", b"", b"root", b"203.0.113.7", 0, 0, 0, int(time.time()), 0, b"")
+with open("/var/log/btmp", "ab") as f:
+    f.write(r * int(sys.argv[1]))
+PY
+}
+size() { stat -c %s "$1"; }
+
+t_logs() {
+	local sums ssh u=$U/qzop-logrotate.service
+	DEBIAN_FRONTEND=noninteractive apt-get install -y -qq logrotate rsyslog >/dev/null 2>&1 || true
+	systemctl start rsyslog
+	[[ -e /var/log/btmp ]] || install -m 0660 -o root -g utmp /dev/null /var/log/btmp
+	sums=$(cat /etc/logrotate.conf /etc/logrotate.d/* | sha256sum)
+	ssh=$(sha256sum /etc/ssh/sshd_config 2>/dev/null; systemctl show -p MainPID,ActiveEnterTimestampMonotonic ssh.service)
+	"$QZ" --guardian --yes >"$T/out" 2>&1 || bad "guardian: rc $?"
+	# the unit an older qzop left behind
+	sed -i 's#^ExecStart=.*#ExecStart=/usr/sbin/logrotate -s /var/lib/qzop/logrotate.status /etc/logrotate.d/qzop#; /syslog\.logrotate/d; s/=|/=/' "$u"
+	systemctl daemon-reload
+	fill_btmp 60000 # 22 MiB
+	"$QZ" --tune-disk --yes --no-swap --no-apt-clean >"$T/out" 2>&1 || bad "tune-disk: rc $?"
+	must "btmp: the plan names the source" grep -q '203.0.113.7 [0-9]*%' "$T/out"
+	must "caps written outside /etc/logrotate.d" [ -f /etc/qzop/99-qzop-syslog.logrotate ]
+	must "btmp over its cap: rotated at once" [ "$(size /var/log/btmp)" -lt 1048576 ]
+	must "btmp: mode and group as the distribution wants" [ "$(stat -c '%a %U:%G' /var/log/btmp)" == "660 root:utmp" ]
+	must "the older hourly unit reads the caps now" grep -q '99-qzop-syslog.logrotate' "$u"
+	# between two runs of the distribution's own rotation
+	fill_btmp 60000
+	head -c 56000000 /dev/zero | tr '\0' 'x' | fold -w 200 >>/var/log/syslog
+	systemctl start qzop-logrotate.service || bad "qzop-logrotate.service failed"
+	must "hourly unit: btmp rotated" [ "$(size /var/log/btmp)" -lt 1048576 ]
+	must "hourly unit: syslog rotated ($(size /var/log/syslog) bytes)" [ "$(size /var/log/syslog)" -lt 10000000 ]
+	logger qzop-test-after-rotation
+	sleep 2
+	must "rsyslog writes to the new syslog" grep -q qzop-test-after-rotation /var/log/syslog
+	must "the distribution's logrotate files are unchanged" [ "$(find /etc/logrotate.d -type f ! -name qzop -print0 | sort -z | xargs -0 cat /etc/logrotate.conf | sha256sum)" == "$sums" ]
+	must "sshd: neither its config nor its process touched" [ "$(sha256sum /etc/ssh/sshd_config 2>/dev/null; systemctl show -p MainPID,ActiveEnterTimestampMonotonic ssh.service)" == "$ssh" ]
+	must "the distribution's own run accepts all files" logrotate -d /etc/logrotate.conf
+	"$QZ" --tune-disk --verify >"$T/out" 2>&1 || bad "disk verify: rc $?"
+	must "verify: caps checked every hour" grep -qE 'checked every hour .*qzop-logrotate.timer' "$T/out"
+	rm -f /var/log/btmp # 26.04 may do without it
+	systemctl start qzop-logrotate.service
+	must "no btmp: the hourly unit is fine with it" bash -c '! systemctl is-failed --quiet qzop-logrotate.service'
+	install -m 0660 -o root -g utmp /dev/null /var/log/btmp
+	"$QZ" --rollback --yes >"$T/out" 2>&1 || bad "rollback: rc $?"
+	must "rollback: caps file gone" [ ! -e /etc/qzop/99-qzop-syslog.logrotate ]
+	must "rollback: the hourly unit as it was" hasnt syslog.logrotate "$u"
+	must "no failed qzop unit" bash -c '! systemctl --failed --no-legend | grep -q qzop'
+}
+
+t_stale() {
+	local d ver
+	"$QZ" --role iran --tune-dns --yes >"$T/out" 2>&1 || bad "tune-dns: rc $?"
+	ver=$(dnsmasq --version | sed -n '1s/.*version \([0-9.]*\).*/\1/p')
+	must "Iran relay: use-stale-cache=3600 (dnsmasq $ver)" grep -qx 'use-stale-cache=3600' "$CONF"
+	for d in github.com api.github.com; do dig +short "$d" @127.0.0.1 >/dev/null || true; done
+	sleep 66 # past their TTL (60 s, also min-cache-ttl)
+	for d in github.com api.github.com; do
+		must "$d: an expired name is answered at once" bash -c '[ "$(dig +noall +stats "$1" @127.0.0.1 | sed -n "s/.*Query time: \([0-9]*\).*/\1/p")" -le 5 ]' _ "$d"
+	done
+	"$QZ" --role iran --tune-dns --verify >"$T/out" 2>&1 || bad "verify: rc $?"
+	must "verify: stale answers counted" grep -qE 'stale cache .*3600 s .*[1-9][0-9]* answered from it' "$T/out"
+	must "verify: answered without waiting" grep -qE 'answered without waiting .*%.*stale [0-9.]+%' "$T/out"
+	"$QZ" --status >"$T/out" 2>&1 || true
+	must "--status: answered without waiting" grep -qE 'answered without waiting [0-9.]+%' "$T/out"
+	"$QZ" --role kharej --tune-dns --yes >"$T/out" 2>&1 || bad "tune-dns kharej: rc $?"
+	must "a kharej exit gets no stale cache" hasnt '^use-stale-cache' "$CONF"
+}
+
+rings() { cut -d' ' -f1,2 "$L/et/qztring.ring"; }
+wait_rings() { # "RX TX" SECONDS
+	local _
+	for _ in $(seq "$2"); do
+		[[ "$(rings)" == "$1" ]] && return 0
+		sleep 1
+	done
+	return 1
+}
+t_nicring() {
+	local p r
+	mkdir -p "$L/et"
+	cp "$HERE/fixtures/fake_ethtool.sh" "$L/ethtool"
+	export PATH=$L:$PATH
+	ip netns add qztpeer
+	ip link add qztring type veth peer name qztrp
+	ip link set qztrp netns qztpeer
+	ip addr add 10.97.0.1/24 dev qztring
+	ip link set qztring up
+	ip -n qztpeer addr add 10.97.0.2/24 dev qztrp
+	ip -n qztpeer link set qztrp up
+	ip route add 10.96.0.0/16 via 10.97.0.2 dev qztring
+	echo "1024 512 4096 4096" >"$L/et/qztring.ring"
+	printf 'pkts rx OOB: 5\nrx buf alloc fail: 0\nring full: 0\n' >"$L/et/qztring.stats"
+	"$QZ" --nic-ring --dev qztring --yes >"$T/out" 2>&1 || bad "nic-ring, no evidence: rc $?"
+	must "no evidence: rings untouched" [ "$(rings)" == "1024 512" ]
+	(
+		n=5
+		while sleep 0.2; do
+			n=$((n + 50))
+			printf 'pkts rx OOB: %s\nrx buf alloc fail: 0\nring full: 0\n' "$n" >"$L/et/qztring.stats.new"
+			mv "$L/et/qztring.stats.new" "$L/et/qztring.stats"
+		done
+	) &
+	p=$!
+	# (1) the session dies right after the change: its whole cgroup is killed
+	systemd-run --quiet --wait --collect --unit=qzop-test-ssh -p KillMode=control-group -E PATH="$PATH" -E NO_COLOR=1 \
+		-p StandardOutput="truncate:$T/out" -p StandardError="append:$T/out" \
+		"$(readlink -f "$QZ")" --nic-ring --dev qztring --revert-after 60 --yes || bad "nic-ring: failed"
+	must "RX doubled, TX untouched" [ "$(rings)" == "2048 512" ]
+	must "the timer is armed" systemctl is-active --quiet qzop-nicring-revert.timer
+	must "nothing in /etc yet" [ ! -e /etc/udev/rules.d/99-qzop-nicring.rules ]
+	must "session gone: the old rings come back by themselves" wait_rings "1024 512" 75
+	sleep 3
+	must "... and the route over the NIC is there" grep -q 'via 10.97.0.2' <<<"$(ip route show 10.96.0.0/16)"
+	must "... nothing is left waiting" [ ! -e /run/qzop-nicring.state ]
+	must "... --confirm is too late now" bash -c '! "$QZ" --nic-ring --confirm >/dev/null 2>&1'
+
+	# (2) kept
+	"$QZ" --nic-ring --dev qztring --revert-after 60 --yes >"$T/out" 2>&1 || bad "nic-ring: rc $?"
+	"$QZ" --nic-ring --confirm >"$T/out" 2>&1 || bad "confirm: rc $?"
+	must "confirmed: timer stopped" inactive qzop-nicring-revert.timer
+	r=/etc/udev/rules.d/99-qzop-nicring.rules
+	must "confirmed: set again when the NIC appears" grep -q 'ACTION=="add".*-G $name rx 2048 tx 512' "$r"
+	if udevadm verify --help >/dev/null 2>&1; then must "confirmed: udev accepts the rule" udevadm verify --no-style "$r"; fi
+	sleep 62
+	must "confirmed: still there after the timer's time" [ "$(rings)" == "2048 512" ]
+	"$QZ" --nic-ring --verify >"$T/out" 2>&1 || bad "verify: rc $?"
+	"$QZ" --nic-ring --revert >"$T/out" 2>&1 || bad "revert: rc $?"
+	must "--revert: old rings, rule gone" [ "$(rings)$(ls "$r" 2>/dev/null)" == "1024 512" ]
+
+	# (3) the driver finds no memory
+	echo 1 >"$L/et/fail-g"
+	"$QZ" --nic-ring --dev qztring --yes >"$T/out" 2>&1 && bad "a failed change must not be reported as done"
+	must "driver failure: the old rings at once" [ "$(rings)" == "1024 512" ]
+	must "driver failure: timer stopped, nothing left" bash -c '! systemctl is-active --quiet qzop-nicring-revert.timer && [ ! -e /run/qzop-nicring.state ]'
+	kill "$p" 2>/dev/null || true
+	wait "$p" 2>/dev/null || true
+	must "no failed qzop unit" bash -c '! systemctl --failed --no-legend | grep -q qzop'
+}
+
+(($#)) || set -- dnsboot xui tunnels outage drift lock bootfix fq logs stale nicring
 for t in "$@"; do
 	printf '== %s\n' "$t"
 	"t_$t"

@@ -311,6 +311,10 @@ bk_netparam_state() {
 		done
 		if [[ -e "$d/device" ]]; then
 			r=$(bk_ring_now "$i")
+			# rings nobody has confirmed yet (qzop --nic-ring) are not a
+			# state to come back to
+			n=$(sed -nE "s/^# qzop-ring: dev=$i .*before_tx=([0-9]+) before=([0-9]+).*/\2 \1/p" /run/qzop-nicring.state 2>/dev/null || true)
+			[[ -n "$n" ]] && r=$n
 			[[ -n "$r" ]] && printf 'ring\t%s\trx\t%s\nring\t%s\ttx\t%s\n' "$i" "${r%% *}" "$i" "${r##* }"
 		fi
 	done

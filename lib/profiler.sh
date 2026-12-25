@@ -1362,6 +1362,17 @@ section_sockets() {
 		finding kernel 2 WARN "Orphaned sockets $orphan >50% of tcp_max_orphans ($omax)" "Kernel will start resetting connections - Phase 2" "2"
 	fi
 	rpt_kv "tw / orphan limits" "tcp_max_tw_buckets $twmax, tcp_max_orphans $omax" "$st"
+	# TCPAbortOnMemory counts two unrelated things; only the kernel log says
+	# which one it was
+	if declare -F _kz_abort_log >/dev/null; then
+		local ab_orphan ab_mem
+		read -r ab_orphan ab_mem <<<"$(_kz_abort_log)" || true
+		m_set sockets/abort_orphans_log "${ab_orphan:-0}"
+		m_set sockets/abort_tcp_mem_log "${ab_mem:-0}"
+		st=OK
+		((${ab_orphan:-0} + ${ab_mem:-0} > 0)) && st=INFO
+		rpt_kv "TCP aborts in kernel log" "too many orphaned sockets x${ab_orphan:-0} (limit $omax), tcp_mem exhausted x${ab_mem:-0} (this boot; rate-limited lines)" "$st"
+	fi
 	st=OK
 	if is_uint "$pressure" && ((pressure > 0 && sk_mem > pressure)); then
 		st=CRIT
@@ -1615,6 +1626,16 @@ section_nic_driver() {
 				st=INFO
 			fi
 			rpt_kv "RX ring (cur/max)" "${cur_rx:-?} / ${max_rx:-?}" "$st"
+		fi
+		if [[ "$drv" == vmxnet3 ]] && declare -F _kz_nic_now >/dev/null; then
+			local r_oob r_af r_full
+			read -r r_oob r_af r_full <<<"$(_kz_nic_now "$nic")" || true
+			m_set nic/rx_oob "${r_oob:-0}"
+			m_set nic/rx_alloc_fail "${r_af:-0}"
+			m_set nic/tx_ring_full "${r_full:-0}"
+			st=OK
+			((${r_oob:-0} + ${r_af:-0} + ${r_full:-0} > 0)) && st=INFO
+			rpt_kv "vmxnet3 since boot" "no RX buffer ${r_oob:-0}, RX allocation failed ${r_af:-0}, TX ring full ${r_full:-0} (opt-in: qzop --nic-ring --dry-run)" "$st"
 		fi
 		offl=$(run_to 5 ethtool -k "$nic" 2>/dev/null |
 			awk -F': ' '/^(generic-receive-offload|generic-segmentation-offload|tcp-segmentation-offload|rx-checksumming|tx-checksumming):/ {

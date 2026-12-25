@@ -114,6 +114,8 @@ ${C_BOLD}USAGE${C_RESET}
                                 one qzop-guardian pass (what the timer runs)
   qzop --guardian-unfreeze KEY|all
                                 reset a circuit breaker (keys: qzop --status)
+  qzop --nic-ring --confirm | --revert
+                                keep / undo a ring change (undone by a timer unless kept)
   qzop --doctor                 check dependencies and environment
   qzop --version | --help
 
@@ -306,6 +308,7 @@ main() {
 	--backup) backup_main "${rest[@]}" ;;
 	--list-backups | --backups | --list) backup_list ;;
 	--rollback) rollback_main "${rest[@]}" ;;
+	--nic-ring) nicring_main "${rest[@]}" ;;
 	--doctor) doctor ;;
 	--update | --self-update) update_main "${rest[@]}" ;;
 	--version | -V) printf 'qzop %s (phase %s)\n' "$QZOP_VERSION" "$QZOP_PHASE" ;;

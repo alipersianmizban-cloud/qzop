@@ -46,6 +46,8 @@ jobs:
         run: sudo tests/unit_runtime.sh
       - name: drift tests (re-assert engine, guardian fast path, snapshot pools, sticky evidence keys, /etc/hosts, opt-in units)
         run: tests/unit_drift.sh
+      - name: packet path tests (fq flow_limit, snapshot formats, opt-in gates, NIC rings; fake tc and ethtool)
+        run: sudo apt-get install -y -qq shellcheck >/dev/null && sudo tests/unit_net.sh
       - name: self-updater tests (staging, corrupt archives, revert) + real GitHub download
         run: sudo env QZOP_TEST_NETWORK=1 QZOP_TEST_REF=${{ github.sha }} tests/test_update.sh
 
@@ -91,18 +93,20 @@ jobs:
   # Backhaul tunnels next to leftover units, dead upstreams. v1.1.0: the
   # start hook with two tunnels and a crash loop, fast path, udev rename,
   # uninstall (drift); opt-in ReadOnlyPaths= (lock); opt-in dnsmasq boot unit
-  # and /etc/hosts (bootfix)
+  # and /etc/hosts (bootfix). v1.2.0: flow_limit on a real sch_fq with two
+  # tunnels (fq), size caps for system logs (logs), use-stale-cache (stale),
+  # the ring change that undoes itself (nicring)
   regression-systemd:
     needs: lint
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-26.04]
-        part: [dnsboot, xui, tunnels, outage, drift, lock, bootfix]
+        part: [dnsboot, xui, tunnels, outage, drift, lock, bootfix, fq, logs, stale, nicring]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq nftables
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq nftables bind9-dnsutils
       - run: sudo tests/test_systemd.sh ${{ matrix.part }}
       - name: guardian trail (on failure)
         if: failure()
