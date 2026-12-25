@@ -76,9 +76,9 @@ sudo qzop --converge               # do it (--yes: do not ask)
 
 | Step | What it brings |
 |---|---|
-| `hosts` | one `127.0.1.1 <hostname>` line, only if the name does not resolve |
 | `kernel` | sysctl, conntrack, `fq`, `txqueuelen`, open-file limits (`--tune-kernel`) |
 | `dns` | the dnsmasq cache; `use-stale-cache` on Iran relays only (`--tune-dns`) |
+| `hosts` | one `127.0.1.1 <hostname>` line, only if the name does not resolve once the cache is in place |
 | `tunnels` | start hook, open-file limit and MSS clamp of each `backhaul*` unit |
 | `disk` | journald cap, log rotation, log size caps, a 1 GiB swapfile if RAM ≤ 2 GiB, there is no swap and ≥ 4 GiB are free |
 | `guardian` | the qzop-guardian and hourly logrotate timers |

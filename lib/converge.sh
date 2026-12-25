@@ -33,8 +33,12 @@ _QZOP_CONVERGE_LOADED=1
 
 # STEP (as shown and as in QZOP_CONVERGE_SKIP), in this order: the kernel file
 # exists before the hook that reads it, DNS before what logs through it, and
-# the guardian that watches all of it comes last.
-CV_STEPS=(hosts kernel dns tunnels disk guardian)
+# the guardian that watches all of it comes last. "hosts" follows DNS because
+# systemd-resolved answers for the machine's own name: with the dnsmasq cache
+# in its place, only /etc/hosts does.
+CV_STEPS=(kernel dns hosts tunnels disk guardian)
+# planned once more right before their turn, after what the others changed
+CV_REPLAN=" hosts disk guardian "
 declare -gA CV_MODULE=([kernel]=kernel [dns]=dns [tunnels]=backhaul [disk]=disk [guardian]=guardian)
 : "${QZOP_CONVERGE_SKIP:=}"
 : "${QZOP_CONVERGE_STATE:=/var/lib/qzop/converge.env}"
@@ -189,6 +193,8 @@ _cv_plan_hosts() {
 		_cv_row hosts "/etc/hosts" todo "127.0.1.1 $(_dz_hosts_names "$CV_HOST")"
 	elif [[ -n "$DZ_HOSTS_NOTE" ]]; then
 		_cv_row hosts "/etc/hosts" skipped "$DZ_HOSTS_NOTE"
+	elif ((CV_NEED[dns])); then
+		_cv_row hosts "/etc/hosts" ok "$(_dz_hostname) resolves (checked again after the dns step)"
 	else
 		_cv_row hosts "/etc/hosts" ok "$(_dz_hostname) resolves"
 	fi
@@ -609,9 +615,7 @@ converge_main() {
 	local -a run=()
 	for step in "${CV_STEPS[@]}"; do
 		[[ -z "${CV_SKIP[$step]:-}" ]] || continue
-		# these two are planned again after the steps before them (a DNS cache
-		# that was just installed logs somewhere, a new logrotate, ...)
-		((CV_NEED[$step])) || [[ "$step" == disk || "$step" == guardian ]] || continue
+		((CV_NEED[$step])) || [[ "$CV_REPLAN" == *" $step "* ]] || continue
 		_cv_step_scope "$step" >"$CV_TMP/$step.scope" || die "$step: could not list what it changes: nothing was changed"
 		run+=("$step")
 	done
@@ -633,7 +637,8 @@ converge_main() {
 
 	# --- step by step ----------------------------------------------------------
 	for step in "${run[@]}"; do
-		if ((any)) && [[ "$step" == disk || "$step" == guardian ]]; then
+		if ((any)) && [[ "$CV_REPLAN" == *" $step "* ]]; then
+			CV_NEED[dns]=0 # done or undone by now
 			QZ_MOD_MODE="dry-run"
 			_cv_plan "$step"
 		fi

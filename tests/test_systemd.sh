@@ -1189,8 +1189,9 @@ own_hostname() {
 	cp -- /etc/hosts "$T/hosts"
 	OLDHOST=$(uname -n)
 	hostname qzoptest-converge
+	# not nss-myhostname either; systemd-resolved still answers for it, until
+	# the dns step takes its place: the case of most new servers
 	! getent ahosts qzoptest-converge >/dev/null || sed -i.qzt 's/^\(hosts:.*\)\bmyhostname\b/\1/' /etc/nsswitch.conf
-	must "the hostname resolves nowhere" bash -c '! getent ahosts qzoptest-converge >/dev/null'
 }
 converge_host() { # two auto_tuning tunnels, an rtun backup tunnel, x-ui, sshd on 2005
 	own_hostname

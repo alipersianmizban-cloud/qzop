@@ -150,6 +150,7 @@ gd_ssh_rescue() { :; }
 _cv_tunnel_pids() { :; }
 bk_collect_roots() { :; }
 _dz_plan_hosts() { [[ -s "$H/hosts.qzop" ]] || { DZ_HOSTS=myhost DZ_ACTIONS_L=("append 127.0.1.1 myhost"); }; }
+H0=$(declare -f _dz_plan_hosts)
 _dz_apply_hosts() { echo hosts >>"$T/order" && echo "127.0.1.1 $DZ_HOSTS" >"$H/hosts.qzop"; }
 _dz_host_resolves() { grep -q "$1" "$H/hosts.qzop" 2>/dev/null; }
 _dz_hosts_names() { echo "$1"; }
@@ -197,7 +198,7 @@ eq "dry run: nothing written, no snapshot, no record" "$(state)$(snaps)$([[ -e "
 eq "dry run: says what would change" "$(res kernel)/$(res guardian)" "would change/would change"
 cv -- --yes
 eq "converge: rc 0" "$RC" 0
-eq "converge: order" "$(xargs <"$T/order")" "hosts kernel dns backhaul disk guardian"
+eq "converge: order" "$(xargs <"$T/order")" "kernel dns hosts backhaul disk guardian"
 eq "converge: one snapshot" "$(snaps)" 1
 eq "converge: all converged" "$(res hosts) $(res kernel) $(res tunnels) $(res guardian)" "converged converged converged converged"
 yes_ "converge: names the undo command" grep -q "qzop --rollback $(snap_id)" "$T/out"
@@ -242,6 +243,17 @@ snap=$(snap_id)
 (qz_subshell_init; QZOP_ASSUME_YES=1 rollback_main "$snap") >"$T/out" 2>&1 || bad=1
 eq "manual rollback: undoes every step at once" "${bad:-0} $(ls "$H")" "0 other"
 
+# the name resolves until the dns step replaces systemd-resolved
+reset
+_dz_plan_hosts() { [[ -s "$H/hosts.qzop" || ! -e "$H/dns.qzop" ]] || DZ_HOSTS=myhost DZ_ACTIONS_L=("append 127.0.1.1 myhost"); }
+cv -- --dry-run
+yes_ "hosts: the preview says it is checked again" grep -q 'myhost resolves (checked again after the dns step)' "$T/out"
+cv -- --yes
+eq "hosts: added in the same run, after dns" "$RC $(res hosts) $(xargs <"$T/order")" "0 converged kernel dns hosts backhaul disk guardian"
+cv -- --yes
+eq "hosts: so the second run has nothing to do" "$RC $(grep -c 'nothing to do' "$T/out")" "0 1"
+eval "$H0"
+
 # sshd gone after a step: that step is undone
 reset
 kernel_apply() { echo apply >"$H/kernel.qzop"; : >"$T/ssh"; }
@@ -255,7 +267,7 @@ reset
 _rm=$(declare -f rollback_main)
 rollback_main() { return 1; }
 cv QZOP_TEST_FAIL_STEP=kernel -- --yes
-eq "not undone: rc 1, later steps not run" "$RC $(res dns) $(xargs <"$T/order")" "1 skipped hosts kernel"
+eq "not undone: rc 1, later steps not run" "$RC $(res dns) $(xargs <"$T/order")" "1 skipped kernel"
 eval "$_rm"
 
 # a planner that fails: a row, nothing half done, the others go on
