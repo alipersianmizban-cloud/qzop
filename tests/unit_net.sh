@@ -355,7 +355,11 @@ no_ "... and not in the rendered file" grep -q '^net.core.netdev_budget_usecs' "
 # --- (b) at boot, conntrack's udev rule sets conntrack's keys only -----------------------------------------
 yes_ "conntrack udev rule: -r nf_conntrack" grep -q 'q -e -r nf_conntrack -p ' "$REPO/modules/20-kernel.sh"
 if [[ "$(sysctl --version 2>/dev/null)" == *procps* ]]; then
-	printf 'net.core.somaxconn = 1\n-net.netfilter.nf_conntrack_max = 5\nnet.netfilter.nf_conntrack_buckets = 6\n' >"$T/s.conf"
+	# -N changes what sysctl prints, not what it does: this really writes, so
+	# the file holds nothing but the values that are live already
+	for f in net/core/somaxconn net/netfilter/nf_conntrack_max; do
+		[[ -r "/proc/sys/$f" ]] && printf -- '-%s = %s\n' "${f//\//.}" "$(cat "/proc/sys/$f")"
+	done >"$T/s.conf"
 	eq "what that sysctl call selects" "$(sysctl -N -e -r nf_conntrack -p "$T/s.conf" 2>/dev/null | grep -c somaxconn)" 0
 fi
 
