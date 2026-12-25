@@ -265,6 +265,8 @@ _cv_rows_tunnels() {
 			d=$(printf '%s\n' "${BT_ACTIONS_L[@]}" | grep -m1 -F "$u: " || true)
 			if [[ "$d" == *": start hook in"* ]]; then
 				d="start hook"
+			elif [[ "${BT_NOFILE_BEFORE[$u]:-}" == "$BT_NOFILE" ]]; then
+				d="drop-in (start hook, open files $BT_NOFILE)"
 			else
 				d="open files ${BT_NOFILE_BEFORE[$u]:-?} -> $BT_NOFILE"
 				if ra_hook_wanted; then d+=", start hook"; fi
@@ -673,7 +675,7 @@ converge_main() {
 	fi
 	if ((failed)); then
 		_cv_record failed "$snap"
-		log_error "converged in part: $failed step(s) failed and changed nothing in the end, the rest is in place and verified"
+		log_error "converged in part: $failed step(s) failed and left nothing behind, the rest is in place and verified"
 		return 4
 	fi
 	_cv_record ok "$snap"

@@ -98,6 +98,7 @@ cleanup() {
 	rm -f -- /etc/cloud/cloud.cfg.d/99-qzop-test.cfg
 	[[ ! -s "$T/hosts" ]] || cat "$T/hosts" >/etc/hosts
 	[[ -z "$OLDHOST" ]] || hostname "$OLDHOST"
+	[[ ! -e /etc/nsswitch.conf.qzt ]] || mv -f /etc/nsswitch.conf.qzt /etc/nsswitch.conf
 	ip link del qzt0 2>/dev/null || true
 	ip link del qztmq 2>/dev/null || true
 	ip link del qztring 2>/dev/null || true
@@ -1182,7 +1183,17 @@ host_fp() { # fingerprint of all a converge could touch: any write, reload or re
 content_fp() { qz_files | grep -v converge.env | sort -u | xargs sha256sum; }
 xui_set() { python3 -c 'import sqlite3; print(sqlite3.connect("file:/etc/x-ui/x-ui.db?mode=ro", uri=True, timeout=20).execute("select key, value from settings order by key").fetchall())'; }
 ssh_2005() { ss -Hltnp 'sport = :2005' | grep -q sshd; }
+# a name nothing but /etc/hosts knows: the runner's own resolves through its
+# cloud's DNS on some days, and the hosts step came and went with that
+own_hostname() {
+	cp -- /etc/hosts "$T/hosts"
+	OLDHOST=$(uname -n)
+	hostname qzoptest-converge
+	! getent ahosts qzoptest-converge >/dev/null || sed -i.qzt 's/^\(hosts:.*\)\bmyhostname\b/\1/' /etc/nsswitch.conf
+	must "the hostname resolves nowhere" bash -c '! getent ahosts qzoptest-converge >/dev/null'
+}
 converge_host() { # two auto_tuning tunnels, an rtun backup tunnel, x-ui, sshd on 2005
+	own_hostname
 	tuned_pair
 	printf '[Unit]\nDescription=qzop test rtun\n[Service]\nExecStart=/bin/sleep infinity\n[Install]\nWantedBy=multi-user.target\n' >"$U/rtunqa.service"
 	systemctl daemon-reload
@@ -1235,6 +1246,7 @@ t_converge() {
 	# (1) a new server: one command
 	"$REPO/install.sh" --local "$REPO" >"$T/out" 2>&1 || bad "fresh install: rc $?"
 	must "install: the host is set up" grep -q 'this host is set up' "$T/out"
+	must "install: the hostname resolves" grep -q '^127.0.1.1 qzoptest-converge ' /etc/hosts
 	must "install: one snapshot" [ "$(snaps)" -eq 1 ]
 	must "install: DNS cache answers, resolv.conf uses it" dns_on
 	must "install: guardian timer runs" systemctl is-active --quiet qzop-guardian.timer
@@ -1290,7 +1302,8 @@ t_converge() {
 		rc=0
 		QZOP_TEST_FAIL_STEP=$n "$BIN" --converge --yes >"$T/out" 2>&1 || rc=$?
 		must "only $n fails: rc 4" [ "$rc" -eq 4 ]
-		must "only $n fails: only $n is left to do" [ "$("$BIN" --converge --dry-run 2>/dev/null | sed -n 's/^  \[\([a-z]*\)\]$/\1/p' | xargs)" == "$n" ]
+		"$BIN" --converge --dry-run >"$T/out" 2>&1 || bad "dry run after $n: rc $?"
+		must "only $n fails: only $n is left to do" [ "$(sed -n 's/^  \[\([a-z]*\)\]$/\1/p' "$T/out" | xargs)" == "$n" ]
 		"$BIN" --converge --yes >"$T/out" 2>&1 || bad "repair after $n: rc $?"
 		must "after $n: repaired and verified" verified
 		must "after $n: nothing restarted, x-ui.db, opt-ins, sshd as before" same
@@ -1347,6 +1360,7 @@ t_upgrade() {
 		cp "$T/out" "$T/out.$tag"
 		must "$tag: saved kernel values kept" [ "$(saved net.core.rmem_max)/$(live net.core.rmem_max) $(saved net.netfilter.nf_conntrack_max)/$(saved net.ipv4.tcp_mem)" == "12582912/12582912 $keep" ]
 		must "$tag: upstreams kept" [ "$(grep '^server=' "$CONF")" == "$up_" ]
+		must "$tag: the hostname resolves" grep -q '^127.0.1.1 qzoptest-converge ' /etc/hosts
 		must "$tag: start hooks, clamp, guardian" bash -c 'for u in backhaulqa backhaulqb; do [[ "$(systemctl show -p ExecStartPost --value $u)" == *qzop-reassert* ]] || exit 1; done; systemctl is-active --quiet qzop-guardian.timer'
 		must "$tag: both tunnels clamped" clamped
 		must "$tag: tunnels, rtun and x-ui not restarted, x-ui.db settings and sshd as before" \
