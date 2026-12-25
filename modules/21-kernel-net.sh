@@ -275,6 +275,11 @@ _kz_optin_saved() { # NAME -> the value from before, rc 1 = not opted in
 _kz_net_meta() { # the metadata lines of 99-qzop-net.conf (none when unused)
 	local k out=""
 	while IFS= read -r k; do [[ -n "$k" ]] && out+=" $k=${KZ_FQ_T[$k]}"; done < <(printf '%s\n' "${!KZ_FQ_T[@]}" | LC_ALL=C sort)
+	if ((KZ_KEEP)); then # a NIC that is not there right now keeps its value
+		for k in $(_kz_saved_meta fq); do
+			[[ -n "${KZ_FQ_T[${k%%=*}]:-}" || -n "${KZ_FQ_RESET[${k%%=*}]:-}" ]] || iface_exists "${k%%=*}" || out+=" $k"
+		done
+	fi
 	[[ -z "$out" ]] || printf '# qzop-fq:%s\n' "$out"
 	out=""
 	while IFS= read -r k; do [[ -n "$k" ]] && out+=" $k=${KZ_OPTIN[$k]}"; done < <(printf '%s\n' "${!KZ_OPTIN[@]}" | LC_ALL=C sort)
@@ -322,7 +327,7 @@ _kz_plan_fq() {
 		t=$(kz_fq_target "$pps" "$KZ_TIER")
 		if [[ -n "$saved" ]]; then
 			# what is saved stays; more only while drops go on right now
-			if ((d <= 0 || t <= saved)); then
+			if ((KZ_KEEP || d <= 0 || t <= saved)); then
 				t=$saved
 				why="kept from an earlier run ($why)"
 			fi
@@ -666,7 +671,7 @@ _kz_v_rpstun() {
 		elif [[ " $(ra_own_ifaces "$u" | tr '\n' ' ') " != *" $i "* ]]; then
 			_kz_vrow "rps-tun $i" "${KZ_RPST_BEFORE["$u|$i"]:--}" "$live" hook SKIP "not held by ${u%.service} now: not ours to set"
 		else
-			_kz_vrow "rps-tun $i" "${KZ_RPST_BEFORE["$u|$i"]:--}" "$live" hook FAIL "target $m (${u%.service})"
+			_kz_vrow "rps-tun $i" "${KZ_RPST_BEFORE["$u|$i"]:--}" "$live" hook "$( ((QZ_CONVERGE)) && echo WARN || echo FAIL)" "target $m (${u%.service})"
 		fi
 	done <"$f"
 	return 0

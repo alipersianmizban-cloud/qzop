@@ -47,7 +47,7 @@ export QZOP_HOME=$REPO NO_COLOR=1
 export QZOP_KZ_ROOT=$R QZOP_RA_ROOT=$R QZOP_DZ_ROOT=$R QZOP_DK_ROOT=$R
 export QZOP_BACKUP_ROOT=$T/backups QZOP_LOG_DIR=$T/log QZOP_LOCK_FILE=$T/lock QZOP_KSTATE_LOCK=$T/klock
 export QZOP_GD_STATE_DIR=$T/state QZOP_STATUS_FILE=$T/run/status.json QZOP_STALE_FILE=$T/run/stale.tsv QZOP_BTMP=$T/btmp
-for f in common metrics reassert profiler backup compare modules apply json telemetry status; do
+for f in common metrics reassert profiler backup compare modules apply converge json telemetry status; do
 	# shellcheck source=/dev/null
 	source "$REPO/lib/$f.sh"
 done
@@ -92,6 +92,11 @@ eq "numbers" "$(j "$T/doc" '[d["state"]["cpu"], d["host"]["vcpus"], d["state"]["
 r 'complete\tyes\nstate.dns.service_active\t0\nhost.role\tpotato\nstate.guardian.timer_active\tmaybe\nhost.role_confidence\thigh\n'
 eq "booleans and enums" "$(j "$T/doc" '[d["complete"], d["state"]["dns"]["service_active"], d["host"]["role"], d["state"]["guardian"]["timer_active"], d["host"]["role_confidence"]]')" \
 	"[True, False, None, None, 'high']"
+r 'converge.result\tfailed\nconverge.failed_steps.0\tdns\nconverge.at_unix\t5\n'
+eq "converge record" "$(j "$T/doc" '[d["converge"][k] for k in ("result", "current", "failed_steps", "skipped_steps", "at_unix", "snapshot")]')" \
+	"['failed', False, ['dns'], [], 5, None]"
+r ''
+eq "no converge yet" "$(j "$T/doc" 'd["converge"]["result"]')" never
 r 'no.such.field\t1\ngarbage\n\t\n'
 yes_ "unknown records are ignored" valid status "$T/doc"
 

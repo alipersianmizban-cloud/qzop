@@ -5,7 +5,8 @@
 # ---------------------------------------------------------------------------
 # Atomic, zero-downtime self-update:
 #
-#   qzop --update [--ref REF] [--from FILE.tar.gz] [--force] [--check] [--revert]
+#   qzop --update [--ref REF] [--from FILE.tar.gz] [--dry-run] [--code-only]
+#                 [--force] [--check] [--revert]
 #
 #   1. download REF (default: QZOP_UPDATE_REF, else the installed ref, else
 #      main) as a tarball into a staging dir NEXT TO the install (same fs)
@@ -19,6 +20,12 @@
 #      <prefix>.prev for `qzop --update --revert`
 #   5. re-link the qzop command, run the installed `qzop --version`, and roll
 #      the swap back automatically if that fails
+#   6. start the NEW version's `qzop --converge --yes`, which is handed the
+#      lock this process holds (no guardian tick in between). Also when the
+#      code is current already. --code-only leaves it out.
+#
+# Exit codes: 0 done, 4 the new code is installed but a converge step failed
+# and was undone, 1 anything else.
 #
 # Never touched: /var/backups/qzop (snapshots), /etc/qzop (config),
 # /var/log/qzop, and <prefix>/local/ (operator add-ons, carried over).
@@ -54,9 +61,17 @@ qzop --update [options]      atomic self-update from GitHub (${QZOP_REPO})
 
   --ref REF        branch, tag or commit (default: QZOP_UPDATE_REF, the installed ref, or main)
   --from FILE      install from a local .tar.gz (offline / air-gapped servers)
+  --dry-run        download and check it, show what it would change on this host,
+                   install nothing
+  --code-only      only replace qzop itself; do not run its --converge afterwards
+                   (also --no-converge)
   --check          only report whether an update is available (rc 10 = available)
   --force          reinstall even if the commit is unchanged
-  --revert         swap back to the previous install (<prefix>.prev)
+  --revert         swap back to the previous install (<prefix>.prev), code only
+
+After the swap the new version brings the host to its defaults (qzop --converge:
+one snapshot, only what is missing or outdated, never a tunnel restart). A host
+that has it all is not touched. rc 4 = updated, but a step failed and was undone.
 
 Environment: QZOP_REPO, QZOP_UPDATE_BASE_URL (mirror), GITHUB_TOKEN (private
 repos / rate limits), QZOP_PREFIX (install dir), QZOP_BIN_LINK.
@@ -225,13 +240,33 @@ _qz_up_revert() {
 	tm_guardian_forget
 }
 
+# The host's settings, by the qzop in TREE, which gets the lock held here.
+_qz_up_converge() { # TREE [converge options...]
+	local tree=$1 rc=0
+	shift
+	if [[ ! -f "$tree/lib/converge.sh" ]]; then
+		log_info "this version has no --converge (it came with 2.1): the host's settings are left as they are"
+		return 0
+	fi
+	# no exec: this process still has a staging directory to clean up
+	env QZOP_LOCK_INHERIT="$(qz_lock_handle)" ${QZOP_ROLE:+QZOP_ROLE="$QZOP_ROLE"} \
+		bash "$tree/qzop" --converge "$@" || rc=$?
+	return "$rc"
+}
+
+_qz_up_pin_note() { # REF GIVEN
+	[[ "$1" =~ ^[0-9a-f]{7,40}$ && "$2" == 0 ]] || return 0
+	log_warn "this host is pinned to commit ${1:0:12}: a plain --update never moves it. Follow the releases with: qzop --update --ref main"
+}
+
 update_main() {
-	local ref="" from="" force=0 check=0 revert=0
+	local ref="" from="" force=0 check=0 revert=0 dry=0 converge=1 given=0
+	local -a cvargs=(--yes)
 	while (($#)); do
 		case "$1" in
 		--ref)
 			shift
-			ref=${1:-}
+			ref=${1:-} given=1
 			[[ "$ref" =~ ^[A-Za-z0-9._/-]+$ && "$ref" != *..* ]] || die "--ref: invalid ref '${ref}'" 2
 			;;
 		--from)
@@ -240,6 +275,9 @@ update_main() {
 			[[ -f "$from" ]] || die "--from: no such file '$from'" 2
 			;;
 		--force) force=1 ;;
+		--dry-run | --plan) dry=1 cvargs=(--dry-run) ;;
+		--code-only | --no-converge) converge=0 ;;
+		--yes | -y) : ;; # nothing is asked here
 		--check) check=1 ;;
 		--revert) revert=1 ;;
 		-h | --help)
@@ -263,11 +301,13 @@ update_main() {
 	ref=${ref:-${QZOP_UPDATE_REF:-${cur_ref:-main}}}
 
 	((check)) || require_root "--update"
-	((check)) || qz_enable_file_log
+	((check || dry)) || qz_enable_file_log
 	((check)) || qz_lock_acquire
 
 	if ((revert)); then
+		((!dry)) || die "--dry-run does not go with --revert" 2
 		_qz_up_revert "$prefix"
+		log_info "only qzop itself went back; to undo what --converge set up as well: qzop --rollback (see qzop --list-backups)"
 		return 0
 	fi
 
@@ -282,6 +322,7 @@ update_main() {
 		printf 'available : %s  commit %s\n' "$ref" "$remote"
 		if [[ "$remote" == "$cur_commit" ]]; then
 			log_ok "up to date"
+			_qz_up_pin_note "$ref" "$given"
 			return 0
 		fi
 		log_info "update available: qzop --update --ref $ref"
@@ -318,6 +359,9 @@ update_main() {
 	new_commit=$(_qz_up_tar_commit "$tarball")
 	if [[ -n "$cur_commit" && "$new_commit" == "$cur_commit" ]] && ((!force)); then
 		log_ok "already up to date: qzop $cur_ver, ${ref} @ ${cur_commit:0:12} (use --force to reinstall)"
+		_qz_up_pin_note "$ref" "$given"
+		((converge)) || return 0
+		_qz_up_converge "$prefix" "${cvargs[@]}" || return $?
 		return 0
 	fi
 	mkdir -p -- "$_QZ_UP_STAGE/src"
@@ -328,8 +372,18 @@ update_main() {
 	local new_ver
 	new_ver=$(_qz_up_validate_tree "$_QZ_UP_STAGE/src") ||
 		die "validation failed: installed qzop $cur_ver untouched"
+	new_ver=${new_ver##*$'\n'} # the lines before it are the checks'
 	new_ver=${new_ver#qzop }
 	new_ver=${new_ver%% *}
+
+	if ((dry)); then
+		printf '\n  %-8s qzop %-8s ref %-24s commit %s\n' "now" "$cur_ver" "${cur_ref:-?}" "${cur_commit:-unknown}"
+		printf '  %-8s qzop %-8s ref %-24s commit %s\n\n' "would be" "$new_ver" "$ref" "${new_commit:-unknown}"
+		local drc=0
+		if ((converge)); then _qz_up_converge "$_QZ_UP_STAGE/src" --dry-run || drc=$?; fi
+		log_info "dry run: qzop $cur_ver is still installed. Do it with: qzop --update --ref $ref"
+		return "$drc"
+	fi
 
 	# ---- build the complete new tree, then swap ----------------------------
 	local new="$_QZ_UP_STAGE/tree"
@@ -347,7 +401,7 @@ update_main() {
 	fi
 
 	# ---- post-install check, automatic revert on failure ---------------------
-	local out
+	local out rc=0
 	if ! out=$(NO_COLOR=1 run_to 20 "$prefix/qzop" --version 2>&1) || [[ "$out" != qzop\ * ]]; then
 		log_error "installed qzop does not start ($out): reverting"
 		_qz_up_revert "$prefix"
@@ -358,5 +412,17 @@ update_main() {
 	printf '  %-8s qzop %-8s ref %-24s commit %s\n\n' "new" "$new_ver" "$ref" "${new_commit:-unknown}"
 	log_ok "updated $prefix (previous install kept at $prefix.prev; undo: qzop --update --revert)"
 	log_info "snapshots in $QZOP_BACKUP_ROOT and config in /etc/qzop were not touched"
-	return 0
+	_qz_up_pin_note "$ref" 0
+	if ((!converge)); then
+		log_info "--code-only: the host's settings are as before (qzop --converge --dry-run shows what this version would add)"
+		return 0
+	fi
+	_qz_up_converge "$prefix" "${cvargs[@]}" && return 0
+	rc=$?
+	if ((rc == 4)); then
+		log_warn "qzop $new_ver is installed; a converge step failed and was undone (see the table). Try again: qzop --converge"
+	else
+		log_error "qzop $new_ver is installed, but its --converge ended with rc $rc: run qzop --converge --dry-run"
+	fi
+	return "$rc"
 }

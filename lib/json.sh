@@ -26,7 +26,7 @@
 [[ -n "${_QZOP_JSON_LOADED:-}" ]] && return 0
 _QZOP_JSON_LOADED=1
 
-JS_SCHEMA_VERSION="1.0"
+JS_SCHEMA_VERSION="1.1"
 : "${JS_MAX_BYTES:=65536}"
 
 # PATH | TYPE | SCOPE | DESCRIPTION
@@ -40,6 +40,8 @@ js_fields() {
 schema|str!|S|qzop.status or qzop.audit
 schema_version|str!|S|1.x only adds fields; a breaking change makes it 2.0
 qzop_version|str!|S|
+qzop_commit|str!|S|the installed commit (40 hex digits), unknown for a manual copy
+qzop_ref|str!|S|the branch, tag or commit it was installed from
 generated_at|str!|S|when the measurement window ended, UTC (RFC 3339)
 generated_at_unix|int!|S|the same as Unix time: now minus this is the age of the data
 source|enum!:live,guardian|S|live = measured for this call; guardian = written by the timer to /run/qzop/status.json
@@ -52,6 +54,14 @@ errors[].section|str!|S|
 errors[].code|enum!:deadline,failed,not_root|S|
 errors[].detail|str|S|
 truncated|str:20|S|lists that were cut to keep the document small, e.g. interfaces[].queues
+converge.result|enum!:never,ok,failed|S|the last qzop --converge (also run by install.sh and --update); failed = a step was undone
+converge.current|bool!|S|true = result is ok and it was the installed version that ran it
+converge.version|str|S|
+converge.commit|str|S|the qzop commit that ran it
+converge.at_unix|int|S|when it last changed something, or first found nothing to do
+converge.failed_steps|str:8|S|
+converge.skipped_steps|str:8|S|left out by QZOP_CONVERGE_SKIP or --skip
+converge.snapshot|str|S|undo with qzop --rollback ID; null = nothing had to be changed
 host.hostname|str|S|
 host.boot_id|str|S|changes at every boot: compare counters only between documents with the same boot_id
 host.uptime_s|int|S|

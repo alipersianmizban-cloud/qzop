@@ -13,7 +13,6 @@
 set -euo pipefail
 
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-PH=$(sed -n 's/^QZOP_PHASE="\(.*\)"$/\1/p' "$REPO/lib/common.sh") # "(phase N)" in --version
 T=$(mktemp -d /tmp/qzop-update-test.XXXXXX)
 trap 'rm -rf -- "$T"' EXIT
 pass=0
@@ -31,6 +30,9 @@ command -v git >/dev/null || bad "git is required for building test archives"
 
 export QZOP_LOCK_FILE=$T/qzop.lock QZOP_LOG_DIR=$T/log QZOP_BACKUP_ROOT=$T/backups
 export QZOP_BIN_LINK=$T/bin/qzop QZOP_CONFIG=/dev/null NO_COLOR=1
+# --update and the installer converge the host they run on: here with every
+# step left out, so the machine that runs this test keeps its settings
+export QZOP_CONVERGE_SKIP=hosts,kernel,dns,tunnels,disk,guardian QZOP_CONVERGE_STATE=$T/converge.env
 unset QZOP_PREFIX QZOP_UPDATE_REF
 PREFIX=$T/opt/qzop
 QZ=$PREFIX/qzop
@@ -90,7 +92,7 @@ mk_archive badrun mut_badrun >/dev/null
 
 # 1. good update
 out=$("$QZ" --update --from "$T/v2.tar.gz" 2>&1) || bad "update v2 failed: $out"
-[[ "$("$QZ" --version)" == "qzop 0.2.0-test2 (phase $PH)" ]] && ok "update: new version installed"
+[[ "$("$QZ" --version)" == "qzop 0.2.0-test2 (commit $sha2, ref "* ]] && ok "update: new version installed, --version has the full commit"
 grep -q "^commit=$sha2$" "$PREFIX/INSTALL_INFO" && ok "update: commit read from the git-archive pax header"
 [[ "$(cat "$PREFIX/local/marker")" == keep ]] && ok "update: <prefix>/local preserved"
 [[ "$(cat "$QZOP_BACKUP_ROOT/marker")" == snap ]] && ok "update: snapshot dir untouched"
@@ -118,7 +120,7 @@ intact() {
 	"$@" >"$T/out" 2>&1 || rc=$?
 	((rc != 0)) || bad "$what: expected failure, got rc=0 ($(tail -n2 "$T/out"))"
 	[[ "$(fp)" == "$fp0" ]] || bad "$what: install changed!"
-	[[ "$("$QZ" --version)" == "qzop 0.2.0-test2 (phase $PH)" ]] || bad "$what: version changed"
+	[[ "$("$QZ" --version)" == "qzop 0.2.0-test2 (commit $sha2, "* ]] || bad "$what: version changed"
 	compgen -G "$T/opt/.qzop-update.*" >/dev/null && bad "$what: staging left behind"
 	ok "$what -> refused, install intact ($(grep -m1 -E 'ERROR' "$T/out" | cut -c7-80))"
 }
@@ -147,9 +149,9 @@ intact "invalid ref" "$QZ" --update --ref '../../etc'
 "$QZ" --update --from "$T/v3.tar.gz" >/dev/null 2>&1 || bad "update v3 failed"
 grep -q "^commit=$sha3$" "$PREFIX/INSTALL_INFO" || bad "v3 commit"
 "$QZ" --update --revert >/dev/null 2>&1 || bad "revert failed"
-[[ "$("$QZ" --version)" == "qzop 0.2.0-test2 (phase $PH)" ]] && ok "revert: previous version is live"
+[[ "$("$QZ" --version)" == "qzop 0.2.0-test2 (commit $sha2, "* ]] && ok "revert: previous version is live"
 "$QZ" --update --revert >/dev/null 2>&1 || bad "second revert failed"
-[[ "$("$QZ" --version)" == "qzop 0.2.0-test3 (phase $PH)" ]] && ok "revert: revert of the revert"
+[[ "$("$QZ" --version)" == "qzop 0.2.0-test3 (commit $sha3, "* ]] && ok "revert: revert of the revert"
 [[ "$(cat "$PREFIX/local/marker")" == keep ]] && ok "revert: <prefix>/local preserved"
 
 # 11. a running qzop survives the swap (bash keeps its open script inode)
@@ -164,7 +166,38 @@ rc=0
 "$REPO/qzop" --update --from "$T/v2.tar.gz" >"$T/out" 2>&1 || rc=$?
 ((rc == 2)) && grep -q 'git checkout' "$T/out" && ok "refuses to overwrite a git checkout"
 
-# 13. optional: real GitHub download
+# 13. the host's settings after the code: --converge of the new version, under
+# the updater's lock (all steps are switched off here, see above)
+out=$("$QZ" --update --from "$T/v3.tar.gz" 2>&1) || bad "update with converge failed: $out"
+grep -q '0.2.0-test3 --converge' <<<"$out" && ok "converge: run by the new version, no lock conflict"
+grep -q 'off on this host: QZOP_CONVERGE_SKIP' <<<"$out" && ok "converge: QZOP_CONVERGE_SKIP honoured"
+out=$("$QZ" --update --from "$T/v3.tar.gz" 2>&1) || bad "same commit: $out"
+grep -q 'already up to date' <<<"$out" && grep -q '0.2.0-test3 --converge' <<<"$out" && ok "converge: also when the code is current"
+for o in --code-only --no-converge; do
+	out=$("$QZ" --update --from "$T/v3.tar.gz" --force "$o" 2>&1) || bad "$o: $out"
+	! grep -q -- '--converge$' <<<"$out" && ok "$o: code only"
+done
+before=$(fp)
+out=$("$QZ" --update --from "$T/v2.tar.gz" --dry-run 2>&1) || bad "--dry-run: $out"
+grep -q '0.2.0-test2 --converge (dry run' <<<"$out" && [[ "$(fp)" == "$before" && ! -e "$PREFIX.prev/x" ]] && ok "--dry-run: the new version's plan, nothing installed"
+# a step that failed: the code is in, rc 4 comes through
+mut_rc4() {
+	set_version 0.2.0-rc4
+	sed -i 's/^converge_main() {$/converge_main() { return 4; /' lib/converge.sh
+}
+sha4=$(mk_archive rc4 mut_rc4)
+rc=0
+out=$("$QZ" --update --from "$T/rc4.tar.gz" 2>&1) || rc=$?
+((rc == 4)) && [[ "$("$QZ" --version)" == "qzop 0.2.0-rc4 (commit $sha4, "* ]] && grep -q 'a converge step failed and was undone' <<<"$out" && ok "a failed step: rc 4, the new code stays"
+rc=0
+out=$("$QZ" --update --from "$T/rc4.tar.gz" 2>&1) || rc=$?
+((rc == 4)) && ! grep -q 'unexpected failure' <<<"$out" && ok "rc 4 also when the code is current"
+# pinned to a commit: say that a plain --update stays there
+sed -i "s/^ref=.*/ref=$sha4/" "$PREFIX/INSTALL_INFO"
+out=$("$QZ" --update --from "$T/rc4.tar.gz" 2>&1) || true
+grep -q 'pinned to commit' <<<"$out" && ok "pinned to a commit: warned"
+
+# 14. optional: real GitHub download
 if [[ "${QZOP_TEST_NETWORK:-0}" == 1 ]]; then
 	ref=${QZOP_TEST_REF:-main}
 	out=$("$QZ" --update --ref "$ref" --force 2>&1) || bad "network update failed: $out"

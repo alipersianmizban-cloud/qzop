@@ -1188,7 +1188,7 @@ DZ_MIN_TTL=60
 : "${QZOP_DNS_STALE:=3600}" # seconds past its TTL a name may be served on an Iran relay (0 = off)
 DZ_NEG_TTL=30
 DZ_INCLUDE=0 DZ_RESOLVED=0 DZ_NM=0 DZ_STRATEGY="UseIPv4" DZ_STRATEGY_WHY="" DZ_FREEDOM="AsIs" DZ_FREEDOM_ORIG=""
-DZ_XUI="absent" DZ_XUI_WHY="" DZ_XUI_BEFORE="-" DZ_XUI_AFTER="-" DZ_XUI_SOURCE="" DZ_SKIP_ALL="" DZ_BEFORE_LINE=""
+DZ_XUI_META="" DZ_XUI="absent" DZ_XUI_WHY="" DZ_XUI_BEFORE="-" DZ_XUI_AFTER="-" DZ_XUI_SOURCE="" DZ_SKIP_ALL="" DZ_BEFORE_LINE=""
 DZ_SYS_MED="-" DZ_FALLBACK="" DZ_RESOLV_ORIG="" DZ_RESOLV_ORIG_KIND="" DZ_RESOLV_SWITCHED=0 DZ_BENCH=""
 
 dns_usage() {
@@ -1269,6 +1269,7 @@ _dz_reset() {
 	DZ_FILE=() DZ_FILE_ORDER=() DZ_PICKS=() DZ_CONFLICTS=() DZ_FOREIGN=() DZ_ADMIN=() DZ_NOTES=() DZ_ACTIONS_L=()
 	DZ_VERDICT=() DZ_VDETAIL=() DZ_BENCH_ORDER=()
 	DZ_MODE="" DZ_WHY="" DZ_IRAN=0 DZ_INSTALL=0 DZ_INCLUDE=0 DZ_RESOLVED=0 DZ_NM=0
+	DZ_XUI_META=""
 	DZ_XUI="absent" DZ_XUI_WHY="" DZ_XUI_BEFORE="-" DZ_XUI_AFTER="-" DZ_XUI_SOURCE="" DZ_SKIP_ALL="" DZ_SYS_MED="-" DZ_FALLBACK=""
 	DZ_XUI_FB="" DZ_UP_CHANGED=0 DZ_BOOT="" DZ_HOSTS="" DZ_HOSTS_NOTE=""
 	return 0
@@ -1323,6 +1324,31 @@ _dz_benchmark() {
 		[[ "$kind" == current ]] && [[ "$DZ_SYS_MED" == - ]] && [[ "$med" != -1.0 ]] && DZ_SYS_MED=$med
 		[[ "$pz" == iran-filter ]] && DZ_IRAN=1
 	done <<<"$DZ_BENCH"
+	return 0
+}
+
+# Converge mode: the upstreams an earlier run measured and saved stay, without
+# asking anybody. rc 1 = there are none, or one of them filters (v1.0.2 chose
+# 94.140.14.14 / 9.9.9.9) on a host outside Iran: measure.
+_dz_keep_saved() {
+	local u f
+	local -a cur=()
+	f=$(dz_path "$DZ_F_CONF")
+	[[ -r "$f" ]] || return 1
+	DZ_ROLE=$(m_get role/detected)
+	# what was found out about the network then (a relay with its tunnels down
+	# is still in Iran)
+	if [[ "$DZ_ROLE" == iran-relay ]] || grep -qE '^# Evidence: .*Iran network rules|^use-stale-cache=[1-9]' "$f"; then DZ_IRAN=1; fi
+	read -r -a cur <<<"$(_dz_our_upstreams)"
+	((${#cur[@]})) || return 1
+	if ((!DZ_IRAN)); then
+		for u in "${cur[@]}"; do
+			[[ " $QZOP_DNS_FILTERING " != *" $u "* ]] || return 1
+		done
+	fi
+	DZ_PICKS=("${cur[@]}")
+	DZ_MODE=keep DZ_WHY="current upstreams kept (converge; qzop --tune-dns measures again)"
+	DZ_FALLBACK=${DZ_PICKS[0]}
 	return 0
 }
 
@@ -1388,6 +1414,10 @@ _dz_plan_cache() { # MEM_KB
 	avail=$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)
 	DZ_CACHE=$(dz_cache_grow "$base" "${saved:-0}" "${ev:-0}" "${ins:-0}" "${avail:-0}" "$DZ_IRAN" "$DZ_VER")
 	DZ_CACHE_WHY="RAM tier"
+	if ((QZ_CONVERGE)) && is_uint "$saved"; then
+		DZ_CACHE=$base
+		if ((saved > base)); then DZ_CACHE=$saved; fi
+	fi
 	if ((DZ_CACHE > base)); then
 		if [[ "$saved" == "$DZ_CACHE" ]]; then
 			DZ_CACHE_WHY="kept from an earlier run; ${ev:-0} unexpired entries evicted of ${ins:-0} since its start"
@@ -1480,6 +1510,10 @@ _dz_xfb_list() {
 }
 
 _dz_xui_meta() {
+	if [[ -n "$DZ_XUI_META" ]]; then
+		echo "$DZ_XUI_META"
+		return 0
+	fi
 	case "$DZ_XUI" in
 	# forced QUERY_STRATEGY FALLBACK|- FREEDOM ORIG|- (--force-xui-dns).
 	# v1.0.1/v1.0.2 wrote "managed ..." by default: released on the next run.
@@ -1628,6 +1662,11 @@ _dz_plan_xui() {
 	local db=${XUI_DB:-/etc/x-ui/x-ui.db} cmeta
 	local v6=0
 	cmeta=$(_dz_conf_xui_meta)
+	if ((QZ_CONVERGE)) && [[ -n "$cmeta" ]]; then
+		# x-ui.db and what is on record about it are not converge's business
+		DZ_XUI=untouched DZ_XUI_META=$cmeta DZ_XUI_WHY="x-ui.db left as it is"
+		return 0
+	fi
 	# --force-xui-dns sticks: re-runs and the guardian keep the opt-in
 	[[ "$cmeta" == forced* ]] && ((!DZ_NO_XUI)) && DZ_FORCE_XUI=1
 	if [[ ! -f "$db" ]]; then
@@ -1898,15 +1937,23 @@ dns_backup_roots() {
 
 dns_plan() {
 	_dz_args "$@"
-	have python3 || die "--tune-dns needs python3 (benchmark + x-ui.db patch): apt-get install python3-minimal" 2
+	if ! have python3; then
+		log_error "--tune-dns needs python3 (benchmark + x-ui.db patch): apt-get install python3"
+		return 2
+	fi
 	audit_collect 1
 	_dz_reset
 	DZ_BEFORE_LINE="# qzop-before: dns_ms=? cache=none upstreams=$(_dz_current_ns | tr '\n' ',' | sed 's/,$//') xui=?"
-	_dz_benchmark
-	_dz_plan_upstreams
+	if ((!QZ_CONVERGE)) || ! _dz_keep_saved; then
+		_dz_benchmark
+		_dz_plan_upstreams
+	fi
 	if [[ -z "$DZ_SKIP_ALL" ]]; then _dz_plan_dnsmasq; fi
 	if [[ -z "$DZ_SKIP_ALL" ]] && have dnsmasq && [[ -f "$(dz_path "$DZ_MAIN")" ]]; then
-		_dz_conf_test foreign || die "dnsmasq would not survive a restart with the file above: fix it first (nothing was changed)" 1
+		if ! _dz_conf_test foreign; then
+			log_error "dnsmasq would not survive a restart with the file above: fix it first (nothing was changed)"
+			return 1
+		fi
 	fi
 	if [[ -z "$DZ_SKIP_ALL" ]]; then
 		_dz_plan_xui
@@ -1921,7 +1968,7 @@ dns_plan() {
 			fi
 		fi
 	fi
-	_dz_plan_hosts
+	((QZ_CONVERGE)) || _dz_plan_hosts # there it is a step of its own
 	DZ_PLANNED=1
 	_dz_print_plan
 	[[ -z "$DZ_SKIP_ALL" ]] && ((${#DZ_ACTIONS_L[@]})) && return 0
@@ -2557,7 +2604,8 @@ dns_verify() {
 	fi
 
 	# 3x-ui: how xray resolves (default: untouched, OS resolver = the cache)
-	local db=${XUI_DB:-/etc/x-ui/x-ui.db} cfg=${XRAY_CONFIG:-${XUI_HOME:-/usr/local/x-ui}/bin/config.json} st strat xfb mkind fr fro
+	local db=${XUI_DB:-/etc/x-ui/x-ui.db} cfg=${XRAY_CONFIG:-${XUI_HOME:-/usr/local/x-ui}/bin/config.json} st strat xfb mkind fr fro xsev=FAIL
+	((QZ_CONVERGE)) && xsev=WARN # it does not write x-ui.db: not its failure
 	read -r mkind strat xfb fr fro <<<"$xui"
 	[[ "$xfb" == - ]] && xfb=""
 	[[ "$fro" == - ]] && fro=""
@@ -2566,7 +2614,7 @@ dns_verify() {
 		local out
 		out=$(run_to 30 python3 -I -c "$(_dz_py_xui)" "$db" check "$strat" "$cfg" "${xfb:-}" "${fr:-AsIs}" "${fro:-}" 2>/dev/null || true)
 		if [[ "$out" != *changed=0* ]]; then
-			_dz_vrow "x-ui.db template" "${b_xui//_/ }" "$(awk -F= '$1 == "before" { print $2 }' <<<"$out")" FAIL "template drifted from 127.0.0.1${xfb:+ + $xfb}, $strat (--force-xui-dns)"
+			_dz_vrow "x-ui.db template" "${b_xui//_/ }" "$(awk -F= '$1 == "before" { print $2 }' <<<"$out")" "$xsev" "template drifted from 127.0.0.1${xfb:+ + $xfb}, $strat (--force-xui-dns)"
 		else
 			_dz_vrow "x-ui.db template" "${b_xui//_/ }" "127.0.0.1${xfb:+,$xfb} $strat" OK "--force-xui-dns"
 		fi
@@ -2576,7 +2624,7 @@ dns_verify() {
 		elif [[ "$st" == "127.0.0.1${xfb:+,$xfb}"*" $strat "* ]]; then
 			_dz_vrow "xray config.json" "-" "$st" OK "x-ui active, regenerated"
 		else
-			_dz_vrow "xray config.json" "-" "$st" FAIL "x-ui did not regenerate config.json with 127.0.0.1${xfb:+,$xfb} + $strat"
+			_dz_vrow "xray config.json" "-" "$st" "$xsev" "x-ui did not regenerate config.json with 127.0.0.1${xfb:+,$xfb} + $strat"
 		fi
 		;;
 	managed)
@@ -2586,7 +2634,7 @@ dns_verify() {
 		read -r psrv pst pfr <<<"$(_dz_conf_xui_before)"
 		out=$(run_to 30 python3 -I -c "$(_dz_py_xui_release)" "$db" check "$psrv" "$pst" "$pfr" 2>/dev/null || true)
 		if [[ "$out" == *changed=1* ]]; then
-			_dz_vrow "x-ui.db template" "${b_xui//_/ }" "$(awk -F= '$1 == "before" { print $2 }' <<<"$out")" FAIL "an older qzop's $(awk -F= '$1 == "released" { print $2 }' <<<"$out") still in x-ui.db: --tune-dns releases it"
+			_dz_vrow "x-ui.db template" "${b_xui//_/ }" "$(awk -F= '$1 == "before" { print $2 }' <<<"$out")" "$xsev" "an older qzop's $(awk -F= '$1 == "released" { print $2 }' <<<"$out") still in x-ui.db: --tune-dns releases it"
 		else
 			_dz_vrow "x-ui.db template" "${b_xui//_/ }" "nothing of qzop's" OK "re-run --tune-dns to record it"
 		fi

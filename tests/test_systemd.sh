@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 #
-# Regression tests on a real systemd (v1.0.5 to v2.0.0), for throw-away VMs only: it
+# Regression tests on a real systemd (v1.0.5 to v2.1.0), for throw-away VMs only: it
 # installs/purges dnsmasq, creates fake Backhaul units and a fake x-ui.
 #
 #   tests/test_systemd.sh [dnsboot] [xui] [tunnels] [outage]
 #                          [drift] [lock] [bootfix] [fq] [logs] [stale] [nicring] [json]
+#                          [converge] [upgrade]
 #                          (default: all)
 #
 #   dnsboot  dnsmasq's start job waits for network-online.target (CLY927522:
@@ -35,6 +36,11 @@
 #            also on half a CPU and with a hung dnsmasq, complete with 10,000
 #            connections on two CPUs that other processes keep busy, no token and no name
 #            of a failed login, never a torn file, nothing restarted
+#   converge install.sh on a new server, then the strict no-op (inodes, times,
+#            PIDs, nft handles, qdiscs), every step failing alone and together,
+#            opt-outs; two tunnels, rtun, x-ui and sshd on 2005 stay as they are
+#   upgrade  hosts set up by the real v1.0.4 and v2.0.0, taken here by their own
+#            updater: saved values stay, same files as on a new server
 # shellcheck disable=SC2016  # small bash -c scripts expand their own variables
 set -euo pipefail
 
@@ -86,7 +92,7 @@ fi
 
 cleanup() {
 	local u
-	for u in backhaulqa backhaulqb backhaulqold backhaulqoff backhaulqc x-ui qzop-test-slow; do drop_unit "$u"; done
+	for u in rtunqa backhaulqa backhaulqb backhaulqold backhaulqoff backhaulqc x-ui qzop-test-slow; do drop_unit "$u"; done
 	rm -rf -- /etc/qzop-test /usr/local/lib/qzop-test /etc/x-ui /usr/local/x-ui
 	rm -f -- /etc/systemd/system/dnsmasq.service.d/qzop-test.conf
 	rm -f -- /etc/cloud/cloud.cfg.d/99-qzop-test.cfg
@@ -1155,7 +1161,215 @@ PY
 	must "no failed qzop unit${i:+: $i}" [ -z "$i" ]
 }
 
-(($#)) || set -- dnsboot xui tunnels outage drift lock bootfix fq logs stale nicring json
+# ---------------------------------------------------------------------------
+# v2.1.0: --converge, through the installer and the updater
+REPO=$(cd -- "$HERE/.." && pwd)
+BIN=/usr/local/bin/qzop
+rgit() { git -c safe.directory='*' -C "$REPO" "$@"; }
+qz_files() { # everything qzop wrote for the host, one path per line
+	find /etc /var/lib/qzop/converge.env -name '*qzop*' -type f ! -path '/etc/qzop-test/*' ! -path '*/qzop-test.conf' ! -path '*/.git/*' 2>/dev/null
+	echo /etc/resolv.conf
+	echo /etc/hosts
+}
+host_fp() { # fingerprint of all a converge could touch: any write, reload or restart shows
+	qz_files | sort -u | xargs stat -c '%n %i %Y %s'
+	echo "snapshots $(snaps)"
+	echo "tunnels $(both) rtun $(one rtunqa) dnsmasq $(one dnsmasq) x-ui $(one x-ui)"
+	echo "timer $(prop qzop-guardian.timer ActiveEnterTimestampMonotonic)"
+	nft -a list ruleset
+	tc qdisc show
+}
+content_fp() { qz_files | grep -v converge.env | sort -u | xargs sha256sum; }
+xui_set() { python3 -c 'import sqlite3; print(sqlite3.connect("file:/etc/x-ui/x-ui.db?mode=ro", uri=True, timeout=20).execute("select key, value from settings order by key").fetchall())'; }
+ssh_2005() { ss -Hltnp 'sport = :2005' | grep -q sshd; }
+converge_host() { # two auto_tuning tunnels, an rtun backup tunnel, x-ui, sshd on 2005
+	tuned_pair
+	printf '[Unit]\nDescription=qzop test rtun\n[Service]\nExecStart=/bin/sleep infinity\n[Install]\nWantedBy=multi-user.target\n' >"$U/rtunqa.service"
+	systemctl daemon-reload
+	systemctl enable --quiet --now rtunqa.service
+	echo 1 >/proc/sys/net/ipv4/ip_forward
+	fake_xui
+	python3 - <<'PY'
+import json, sqlite3
+c = sqlite3.connect("/etc/x-ui/x-ui.db", timeout=20)
+t = {"outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {"domainStrategy": "AsIs"}}]}
+c.execute("INSERT INTO settings (key, value) VALUES ('xrayTemplateConfig', ?)", (json.dumps(t),))
+c.commit()
+PY
+	mkdir -p /run/sshd
+	ssh-keygen -A >/dev/null
+	/usr/sbin/sshd -o Port=2005 -o PidFile=/run/qzop-test-sshd.pid
+	sleep 0.5
+	must "sshd listens on 2005" ssh_2005
+}
+verified() { # every module's own live verify
+	local f
+	for f in --tune-kernel --tune-dns --tune-tunnels --tune-disk --guardian; do
+		"$BIN" "$f" --verify >"$T/out" 2>&1 || {
+			echo "$f --verify failed" >&2
+			return 1
+		}
+	done
+}
+strict_noop() { # NAME cmd...: rc 0 and nothing at all was touched
+	local n=$1 fp rc=0
+	shift
+	fp=$(host_fp)
+	"$@" >"$T/out" 2>&1 || rc=$?
+	host_fp >"$T/fp1"
+	if [[ "$rc" != 0 || "$(cat "$T/fp1")" != "$fp" ]]; then
+		diff <(printf '%s\n' "$fp") "$T/fp1" >&2 || true
+		bad "$n: rc $rc"
+	fi
+	must "$n: no file, snapshot, reload, restart, nft or qdisc change" grep -q 'nothing to do, nothing was written' "$T/out"
+}
+
+t_converge() {
+	local was opt xui rc n f
+	purge_dnsmasq
+	converge_host
+	was="$(both) $(one rtunqa) $(one x-ui)" opt=$(optins | cut -d/ -f2-) xui=$(xui_set)
+	# shellcheck disable=SC2317  # called through must
+	same() { [[ "$(both) $(one rtunqa) $(one x-ui)" == "$was" && "$(xui_set)" == "$xui" && "$(optins | cut -d/ -f2-)" == "$opt" ]] && ssh_2005; }
+
+	# (1) a new server: one command
+	"$REPO/install.sh" --local "$REPO" >"$T/out" 2>&1 || bad "fresh install: rc $?"
+	must "install: the host is set up" grep -q 'this host is set up' "$T/out"
+	must "install: one snapshot" [ "$(snaps)" -eq 1 ]
+	must "install: DNS cache answers, resolv.conf uses it" dns_on
+	must "install: guardian timer runs" systemctl is-active --quiet qzop-guardian.timer
+	must "install: both tunnels clamped" clamped
+	for f in backhaulqa backhaulqb; do
+		must "install: $f has the start hook" bash -c '[[ "$(systemctl show -p ExecStartPost --value '"$f"')" == *qzop-reassert* ]]'
+		must "install: $f may open 1048576 files, now and after a restart" \
+			bash -c '[[ "$(systemctl show -p LimitNOFILE --value '"$f"')" == 1048576 ]] && grep -q "^Max open files *1048576" "/proc/$(systemctl show -p MainPID --value '"$f"')/limits"'
+	done
+	must "install: tunnels, rtun and x-ui not restarted, x-ui.db settings, opt-ins and sshd as before" same
+	must "install: every module's live verify passes" verified
+	must "no opt-in file" bash -c '! ls /etc/systemd/system/qzop-dnsmasq-boot.service /etc/qzop/99-qzop-rpstun* >/dev/null 2>&1 && ! grep -rqs ReadOnlyPaths /etc/systemd/system/backhaul*.d'
+
+	# (2) again: nothing, in every way it can be started
+	strict_noop "second run" "$BIN" --converge --yes
+	strict_noop "installer again" "$REPO/install.sh" --local "$REPO" --no-deps
+	rgit archive --format=tar.gz --prefix=qzop-x/ -o "$T/new.tar.gz" HEAD
+	"$BIN" --update --from "$T/new.tar.gz" --force --code-only >"$T/out" 2>&1 || bad "update --code-only: rc $?"
+	must "--code-only: does not converge" hasnt 'comparing this host' "$T/out"
+	must "--version names the full commit" bash -c '[[ "$('"$BIN"' --version)" == *"(commit '"$(rgit rev-parse HEAD)"', ref "* ]]'
+	"$BIN" --converge --yes >"$T/out" 2>&1 || bad "record for the new commit: rc $?"
+	strict_noop "update to the commit that is installed" "$BIN" --update --from "$T/new.tar.gz"
+	"$BIN" --status --json >"$T/j" 2>"$T/err" || bad "status --json: rc $?"
+	must "JSON: commit and converge result" [ "$(jd "$T/j" '[d["schema_version"], d["qzop_commit"], d["converge"]["result"], d["converge"]["current"], d["converge"]["failed_steps"]]')" == "['1.1', '$(rgit rev-parse HEAD)', 'ok', True, []]" ]
+
+	# (3) other evidence than at the first run: what is saved stays
+	n=$(saved net.core.rmem_max)
+	ping -q -c 20 -i 0.05 -s 60000 127.0.0.1 >/dev/null 2>&1 || true
+	strict_noop "after other traffic" "$BIN" --converge --yes
+	must "saved values kept" [ "$(saved net.core.rmem_max)" == "$n" ]
+
+	# (4) one file of each step missing, and every step fails: all as it was
+	drift_all() {
+		rm -f -- /etc/security/limits.d/99-qzop-nofile.conf "$U/backhaulqa.service.d/99-qzop.conf" /etc/logrotate.d/qzop
+		sed -i '/^cache-size=/d' "$CONF"
+		systemctl disable --quiet --now qzop-logrotate.timer
+		rm -f -- "$U/qzop-logrotate.timer"
+		systemctl daemon-reload
+	}
+	drift_all
+	f=$(content_fp)
+	rc=0
+	QZOP_TEST_FAIL_STEP="kernel dns tunnels disk guardian" "$BIN" --converge --yes >"$T/out" 2>&1 || rc=$?
+	must "every step fails: rc 4" [ "$rc" -eq 4 ]
+	content_fp >"$T/fp1"
+	diff <(printf '%s\n' "$f") "$T/fp1" >&2 || bad "every step fails: files differ"
+	ok "every step fails: every file as before"
+	must "every step fails: DNS works, both tunnels clamped" bash -c 'getent hosts localhost >/dev/null && systemctl is-active --quiet dnsmasq'
+	must "every step fails: clamp in place" clamped
+	must "every step fails: nothing restarted, x-ui.db, opt-ins, sshd as before" same
+	# one step at a time: the others stay
+	for n in kernel dns tunnels disk guardian; do
+		rc=0
+		QZOP_TEST_FAIL_STEP=$n "$BIN" --converge --yes >"$T/out" 2>&1 || rc=$?
+		must "only $n fails: rc 4" [ "$rc" -eq 4 ]
+		must "only $n fails: only $n is left to do" [ "$("$BIN" --converge --dry-run 2>/dev/null | sed -n 's/^  \[\([a-z]*\)\]$/\1/p' | xargs)" == "$n" ]
+		"$BIN" --converge --yes >"$T/out" 2>&1 || bad "repair after $n: rc $?"
+		must "after $n: repaired and verified" verified
+		must "after $n: nothing restarted, x-ui.db, opt-ins, sshd as before" same
+		[[ "$n" == guardian ]] || drift_all
+	done
+	strict_noop "after the repairs" "$BIN" --converge --yes
+
+	# (5) opt-out, preview
+	printf 'QZOP_CONVERGE_SKIP=dns,disk\n' >>/etc/qzop/qzop.conf
+	drift_all
+	f=$(host_fp)
+	"$BIN" --converge --dry-run >"$T/out" 2>&1 || bad "dry run: rc $?"
+	host_fp >"$T/fp1"
+	must "dry run: changes nothing" diff <(printf '%s\n' "$f") "$T/fp1"
+	"$BIN" --converge --yes >"$T/out" 2>&1 || bad "with opt-outs: rc $?"
+	must "opted-out steps left alone" bash -c '! grep -q ^cache-size= '"$CONF"' && [[ ! -e /etc/logrotate.d/qzop ]]'
+	must "the others converged" [ -e /etc/security/limits.d/99-qzop-nofile.conf ]
+	must "still nothing restarted" same
+
+	"$REPO/install.sh" --uninstall --purge >"$T/out" 2>&1 || bad "purge: rc $?"
+	must "purge: nothing of it left" bash -c '! ls /etc/sysctl.d/*qzop* /etc/dnsmasq.d/*qzop* /etc/systemd/system/*qzop*.timer '"$U"'/backhaulq?.service.d/99-qzop.conf >/dev/null 2>&1'
+	kill "$(cat /run/qzop-test-sshd.pid)" 2>/dev/null || true
+}
+
+# A host set up by an older release, brought here the way users do it
+t_upgrade() {
+	local tag was xui keep up_ rc
+	converge_host
+	rgit archive --format=tar.gz --prefix=qzop-x/ -o "$T/new.tar.gz" HEAD
+	for tag in v1.0.4 v2.0.0; do
+		mkdir -p "$T/$tag"
+		rgit archive "$tag" | tar -x -C "$T/$tag"
+		"$T/$tag/install.sh" --local "$T/$tag" --no-deps >"$T/out" 2>&1 || bad "$tag: install rc $?"
+		"$BIN" --tune-kernel --yes >"$T/out" 2>&1 || bad "$tag: kernel rc $?"
+		"$BIN" --tune-dns --yes >"$T/out" 2>&1 || bad "$tag: dns rc $?"
+		"$BIN" --tune-disk --yes --no-swap --no-apt-clean >"$T/out" 2>&1 || bad "$tag: disk rc $?"
+		if [[ "$tag" == v1.0.4 ]]; then
+			# net02: the tunnels' step was never run, no guardian either
+			nft delete table inet qzop_mss 2>/dev/null || true
+		else
+			"$BIN" --tune-tunnels --yes --no-mtu >"$T/out" 2>&1 || bad "$tag: tunnels rc $?"
+			"$BIN" --guardian --yes --interval 7 >"$T/out" 2>&1 || bad "$tag: guardian rc $?"
+		fi
+		# as if measured under other conditions, and saved then
+		sed -i 's/^net.core.rmem_max = .*/net.core.rmem_max = 12582912/' "$SAVED"
+		sysctl -qw net.core.rmem_max=12582912
+		keep="$(saved net.netfilter.nf_conntrack_max)/$(saved net.ipv4.tcp_mem)"
+		up_=$(grep '^server=' "$CONF")
+		was="$(both) $(one rtunqa) $(one x-ui)" xui=$(xui_set)
+
+		"$BIN" --update --from "$T/new.tar.gz" >"$T/out" 2>&1 || bad "$tag: update rc $?"
+		must "$tag: its own updater installs this version" bash -c '[[ "$('"$BIN"' --version)" == *"(commit '"$(rgit rev-parse HEAD)"', ref "* ]]'
+		rc=0
+		"$BIN" --converge --yes >"$T/out" 2>&1 || rc=$?
+		must "$tag: converges (rc $rc)" [ "$rc" -eq 0 ]
+		cp "$T/out" "$T/out.$tag"
+		must "$tag: saved kernel values kept" [ "$(saved net.core.rmem_max)/$(live net.core.rmem_max) $(saved net.netfilter.nf_conntrack_max)/$(saved net.ipv4.tcp_mem)" == "12582912/12582912 $keep" ]
+		must "$tag: upstreams kept" [ "$(grep '^server=' "$CONF")" == "$up_" ]
+		must "$tag: start hooks, clamp, guardian" bash -c 'for u in backhaulqa backhaulqb; do [[ "$(systemctl show -p ExecStartPost --value $u)" == *qzop-reassert* ]] || exit 1; done; systemctl is-active --quiet qzop-guardian.timer'
+		must "$tag: both tunnels clamped" clamped
+		must "$tag: tunnels, rtun and x-ui not restarted, x-ui.db settings and sshd as before" \
+			[ "$(both) $(one rtunqa) $(one x-ui) $(xui_set)" == "$was $xui" ]
+		must "$tag: sshd on 2005" ssh_2005
+		must "$tag: every module's live verify passes" verified
+		strict_noop "$tag: second run" "$BIN" --converge --yes
+		[[ "$tag" == v1.0.4 ]] || must "$tag: the interval somebody chose stays" grep -q '^OnUnitInactiveSec=7min' "$U/qzop-guardian.timer"
+		qz_files | grep -v snapshot | sort -u >"$T/files.$tag"
+		"$REPO/install.sh" --uninstall --purge >"$T/out" 2>&1 || bad "$tag: purge rc $?"
+	done
+	# the same set of files as on a new server
+	"$REPO/install.sh" --local "$REPO" --no-deps >"$T/out" 2>&1 || bad "fresh install: rc $?"
+	qz_files | sort -u >"$T/files.new"
+	for tag in v1.0.4 v2.0.0; do
+		must "$tag ends up with the files of a new install" diff "$T/files.$tag" "$T/files.new"
+	done
+	kill "$(cat /run/qzop-test-sshd.pid)" 2>/dev/null || true
+}
+
+(($#)) || set -- dnsboot xui tunnels outage drift lock bootfix fq logs stale nicring json converge upgrade
 for t in "$@"; do
 	printf '== %s\n' "$t"
 	"t_$t"

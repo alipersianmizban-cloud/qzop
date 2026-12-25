@@ -715,8 +715,14 @@ declare -ga RB_SC_ROOTS=()
 declare -gA RB_SC_KEY=() RB_SC_NET=()
 RB_SC_UNITS=""
 
+# A converge snapshot covers several steps; one of them alone is undone with
+# RB_SCOPE_FILE set to that step's own scope.
+RB_SCOPE_FILE=""
+_rb_scope_path() { printf '%s\n' "${RB_SCOPE_FILE:-$QZOP_BACKUP_ROOT/$1/scope.tsv}"; } # SNAP
+
 _rb_scope_load() { # SNAP
-	local kind a b c f="$QZOP_BACKUP_ROOT/$1/scope.tsv"
+	local kind a b c f
+	f=$(_rb_scope_path "$1")
 	RB_SCOPED=0 RB_SC_ROOTS=() RB_SC_KEY=() RB_SC_NET=() RB_SC_UNITS=""
 	[[ -f "$f" ]] || return 0
 	RB_SCOPED=1
@@ -1458,10 +1464,11 @@ rollback_main() {
 	QZOP_BK_PROTECT=$snap
 	if ((RB_SCOPED)); then
 		# the same scope, so that `undo` stays inside it as well
-		local proots
+		local proots sfile
 		proots=$(mktemp)
-		awk -F'\t' '$1 == "root" { printf "%s\t%s\t%s\n", $2, $3, $4 }' "$QZOP_BACKUP_ROOT/$snap/scope.tsv" >"$proots"
-		backup_create "pre-rollback:$snap" "$proots" "$QZOP_BACKUP_ROOT/$snap/scope.tsv" >/dev/null
+		sfile=$(_rb_scope_path "$snap")
+		awk -F'\t' '$1 == "root" { printf "%s\t%s\t%s\n", $2, $3, $4 }' "$sfile" >"$proots"
+		backup_create "pre-rollback:$snap" "$proots" "$sfile" >/dev/null
 		rm -f -- "$proots"
 	else
 		backup_create "pre-rollback:$snap" "$QZOP_BACKUP_ROOT/$snap/roots.tsv" >/dev/null

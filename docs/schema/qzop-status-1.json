@@ -1,11 +1,13 @@
 {"$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "qzop.status 1.0",
+  "title": "qzop.status 1.1",
   "type": "object",
-  "required": ["schema", "schema_version", "qzop_version", "generated_at", "generated_at_unix", "source", "refresh_interval_s", "window_s", "duration_ms", "complete", "errors", "truncated", "host", "health", "config", "state", "live_delta", "boot_cumulative", "cpus", "interfaces", "tunnels"],
+  "required": ["schema", "schema_version", "qzop_version", "qzop_commit", "qzop_ref", "generated_at", "generated_at_unix", "source", "refresh_interval_s", "window_s", "duration_ms", "complete", "errors", "truncated", "converge", "host", "health", "config", "state", "live_delta", "boot_cumulative", "cpus", "interfaces", "tunnels"],
   "properties": {
     "schema": {"description": "qzop.status or qzop.audit", "type": "string"},
     "schema_version": {"description": "1.x only adds fields; a breaking change makes it 2.0", "type": "string"},
     "qzop_version": {"type": "string"},
+    "qzop_commit": {"description": "the installed commit (40 hex digits), unknown for a manual copy", "type": "string"},
+    "qzop_ref": {"description": "the branch, tag or commit it was installed from", "type": "string"},
     "generated_at": {"description": "when the measurement window ended, UTC (RFC 3339)", "type": "string"},
     "generated_at_unix": {"description": "the same as Unix time: now minus this is the age of the data", "type": "integer"},
     "source": {"description": "live = measured for this call; guardian = written by the timer to /run/qzop/status.json", "enum": ["live", "guardian"]},
@@ -21,6 +23,18 @@
         "detail": {"type": ["string", "null"]}
       }}},
     "truncated": {"description": "lists that were cut to keep the document small, e.g. interfaces[].queues", "type": "array", "maxItems": 20, "items": {"type": "string"}},
+    "converge": {"type": "object",
+      "required": ["result", "current", "version", "commit", "at_unix", "failed_steps", "skipped_steps", "snapshot"],
+      "properties": {
+        "result": {"description": "the last qzop --converge (also run by install.sh and --update); failed = a step was undone", "enum": ["never", "ok", "failed"]},
+        "current": {"description": "true = result is ok and it was the installed version that ran it", "type": "boolean"},
+        "version": {"type": ["string", "null"]},
+        "commit": {"description": "the qzop commit that ran it", "type": ["string", "null"]},
+        "at_unix": {"description": "when it last changed something, or first found nothing to do", "type": ["integer", "null"]},
+        "failed_steps": {"type": "array", "maxItems": 8, "items": {"type": "string"}},
+        "skipped_steps": {"description": "left out by QZOP_CONVERGE_SKIP or --skip", "type": "array", "maxItems": 8, "items": {"type": "string"}},
+        "snapshot": {"description": "undo with qzop --rollback ID; null = nothing had to be changed", "type": ["string", "null"]}
+      }},
     "host": {"type": "object",
       "required": ["hostname", "boot_id", "uptime_s", "os", "os_version", "kernel", "arch", "virtualization", "container", "vcpus", "effective_cpus", "role", "role_confidence"],
       "properties": {

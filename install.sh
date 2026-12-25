@@ -7,7 +7,9 @@
 # Options (when piping, pass them after `bash -s --`):
 #   --ref REF        git branch / tag / commit to install        (default: main)
 #   --local DIR      install from a local checkout instead of downloading
-#   --no-deps        do not install missing diagnostic packages
+#   --no-deps        do not install missing packages
+#   --code-only      only install the qzop command; do not set the host up
+#                    (also --no-converge; later: sudo qzop --converge)
 #   --uninstall      remove /opt/qzop, the qzop command and its timers; tuning
 #                    stays in effect (backups are kept)
 #   --purge          with --uninstall: first `qzop --rollback baseline --yes`,
@@ -16,7 +18,13 @@
 # Environment: QZOP_REPO (owner/name), QZOP_REF, QZOP_PREFIX (default /opt/qzop),
 #              QZOP_BIN (default /usr/local/bin/qzop)
 #
-# Later updates: `qzop --update` (atomic swap, keeps snapshots and config).
+# After the install it runs `qzop --converge --yes`: this host gets what qzop
+# sets up by default (kernel, DNS cache, tunnel hooks, log caps, guardian), with
+# one snapshot, every step verified and undone alone if it fails. No tunnel is
+# restarted, no MTU changed, x-ui.db not written. On a server that has it all,
+# nothing is changed. Exit code 4: installed, but a step failed and was undone.
+#
+# Later updates: `qzop --update` (the same two steps; keeps snapshots and config).
 #
 # The whole script is wrapped in main() and only invoked on the last line, so
 # a truncated download can never execute a partial installer.
@@ -73,7 +81,10 @@ install_deps() {
 	have sysctl || pkgs+=(procps)
 	have flock || pkgs+=(util-linux)
 	have timeout || pkgs+=(coreutils)
-	# python3 is only a fallback (jq covers JSON); never pulled in just for qzop.
+	# what the default setup works with
+	have python3 || pkgs+=(python3) # resolver benchmark, reads x-ui.db
+	have nft || pkgs+=(nftables)            # MSS clamp in qzop's own table
+	have logrotate || pkgs+=(logrotate)     # log size caps
 
 	# de-duplicate
 	local -A seen=()
@@ -85,7 +96,7 @@ install_deps() {
 		uniq+=("$p")
 	done
 	if ((${#uniq[@]} == 0)); then
-		ok "all diagnostic dependencies present"
+		ok "all dependencies present"
 		return 0
 	fi
 	info "installing missing packages: ${uniq[*]}"
@@ -176,7 +187,16 @@ install_tree() {
 		[[ -e "$old" ]] && mv -T -- "$old" "$QZOP_PREFIX"
 		fail "could not install into $QZOP_PREFIX (previous version restored)"
 	fi
-	rm -rf -- "$old"
+	# kept for `qzop --update --revert`, unless this was a re-install of the
+	# same commit: then the version before it is worth more
+	if [[ -d "$old" ]]; then
+		if [[ -d "$QZOP_PREFIX.prev" && -n "$SRC_COMMIT" ]] && grep -qxF "commit=$SRC_COMMIT" "$old/INSTALL_INFO" 2>/dev/null; then
+			rm -rf -- "$old"
+		else
+			rm -rf -- "$QZOP_PREFIX.prev"
+			mv -T -- "$old" "$QZOP_PREFIX.prev"
+		fi
+	fi
 	mkdir -p -- "$(dirname -- "$QZOP_BIN")"
 	ln -sfn -- "$QZOP_PREFIX/qzop" "$QZOP_BIN"
 	ok "installed to $QZOP_PREFIX, command: $QZOP_BIN"
@@ -260,7 +280,7 @@ uninstall() {
 		removed=1
 	done
 	((removed)) && ok "qzop-guardian / qzop-logrotate timers removed"
-	rm -f -- /run/qzop/status.json /run/qzop/dns-stale.tsv
+	rm -f -- /run/qzop/status.json /run/qzop/dns-stale.tsv /var/lib/qzop/converge.env
 	remove_hooks
 	if have systemctl && [[ -d /run/systemd/system ]]; then systemctl daemon-reload >/dev/null 2>&1 || true; fi
 	[[ -L "$QZOP_BIN" ]] && rm -f -- "$QZOP_BIN"
@@ -279,7 +299,7 @@ uninstall() {
 }
 
 main() {
-	local local_dir="" deps=1 action=install purge=0
+	local local_dir="" deps=1 action=install purge=0 converge=1 os_ok=0
 	while (($#)); do
 		case "$1" in
 		--ref)
@@ -291,10 +311,11 @@ main() {
 			local_dir=${1:?--local needs a directory}
 			;;
 		--no-deps) deps=0 ;;
+		--code-only | --no-converge) converge=0 ;;
 		--uninstall) action=uninstall ;;
 		--purge) purge=1 ;;
 		-h | --help)
-			sed -n '2,20p' "${BASH_SOURCE[0]:-/dev/null}" 2>/dev/null || true
+			sed -n '2,30p' "${BASH_SOURCE[0]:-/dev/null}" 2>/dev/null || true
 			return 0
 			;;
 		*) fail "unknown option: $1" ;;
@@ -314,9 +335,9 @@ main() {
 	if [[ -r /etc/os-release ]]; then
 		# shellcheck disable=SC1091
 		. /etc/os-release
-		case "${ID:-}:${ID_LIKE:-}" in
-		ubuntu:* | debian:* | *:*debian*) ok "OS: ${PRETTY_NAME:-$ID}" ;;
-		*) warn "untested OS '${PRETTY_NAME:-unknown}': continuing (Ubuntu/Debian supported)" ;;
+		case "${ID:-}:${VERSION_ID:-}" in
+		ubuntu:24.04 | ubuntu:26.04) ok "OS: ${PRETTY_NAME:-$ID}" os_ok=1 ;;
+		*) warn "'${PRETTY_NAME:-unknown}' is not supported (Ubuntu 24.04 and 26.04 are): installing the command only" ;;
 		esac
 	fi
 
@@ -352,17 +373,30 @@ main() {
 	local v
 	v=$("$QZOP_BIN" --version 2>&1) || fail "post-install check failed: $v"
 	ok "verified: $v"
+	local rc=0
+	if ((!converge || !os_ok)); then
+		info "this host's settings are as before; see what qzop would set up: sudo qzop --converge --dry-run"
+	elif [[ ! -f "$QZOP_PREFIX/lib/converge.sh" ]]; then
+		info "this version has no --converge (it came with 2.1): set the host up with sudo qzop --apply"
+	else
+		info "setting this host up (qzop --converge) ..."
+		"$QZOP_BIN" --converge --yes || rc=$?
+		case "$rc" in
+		0) ok "this host is set up" ;;
+		4) warn "installed, but a step failed and was undone (see the table above); try again: sudo qzop --converge" ;;
+		*) warn "installed, but qzop --converge ended with rc $rc; see: sudo qzop --converge --dry-run" ;;
+		esac
+	fi
 	cat >&2 <<EOF
 
-  Next steps:
-    sudo qzop --doctor           # dependency / environment check
-    sudo qzop --audit            # read-only deep audit + health score
-    sudo qzop --apply --dry-run  # every module's evidence-based plan, nothing written
-    sudo qzop --apply            # baseline + kernel/dns/backhaul/disk/guardian, verified
-    sudo qzop --status           # one-screen dashboard (--watch to keep refreshing)
-    sudo qzop                    # interactive menu
+  Next:
+    sudo qzop --status                   # one-screen dashboard (--watch to keep refreshing)
+    sudo qzop --audit                    # read-only deep audit + health score
+    sudo qzop --tune-tunnels --dry-run   # tunnel MTUs against the measured path (restarts tunnels, so by hand)
+    sudo qzop --update                   # later: newest version + the same setup step
 
 EOF
+	return "$rc"
 }
 
 main "$@"

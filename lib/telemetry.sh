@@ -1062,8 +1062,8 @@ _tm_kill() {
 
 # tm_assemble KIND SOURCE START_MS < collector lines -> the document; rc 3 = partial
 tm_assemble() {
-	local kind=$1 src=$2 t0=$3 l s c d at="" ended=0 now ne=0 iso
-	local -a out=()
+	local kind=$1 src=$2 t0=$3 l s c d k at="" ended=0 now ne=0 iso
+	local -a out=() w=()
 	local -A need=()
 	while IFS= read -r l; do
 		case "$l" in
@@ -1098,6 +1098,20 @@ tm_assemble() {
 	out+=("schema"$'\t'"qzop.$kind" "schema_version"$'\t'"$JS_SCHEMA_VERSION" "qzop_version"$'\t'"$QZOP_VERSION"
 		"generated_at"$'\t'"$iso" "generated_at_unix"$'\t'"$at" "source"$'\t'"$src"
 		"window_s"$'\t'"$TM_WINDOW" "duration_ms"$'\t'"$((now - t0))" "complete"$'\t'"$((ne == 0))")
+	qz_load_install_info
+	out+=("qzop_commit"$'\t'"$QZOP_COMMIT" "qzop_ref"$'\t'"$QZOP_REF")
+	if converge_last; then
+		out+=("converge.result"$'\t'"${CV_LAST[result]:-}" "converge.version"$'\t'"${CV_LAST[version]:-}"
+			"converge.commit"$'\t'"${CV_LAST[commit]:-}" "converge.at_unix"$'\t'"${CV_LAST[at]:-}"
+			"converge.snapshot"$'\t'"${CV_LAST[snapshot]:-}")
+		if [[ "${CV_LAST[result]:-}" == ok && "${CV_LAST[version]:-}" == "$QZOP_VERSION" && "${CV_LAST[commit]:-}" == "$QZOP_COMMIT" ]]; then
+			out+=("converge.current"$'\t'1)
+		fi
+		for k in failed skipped; do
+			IFS=, read -r -a w <<<"${CV_LAST[$k]:-}"
+			for s in "${!w[@]}"; do out+=("converge.${k}_steps.$s"$'\t'"${w[s]}"); done
+		done
+	fi
 	[[ "$src" == guardian ]] && out+=("refresh_interval_s"$'\t'"$(_tm_interval)")
 	printf '%s\n' "${out[@]}" | js_render "$kind"
 	((ne == 0)) || return 3

@@ -1470,7 +1470,8 @@ backhaul_apply() {
 			BT_REVERTED+=("$u: could not be disabled")
 		fi
 	done
-	_bt_write_state
+	# converge changes no mtu: what is on record about an earlier change stays
+	if ((!QZ_CONVERGE)) || [[ ! -f "$(bt_path "$BT_F_STATE")" ]]; then _bt_write_state; fi
 	_bt_partial
 	return 0
 }

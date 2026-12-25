@@ -468,7 +468,7 @@ _gd_deadman_hook() {
 # rolled-back transaction: SSH must listen, else start (never restart) sshd
 # and freeze every further action.
 _gd_deadman_check() { # RESOURCE [TXN_RESULT]
-	local after u undone="nothing to roll back"
+	local after u="" undone="nothing to roll back"
 	[[ -n "$GD_SSH0" ]] || return 0
 	after=$(gd_ssh_ports)
 	if gd_ssh_ok "$GD_SSH0" "$after" && [[ ! -e "$QZOP_GD_STATE_DIR/deadman" ]]; then
@@ -483,16 +483,24 @@ _gd_deadman_check() { # RESOURCE [TXN_RESULT]
 	esac
 	gd_x_set global deadman "$GD_NOW"
 	gd_event "$1" deadman deadman "SSH ports before '$GD_SSH0', after '${after:-none}': $undone, all guardian actions frozen"
-	after=$(gd_ssh_ports)
-	if ! gd_ssh_ok "$GD_SSH0" "$after" && has_systemd; then
-		for u in ssh.socket ssh.service sshd.service; do
-			# only what the admin enabled, and only if it is down: never a restart
-			if qz_svc_enabled "$u" && ! qz_svc_active "$u"; then
-				run_to 30 systemctl start "$u" >/dev/null 2>&1 && gd_event "$1" deadman started "$u was down: started (not restarted)"
-			fi
-		done
-	fi
+	while IFS= read -r u; do
+		[[ -z "$u" ]] || gd_event "$1" deadman started "$u was down: started (not restarted)"
+	done < <(gd_ssh_rescue)
 	return 1
+}
+
+# Still not back after the rollback: start what is down of it -> the names
+gd_ssh_rescue() {
+	local u
+	has_systemd || return 0
+	! gd_ssh_ok "$GD_SSH0" "$(gd_ssh_ports)" || return 0
+	for u in ssh.socket ssh.service sshd.service; do
+		# only what the admin enabled, and only if it is down: never a restart
+		if qz_svc_enabled "$u" && ! qz_svc_active "$u"; then
+			run_to 30 systemctl start "$u" >/dev/null 2>&1 && echo "$u"
+		fi
+	done
+	return 0
 }
 
 # ===========================================================================
@@ -1424,6 +1432,14 @@ WantedBy=timers.target"
 	GD_FILE_ORDER=("$GD_UNIT_DIR/$GD_SVC" "$GD_UNIT_DIR/$GD_TIMER" "$GD_UNIT_DIR/$GD_LR_SVC" "$GD_UNIT_DIR/$GD_LR_TIMER")
 }
 
+# rc 0 when FILE on disk says something else than TEXT. Comments do not count:
+# the first line names the version that wrote it, and a new version alone is no
+# reason to touch a unit.
+_gd_unit_differs() { # FILE TEXT
+	[[ -f "$1" ]] || return 0
+	[[ "$(grep -v '^[[:space:]]*\(#\|$\)' "$1" || true)" != "$(grep -v '^[[:space:]]*\(#\|$\)' <<<"$2" || true)" ]]
+}
+
 guardian_backup_roots() {
 	local f
 	for f in "$GD_UNIT_DIR/$GD_SVC" "$GD_UNIT_DIR/$GD_TIMER" "$GD_UNIT_DIR/$GD_LR_SVC" "$GD_UNIT_DIR/$GD_LR_TIMER"; do
@@ -1441,6 +1457,12 @@ guardian_plan() {
 		printf '  %sRun "qzop --guardian-tick" from cron instead if you want it.%s\n' "$C_DIM" "$C_RESET"
 		return 10
 	fi
+	# converge keeps the interval somebody chose with --interval
+	if ((QZ_CONVERGE)); then
+		local iv
+		iv=$(sed -n 's/^OnUnitInactiveSec=\([0-9]*\)min$/\1/p' "$(gd_path "$GD_UNIT_DIR/$GD_TIMER")" 2>/dev/null | tail -n1)
+		if is_uint "$iv" && ((iv >= 2 && iv <= 10)); then GD_INTERVAL=$iv; fi
+	fi
 	_gd_render_units
 	local f t
 	if ((GD_REMOVE)); then
@@ -1452,7 +1474,7 @@ guardian_plan() {
 		done
 	else
 		for f in "${GD_FILE_ORDER[@]}"; do
-			if [[ "$(cat "$(gd_path "$f")" 2>/dev/null)" != "${GD_FILE[$f]}" ]]; then
+			if _gd_unit_differs "$(gd_path "$f")" "${GD_FILE[$f]}"; then
 				GD_ACTIONS_L+=("write $f")
 			fi
 		done
@@ -1490,9 +1512,11 @@ guardian_apply() {
 		tm_guardian_forget
 		run_to 60 systemctl daemon-reload || true
 		log_ok "qzop-guardian removed (state and audit trail kept in $QZOP_GD_STATE_DIR, $(gd_log_file))"
+		log_info "qzop --update installs it again, unless $QZOP_CONFIG says QZOP_CONVERGE_SKIP=guardian"
 		return 0
 	fi
 	for f in "${GD_FILE_ORDER[@]}"; do
+		_gd_unit_differs "$(gd_path "$f")" "${GD_FILE[$f]}" || continue
 		printf '%s\n' "${GD_FILE[$f]}" | qz_write_file "$(gd_path "$f")" 0644 || return 1
 	done
 	if have systemd-analyze && ! run_to 30 systemd-analyze verify "$(gd_path "$GD_UNIT_DIR/$GD_TIMER")" >/dev/null 2>&1; then

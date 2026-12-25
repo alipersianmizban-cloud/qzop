@@ -22,7 +22,7 @@ _QZOP_COMMON_LOADED=1
 # ---------------------------------------------------------------------------
 # Constants & tunables (all overridable through the environment)
 # ---------------------------------------------------------------------------
-QZOP_VERSION="2.0.0"
+QZOP_VERSION="2.1.0"
 QZOP_PHASE="5"
 : "${QZOP_CONFIG:=/etc/qzop/qzop.conf}"
 : "${QZOP_HOME:=/opt/qzop}"
@@ -119,7 +119,7 @@ qz_enable_file_log() {
 # ---------------------------------------------------------------------------
 # Never `source`d: only KEY=VALUE lines for whitelisted keys are accepted, and
 # a variable already set in the environment always wins over the file.
-_QZ_CONFIG_KEYS=" QZOP_ROLE QZOP_BACKUP_KEEP QZOP_BASELINE_KEEP QZOP_GUARD_KEEP QZOP_REASSERT_HOOK QZOP_REASSERT_SECS QZOP_GUARD_FAST QZOP_GUARD_OVERWRITE QZOP_DNS_TEST_DOMAIN QZOP_DNS_STALE QZOP_FQ_NICS QZOP_LIVE_BPS QZOP_IDLE_BURN_CPU QZOP_REPO QZOP_UPDATE_REF QZOP_TXQUEUELEN QZOP_GUARD_INTERVAL QZOP_GUARD_RATE QZOP_GUARD_BREAKER QZOP_GUARD_BACKOFF QZOP_GUARD_BACKOFF_MAX QZOP_GUARD_FREEZE QZOP_GUARD_DISK_PCT QZOP_GUARD_DISK_CLEAR QZOP_GUARD_DNS_BENCH QZOP_GUARD_DNS_VERIFY QZOP_GUARD_PMTU QZOP_GUARD_CONFIRM QZOP_GUARD_CHECKS QZOP_LOCK_WAIT QZOP_SYSLOG_CAP "
+_QZ_CONFIG_KEYS=" QZOP_ROLE QZOP_BACKUP_KEEP QZOP_BASELINE_KEEP QZOP_GUARD_KEEP QZOP_REASSERT_HOOK QZOP_REASSERT_SECS QZOP_GUARD_FAST QZOP_GUARD_OVERWRITE QZOP_DNS_TEST_DOMAIN QZOP_DNS_STALE QZOP_FQ_NICS QZOP_LIVE_BPS QZOP_IDLE_BURN_CPU QZOP_REPO QZOP_UPDATE_REF QZOP_TXQUEUELEN QZOP_GUARD_INTERVAL QZOP_GUARD_RATE QZOP_GUARD_BREAKER QZOP_GUARD_BACKOFF QZOP_GUARD_BACKOFF_MAX QZOP_GUARD_FREEZE QZOP_GUARD_DISK_PCT QZOP_GUARD_DISK_CLEAR QZOP_GUARD_DNS_BENCH QZOP_GUARD_DNS_VERIFY QZOP_GUARD_PMTU QZOP_GUARD_CONFIRM QZOP_GUARD_CHECKS QZOP_LOCK_WAIT QZOP_SYSLOG_CAP QZOP_CONVERGE_SKIP "
 
 # keys used in shell arithmetic: anything but digits is refused (`1.5` would
 # abort a run under set -e, a name would silently evaluate to 0)
@@ -142,7 +142,7 @@ qz_load_config() {
 			log_warn "$f: ignoring unknown key $key"
 			continue
 		}
-		[[ "$val" =~ ^[A-Za-z0-9._/:-]*$ ]] || {
+		[[ "$val" =~ ^[A-Za-z0-9._/:,-]*$ ]] || {
 			log_warn "$f: ignoring $key (unsafe characters)"
 			continue
 		}
@@ -605,8 +605,33 @@ require_bash() {
 qz_bin() {
 	local b
 	b=$(command -v qzop 2>/dev/null || true)
+	# a PATH without /usr/local/bin (cron) must not change what the units say
+	[[ -n "$b" || ! -x "${QZOP_BIN_LINK:-/usr/local/bin/qzop}" ]] || b=${QZOP_BIN_LINK:-/usr/local/bin/qzop}
 	[[ -n "$b" ]] || b="$QZOP_HOME/qzop"
 	printf '%s\n' "$b"
+}
+
+# Which commit is installed: QZOP_COMMIT / QZOP_REF from INSTALL_INFO, which
+# the installer and --update write ("unknown" in a checkout). No processes.
+QZOP_COMMIT=unknown QZOP_REF=unknown
+qz_load_install_info() {
+	local k v f="$QZOP_HOME/INSTALL_INFO"
+	QZOP_COMMIT=unknown QZOP_REF=unknown
+	[[ -r "$f" ]] || return 0
+	while IFS='=' read -r k v; do
+		case "$k" in
+		commit) QZOP_COMMIT=${v:-unknown} ;;
+		ref) QZOP_REF=${v:-unknown} ;;
+		esac
+	done <"$f"
+	return 0
+}
+
+# One line, "qzop VERSION (...)": --update of every release reads the first two
+# words of it from a tree it is about to install.
+qz_version_line() {
+	qz_load_install_info
+	printf 'qzop %s (commit %s, ref %s)\n' "$QZOP_VERSION" "$QZOP_COMMIT" "$QZOP_REF"
 }
 
 is_root() { [[ "${EUID:-$(id -u)}" -eq 0 ]]; }
@@ -816,12 +841,49 @@ _qz_pid_start() {
 # qz_lock_try: like qz_lock_acquire, but rc 1 (holder pid in QZOP_LOCK_HOLDER)
 # instead of exiting when another instance holds the lock (qzop-guardian
 # skips a tick rather than queueing behind an admin's run).
+#
+# Hand-over: --update starts the qzop it just installed while it holds the
+# lock itself, with QZOP_LOCK_INHERIT naming the open lock (a file descriptor
+# both share, or "dir"). It is checked, not believed, and never released by
+# the child: the lock stays with the process that took it.
 QZOP_LOCK_HOLDER=""
+_QZOP_LOCK_BORROWED=0
+_qz_lock_inherit() {
+	local h=${QZOP_LOCK_INHERIT:-} p="" a
+	unset QZOP_LOCK_INHERIT
+	[[ -n "$h" ]] || return 1
+	if is_uint "$h"; then
+		[[ "$(readlink -f "/proc/$$/fd/$h" 2>/dev/null)" == "$(readlink -f "$QZOP_LOCK_FILE" 2>/dev/null)" ]] || return 1
+		flock -n "$h" 2>/dev/null || return 1
+		QZOP_LOCK_FD=$h
+	elif [[ "$h" == dir && -r "$QZOP_LOCK_FILE.d/pid" ]]; then
+		read -r p _ <"$QZOP_LOCK_FILE.d/pid" || true
+		# held by an ancestor (not always the parent: the menu's subshells)
+		a=$PPID
+		while [[ -n "$p" && "$a" != "$p" ]]; do
+			a=$(sed 's/^.*) [^ ]* \([0-9]*\) .*$/\1/' "/proc/$a/stat" 2>/dev/null) || return 1
+			is_uint "$a" && ((a > 1)) || return 1
+		done
+		[[ -n "$p" ]] || return 1
+		_QZOP_LOCK_DIR="$QZOP_LOCK_FILE.d"
+	else
+		return 1
+	fi
+	_QZOP_LOCK_BORROWED=1
+	return 0
+}
+
+# What a child started by the lock holder gets as QZOP_LOCK_INHERIT
+qz_lock_handle() {
+	if [[ -n "$QZOP_LOCK_FD" ]]; then echo "$QZOP_LOCK_FD"; elif [[ -n "$_QZOP_LOCK_DIR" ]]; then echo dir; fi
+}
+
 qz_lock_try() {
 	local lock=$QZOP_LOCK_FILE
 	# Re-entrant: a nested call (e.g. auto-rollback inside a module run) keeps
 	# the lock this process already holds.
 	[[ -n "$QZOP_LOCK_FD" || -n "$_QZOP_LOCK_DIR" ]] && return 0
+	_qz_lock_inherit && return 0
 	if have flock; then
 		# Open read-write without truncating, so a waiting process never
 		# wipes the PID written by the current holder.
@@ -949,6 +1011,7 @@ qz_nolock() {
 }
 
 qz_lock_release() {
+	((_QZOP_LOCK_BORROWED)) && return 0
 	if [[ -n "$QZOP_LOCK_FD" ]]; then
 		flock -u "$QZOP_LOCK_FD" 2>/dev/null || true
 		{ exec {QZOP_LOCK_FD}>&-; } 2>/dev/null || true

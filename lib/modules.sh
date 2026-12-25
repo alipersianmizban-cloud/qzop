@@ -62,6 +62,14 @@ qz_module_by_flag() {
 # Runner mode, visible to modules: apply | dry-run | verify
 QZ_MOD_MODE=apply
 
+# 1 while lib/converge.sh plans and applies. The modules then only add what is
+# missing or of an older qzop, and keep every value an earlier run saved:
+# another RTT, another resolver benchmark or a busy minute is no reason to
+# rewrite a file or restart a service on a host that has converged already.
+# Measuring again is what the --tune-* commands are for.
+# shellcheck disable=SC2034  # read by the modules
+QZ_CONVERGE=0
+
 # Set by a module during apply/verify, read by the runner:
 #   QZ_MOD_PARTIAL       why a part of the change was reverted on its own while
 #                        the rest stays (one tunnel of several)

@@ -8,7 +8,7 @@ qzop never applies static templates. Every finding and (from Phase 2 on) every
 change is derived from live measurements taken on the server itself. Every
 state-changing action is snapshotted first and can be rolled back.
 
-> **Status: v2.0.0 (fleet observability: versioned JSON, `/run/qzop/status.json` at every guardian tick).** Deep read-only profiler with a
+> **Status: v2.1.0 (one setup step, `--converge`, for new servers, updates and by hand).** Deep read-only profiler with a
 > health score; snapshots and rollback; an adaptive kernel / socket / conntrack /
 > NIC+TUN tuner (`--tune-kernel`); a measured local DNS cache that xray uses
 > through the OS resolver (`--tune-dns`); a Backhaul tunnel optimizer
@@ -23,8 +23,8 @@ state-changing action is snapshotted first and can be rolled back.
 ```bash
 curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash
 sudo qzop --audit                 # read-only: evidence + health score
-sudo qzop --apply --dry-run       # what every module would change, and why
-sudo qzop --apply                 # baseline, then kernel -> dns -> tunnels -> disk -> guardian
+sudo qzop --converge --dry-run    # what this version would still set up here (after an install: nothing)
+sudo qzop --tune-tunnels --dry-run   # tunnel MTUs against the measured path; by hand, it restarts tunnels
 sudo qzop --status                # one-screen dashboard, printed once (--watch to refresh)
 sudo qzop --audit --compare <baseline-id>   # IMPROVED / UNCHANGED / REGRESSED
 ```
@@ -38,12 +38,16 @@ curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/in
 Options go after `bash -s --`, for example to install a specific branch or tag:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash -s -- --ref v2.0.0
+curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash -s -- --ref v2.1.0
 ```
 
+That one command also **sets the server up**: after the files are in place it runs
+`qzop --converge --yes` (below). `--code-only` (or `--no-converge`) installs just
+the command. On anything but Ubuntu 24.04 / 26.04 only the command is installed.
+
 The installer puts qzop in `/opt/qzop`, links `/usr/local/bin/qzop`, installs
-only missing lightweight diagnostic packages (`iproute2`, `dnsutils`, `jq`,
-`iputils-ping`, `ethtool`; skip with `--no-deps`), checks every file with
+only missing lightweight packages (`iproute2`, `dnsutils`, `jq`, `iputils-ping`,
+`ethtool`, `python3`, `nftables`, `logrotate`; skip with `--no-deps`), checks every file with
 `bash -n`, swaps the install directory with renames, and verifies the result.
 Uninstall with `sudo bash /opt/qzop/install.sh --uninstall`: the command, `/opt/qzop`
 the qzop-guardian/qzop-logrotate timers, the tunnel start hook and the opt-in
@@ -57,18 +61,69 @@ Each release (`vX.Y.Z` tag) also publishes `qzop-vX.Y.Z.tar.gz`, `install.sh` an
 `SHA256SUMS` on the GitHub release page, for offline installs:
 
 ```bash
-sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v2.0.0.tar.gz
+sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v2.1.0.tar.gz
+```
+
+### Converge: the same setup everywhere
+
+`install.sh`, `qzop --update` and an admin run the same function, so a server
+updated for a year ends up like a new one.
+
+```bash
+sudo qzop --converge --dry-run     # what is missing here, and why; changes nothing
+sudo qzop --converge               # do it (--yes: do not ask)
+```
+
+| Step | What it brings |
+|---|---|
+| `hosts` | one `127.0.1.1 <hostname>` line, only if the name does not resolve |
+| `kernel` | sysctl, conntrack, `fq`, `txqueuelen`, open-file limits (`--tune-kernel`) |
+| `dns` | the dnsmasq cache; `use-stale-cache` on Iran relays only (`--tune-dns`) |
+| `tunnels` | start hook, open-file limit and MSS clamp of each `backhaul*` unit |
+| `disk` | journald cap, log rotation, log size caps, a 1 GiB swapfile if RAM ≤ 2 GiB, there is no swap and ≥ 4 GiB are free |
+| `guardian` | the qzop-guardian and hourly logrotate timers |
+
+- **Only what is missing or was written by an older qzop changes.** Values that
+  an earlier run measured and saved stay, whatever this moment's load looks
+  like; `--tune-kernel` / `--tune-dns` measure again. A new key is added when
+  live evidence calls for it (e.g. `fq` drops at the per-flow limit), then stays.
+- **A host that has it all is not touched**: no snapshot, no write, no reload, no
+  nft or qdisc change.
+- **One snapshot, then step by step**: apply, live verify, check that sshd still
+  listens where it did. A step that fails is undone alone and the others go on:
+  exit code **4**. `qzop --rollback <id>` undoes the whole run.
+- **Never**: a tunnel or rtun restart, an MTU, `x-ui.db`, sshd, or an opt-in
+  (`--fast-boot`, `--lock-sysctl`, `--udp-rcvbuf`, `--rps-tun`, `--max-orphans`,
+  `--nic-ring`, `--force-xui-dns`). Opt-ins somebody enabled stay as they are.
+- **Leave steps out on one host**: `QZOP_CONVERGE_SKIP=dns,disk` in
+  `/etc/qzop/qzop.conf` (e.g. `guardian` where you removed it), or once with `--skip`.
+
+The table at the end has one line per item: `ok`, `converged`, `skipped` (with
+the reason) or `failed` (with the reason).
+
+One line for a fleet check:
+
+```bash
+qzop --version    # qzop 2.1.0 (commit <40 hex digits>, ref main)
 ```
 
 ### Updating
 
 ```bash
-sudo qzop --update                 # same ref as installed (or QZOP_UPDATE_REF), atomic swap
+sudo qzop --update                 # same ref as installed (or QZOP_UPDATE_REF), atomic swap, then --converge
+sudo qzop --update --dry-run       # download and check it, show what it would change here; installs nothing
+sudo qzop --update --code-only     # only qzop itself (also --no-converge)
 sudo qzop --update --check         # is there a newer commit? (rc 10 = yes)
-sudo qzop --update --ref v2.0.0    # a specific branch / tag / commit
+sudo qzop --update --ref v2.1.0    # a specific branch / tag / commit
 sudo qzop --update --from qzop.tar.gz   # offline / air-gapped servers
-sudo qzop --update --revert        # swap back to the previous install
+sudo qzop --update --revert        # swap back to the previous install (code only)
 ```
+
+The settings are converged by the **new** version, also when the code was current
+already. Exit code 4: updated, but a step failed and was undone. An update *from*
+2.0 or older is still done by the old updater, which knows no `--converge`: run
+`sudo qzop --converge` once afterwards. A host installed with `--ref <commit>` is
+pinned: `--update` says so and stays there until you give it another `--ref`.
 
 The update is staged next to `/opt/qzop` and checked before anything is
 replaced: `gzip -t` catches truncated downloads, archive member names are
@@ -559,6 +614,11 @@ document stays under 64 KiB; a list that had to be cut is named in `truncated`.
 NIC with one queue has only that one entry (`null`, `fq`), which is complete;
 with several queues the root (`mq`) comes first and each `fq` below it has its number.
 
+Since schema 1.1, `qzop_commit` and `qzop_ref` say exactly what is installed, and
+`converge` what its last run ended with: `result` (`ok`, `failed`, `never`),
+`failed_steps`, `skipped_steps`, the `snapshot` to undo it, and `current`: `true`
+only if the installed commit itself ran it and nothing failed.
+
 Some numbers need care: `live_delta.cpu` leaves out what qzop itself used while it
 measured (counted as idle); `boot_cumulative.udp.top_sockets` counts since each
 socket was opened; the `log_*` counts of aborted TCP connections are lower
@@ -658,10 +718,12 @@ sudo tests/test_update.sh  # updater: staging, corrupt/truncated archives, rever
 tests/unit_drift.sh        # re-assert engine, fast path, snapshot pools, sticky keys, /etc/hosts, opt-ins
 sudo tests/unit_net.sh      # packet path: fq flow_limit, snapshot formats, opt-in gates, NIC rings (fake tc/ethtool)
 sudo tests/unit_json.sh     # JSON documents: published schema, hostile values, size and time limits, hung tools, privacy
+sudo tests/unit_converge.sh # --converge: one step undone alone, saved values, strict no-op, lock hand-over
 sudo tests/test_systemd.sh # test VM / CI only: 125 s network-online.target, x-ui untouched by foreign
                            # rollbacks, two tunnels + leftover units, dead upstreams, start hook with
                            # two tunnels + crash loop, renamed TUN, uninstall, opt-in lock + boot unit,
-                           # flow_limit on a real sch_fq, log caps, stale DNS cache, ring timer
+                           # flow_limit on a real sch_fq, log caps, stale DNS cache, ring timer,
+                           # new install, failing steps, upgrades from v1.0.4 and v2.0.0
 sudo tests/smoke.sh        # test VM / CI only: really applies and rolls back Phases 2-5
                            # (fake TUN tunnels + a veth peer in a netns for --tune-tunnels,
                            #  --apply, guardian drift heal / breaker / dead-man / DNS fail-safe)
@@ -670,11 +732,11 @@ sudo tests/smoke.sh        # test VM / CI only: really applies and rolls back Ph
 ### Releasing
 
 ```bash
-git tag -a v2.0.0 -m "qzop v2.0.0" && git push origin v2.0.0
+git tag -a v2.1.0 -m "qzop v2.1.0" && git push origin v2.1.0
 ```
 
 The `release` workflow re-runs ShellCheck and the unit tests, checks that the
-tag equals `QZOP_VERSION`, and publishes `qzop-v2.0.0.tar.gz`, `install.sh` and
+tag equals `QZOP_VERSION`, and publishes `qzop-v2.1.0.tar.gz`, `install.sh` and
 `SHA256SUMS` on the GitHub release.
 ```
 

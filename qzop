@@ -10,6 +10,7 @@
 # Phase 5: qzop-guardian (closed-loop self-healing), --status dashboard,
 #          --audit --compare, unified --apply, opt-in MSS clamping.
 # v2.0:    versioned JSON for a fleet monitor (--status --json, /run/qzop/status.json).
+# v2.1:    one converge step for new installs, --update and by hand (lib/converge.sh).
 # v1.1.0:  zero-drift self-healing (qzop-reassert@ hook, guardian fast path).
 # https://github.com/alipersianmizban-cloud/qzop    License: MIT
 #
@@ -56,6 +57,8 @@ source "$QZOP_HOME/lib/modules.sh"
 source "$QZOP_HOME/lib/update.sh"
 # shellcheck source=lib/apply.sh
 source "$QZOP_HOME/lib/apply.sh"
+# shellcheck source=lib/converge.sh
+source "$QZOP_HOME/lib/converge.sh"
 
 require_bash
 
@@ -115,8 +118,14 @@ ${C_BOLD}USAGE${C_RESET}
   qzop --list-backups           list snapshots
   qzop --rollback [latest|undo|baseline|ID] [--dry-run] [--diff] [--yes] [--no-restart] [--include-db] [--full]
                                 restore a snapshot (a safety snapshot is taken first)
-  qzop --update [--ref REF] [--from FILE] [--check] [--force] [--revert]
-                                atomic self-update from GitHub (snapshots/config kept)
+  qzop --converge [--dry-run] [--yes] [--skip LIST] [--verbose]
+                                bring this host to what the installed version sets up by
+                                default: only what is missing or outdated, one snapshot, each
+                                step verified and undone alone if it fails; never a tunnel
+                                restart, an MTU, x-ui.db or an opt-in. Nothing to do = no write
+  qzop --update [--ref REF] [--from FILE] [--dry-run] [--code-only] [--check] [--force] [--revert]
+                                atomic self-update from GitHub, then --converge
+                                (--code-only: do not; --dry-run: show both, change nothing)
   qzop --guardian-tick [--dry-run] [--only LIST]
                                 one qzop-guardian pass (what the timer runs)
   qzop --guardian-unfreeze KEY|all
@@ -208,6 +217,7 @@ menu() {
 		printf '  6) Rollback (plan shown first)\n'
 		printf '  7) Doctor (dependency check)\n'
 		printf '  a) Apply everything: kernel -> dns -> backhaul -> disk -> guardian (plans shown first)\n'
+		printf '  v) Converge: add only what this version sets up and the host lacks (plan shown first)\n'
 		printf '  c) Compare live metrics with a snapshot\n'
 		printf '  u) Update qzop (atomic; snapshots and config are kept)\n'
 		printf '  %s-- tuning modules --%s\n' "$C_DIM" "$C_RESET"
@@ -237,6 +247,7 @@ menu() {
 			;;
 		7) (qz_install_traps; doctor) || true ;;
 		a | A) (qz_install_traps; apply_main) || true ;;
+		v | V) (qz_install_traps; converge_main) || true ;;
 		c | C)
 			local cspec=""
 			(qz_install_traps; backup_list) || true
@@ -318,7 +329,8 @@ main() {
 	--nic-ring) nicring_main "${rest[@]}" ;;
 	--doctor) doctor ;;
 	--update | --self-update) update_main "${rest[@]}" ;;
-	--version | -V) printf 'qzop %s (phase %s)\n' "$QZOP_VERSION" "$QZOP_PHASE" ;;
+	--version | -V) qz_version_line ;;
+	--converge) converge_main "${rest[@]}" ;;
 	--help | -h) usage ;;
 	*)
 		local id

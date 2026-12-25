@@ -462,7 +462,8 @@ ${extra:+$extra
 		fi
 	fi
 	# same slack as verify: the active journal file cannot be vacuumed
-	if ((DK_JUSE > $(dk_bytes "$DK_JTARGET") * 125 / 100 + 8388608)); then
+	# (converge: journald holds itself to the cap)
+	if ((!QZ_CONVERGE)) && ((DK_JUSE > $(dk_bytes "$DK_JTARGET") * 125 / 100 + 8388608)); then
 		DK_VACUUM=1
 		_dk_action "journalctl --vacuum-size=$DK_JTARGET --vacuum-time=7d (journal is $(human_bytes "$DK_JUSE"))"
 	fi
@@ -508,7 +509,8 @@ _dk_plan_logrotate() {
 		*)
 			body+=$(dk_lr_block "$p" "$xmax" "$xrot" daily "$su")$'\n'
 			sz=$(stat -c %s -- "$p" 2>/dev/null || echo 0)
-			if ((sz > $(dk_bytes "$xmax"))); then
+			# converge leaves rotating to the hourly timer
+			if ((!QZ_CONVERGE && sz > $(dk_bytes "$xmax"))); then
 				DK_BIG_LOGS+=("$p")
 			fi
 			;;
@@ -579,13 +581,14 @@ $(dk_syslog_conf "$DK_SMALL" "$btmp" "$DK_RSYSLOG_ROTATE" "${files# }" "$dated")
 	for f in "${DK_SL_FILES[@]}"; do
 		sz=$(stat -c %s -- "$f" 2>/dev/null || echo 0)
 		cap=$(dk_syslog_cap "$f" <<<"${DK_FILE[$DK_F_SYSLOG]}")
-		if ((sz > $(dk_bytes "$cap"))); then big_l+=("$f ($(human_bytes "$sz"), cap $cap)") big=1; fi
+		if ((!QZ_CONVERGE && sz > $(dk_bytes "$cap"))); then big_l+=("$f ($(human_bytes "$sz"), cap $cap)") big=1; fi
 	done
 	if ((big)); then
 		DK_SL_NOW=1
 		_dk_action "rotate now (over the cap): ${big_l[*]}"
 	fi
 	# the hourly service of an older qzop does not read this file yet
+	((QZ_CONVERGE)) && return 0 # its guardian step writes that unit
 	f=$(dk_path "$GD_UNIT_DIR/$GD_LR_SVC")
 	if [[ -f "$f" ]] && ! grep -qF "$DK_F_SYSLOG" "$f"; then
 		DK_SL_UNIT=1
@@ -671,7 +674,7 @@ _dk_apply_syslog() {
 }
 
 _dk_plan_apt() {
-	((DK_NO_APT)) && return 0
+	((DK_NO_APT || QZ_CONVERGE)) && return 0
 	have apt-get || return 0
 	if ((DK_APTB >= DK_APT_MIN)); then
 		DK_APT=1
@@ -978,7 +981,7 @@ disk_verify() {
 			if ((use <= $(dk_bytes "$tgt") * 125 / 100 + 8388608)); then
 				_dk_vrow "journal usage" "$(_dk_hb "${st[journal]:-}")" "$(human_bytes "$use")" OK
 			else
-				_dk_vrow "journal usage" "$(_dk_hb "${st[journal]:-}")" "$(human_bytes "$use")" FAIL "over SystemMaxUse=$tgt"
+				_dk_vrow "journal usage" "$(_dk_hb "${st[journal]:-}")" "$(human_bytes "$use")" "$( ((QZ_CONVERGE)) && echo WARN || echo FAIL)" "over SystemMaxUse=$tgt"
 			fi
 		fi
 	else

@@ -534,26 +534,96 @@ _kz_reset() {
 	KZ_UNITS=() KZ_PIDS=() KZ_UNIT_BEFORE=() KZ_PID_BEFORE=() KZ_PID_NAME=() KZ_RPS_BEFORE=()
 	KZ_PAM_SOFT=$KZ_SOFT_FLOOR KZ_SD_SOFT=$KZ_SOFT_FLOOR
 	KZ_RPS="off" KZ_RPS_WHY="" KZ_RPS_DEV="" KZ_RPS_MASK="" KZ_RPS_FLOW=0
+	KZ_SAVED=() KZ_SAVED_ORDER=() KZ_KEEP=0
+	if ((QZ_CONVERGE)); then _kz_load_saved; fi
 	KZ_CT=0 KZ_CT_HASH="" KZ_CT_MODULE=0 KZ_ACTIONS=0 KZ_BBR="" KZ_BBR_MOD="" KZ_FQ="" KZ_UNSUPPORTED="" KZ_LAST_ERR=""
 	_kz_net_reset
 	return 0
 }
 
+# --- converge mode (QZ_CONVERGE=1) -------------------------------------------
+# KZ_KEEP=1: this host has a 99-qzop-net.conf, and what it says stays.
+KZ_KEEP=0
+declare -gA KZ_SAVED=()
+declare -ga KZ_SAVED_ORDER=()
+_kz_load_saved() {
+	local f k v
+	f=$(kz_path "$KZ_F_SYSCTL")
+	[[ -r "$f" ]] || return 0
+	KZ_KEEP=1
+	# "KEY<TAB>PREFIX VALUE" (PREFIX "-" = the key may be missing at boot)
+	while IFS=$'\t' read -r k v; do
+		[[ -n "${KZ_SAVED[$k]+x}" ]] || KZ_SAVED_ORDER+=("$k")
+		KZ_SAVED[$k]=$v
+	done < <(awk '
+		/^[[:space:]]*#/ { next }
+		{ i = index($0, "="); if (!i) next
+		  n = substr($0, 1, i - 1); v = substr($0, i + 1)
+		  gsub(/[[:space:]]/, "", n); p = sub(/^-/, "", n) ? "-" : "+"
+		  gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+		  if (n != "" && v != "") printf "%s\t%s%s\n", n, p, v }' "$f")
+	return 0
+}
+
+# The target of KEY in keep mode: what is saved, or TARGET when nothing is.
+_kz_keep_value() { # KEY TARGET LIVE
+	local s=${KZ_SAVED[$1]:-}
+	s=${s:1}
+	if [[ -z "$s" ]]; then
+		printf '%s\n' "$2"
+	elif [[ "$1" == net.ipv4.ip_local_reserved_ports ]] && ! grep -qs '^# qzop-reserved-before:' "$(kz_path "$KZ_F_SYSCTL")"; then
+		# v1.0.0's list could hold hundreds of ephemeral ports: not kept
+		printf '%s\n' "$2"
+	elif [[ "$1" != net.ipv4.ip_local_reserved_ports ]] || kz_ports_within "$s" "$3"; then
+		kz_norm "$s"
+	else
+		# drifted: ours back, next to what others reserved since
+		kz_ports_canon "$KZ_RES_FOREIGN" "$s"
+	fi
+}
+
+# Saved keys no planning step asked for this time (conntrack not loaded yet
+# after a boot, a quiet hour): they stay in the file.
+_kz_carry() {
+	((KZ_KEEP)) || return 0
+	local k v p
+	if [[ -n "${KZ_SAVED[net.ipv4.ip_local_reserved_ports]:-}" && -z "${KZ_T[net.ipv4.ip_local_reserved_ports]+x}" ]]; then
+		_kz_reserved_foreign
+	fi
+	for k in "${KZ_SAVED_ORDER[@]}"; do
+		[[ -z "${KZ_T[$k]+x}" ]] || continue
+		v=${KZ_SAVED[$k]}
+		p=""
+		[[ "$v" != -* ]] || p="-"
+		_kz_want "$k" "${v:1}" "kept from an earlier run" "$p"
+	done
+	return 0
+}
+
 # _kz_want KEY TARGET "why" [prefix]
 # Registers a sysctl target and classifies it: ok | change | locked | absent
+# | kept (keep mode: saved earlier, not present right now)
 _kz_want() {
-	local k=$1 t v
+	local k=$1 t v why=$3
 	t=$(kz_norm "$2")
+	v=$(kz_live "$k") || v=""
+	if ((KZ_KEEP)) && [[ -n "${KZ_SAVED[$k]:-}" ]]; then
+		local s
+		s=$(_kz_keep_value "$k" "$t" "$v")
+		[[ "$s" == "$t" ]] || why="kept from an earlier run (qzop --tune-kernel measures again)"
+		t=$s
+	fi
 	[[ -n "${KZ_T[$k]+x}" ]] || KZ_KEYS+=("$k")
 	KZ_T[$k]=$t
-	KZ_WHY[$k]=$3
+	KZ_WHY[$k]=$why
 	KZ_PREFIX[$k]=${4:-}
 	if ! v=$(kz_live "$k"); then
 		KZ_BEFORE[$k]="-"
 		KZ_STATE[$k]=absent
+		if ((KZ_KEEP)) && [[ -n "${KZ_SAVED[$k]:-}" ]]; then KZ_STATE[$k]=kept; fi
 	else
 		KZ_BEFORE[$k]=$v
-		if kz_val_same "$k" "$v" "$t"; then
+		if kz_val_same "$k" "$v" "$t" || { ((KZ_KEEP)) && kz_val_meets "$k" "$v" "$t"; }; then
 			# already right; persist only what this system may write at boot
 			if kz_writable "$k"; then KZ_STATE[$k]=ok; else KZ_STATE[$k]=ok-locked; fi
 		elif kz_writable "$k"; then
@@ -1261,6 +1331,7 @@ _kz_plan_conntrack() {
 	pct=$(m_get kernel/conntrack_pct)
 	t=$(kz_conntrack_target "$KZ_MEM_KB" "$cnt" "$(_kz_cur net.netfilter.nf_conntrack_max "$cur")")
 	_kz_want net.netfilter.nf_conntrack_max "$t" "~5% of RAM at 384 B/entry, >=2x live count ($cnt, ${pct:-0}% full)" -
+	t=${KZ_T[net.netfilter.nf_conntrack_max]} # keep mode: the saved one
 	if [[ "${KZ_STATE[net.netfilter.nf_conntrack_max]}" == locked ]]; then
 		_kz_note "conntrack is host-managed here: hash size and load-time options left alone"
 		return 0
@@ -1311,6 +1382,9 @@ _kz_plan_rps() {
 		"$(m_get cpu/netrx_softirqs_window)" "$(m_get cpu/ksoftirqd_max_pct)" "$KZ_RPS_FORCE")
 	KZ_RPS=${dec%%|*}
 	KZ_RPS_WHY=${dec#*|}
+	if ((KZ_KEEP)) && [[ "$KZ_RPS" == on && ! -f "$(kz_path "$KZ_F_RPS")" ]]; then
+		KZ_RPS=off KZ_RPS_WHY="not enabled by an earlier run (qzop --tune-kernel measures again)"
+	fi
 	# Sticky: once qzop enabled RPS the imbalance disappears from the evidence;
 	# keep it unless the operator explicitly says --no-rps.
 	if [[ "$KZ_RPS" == off && -f "$(kz_path "$KZ_F_RPS")" ]] && ((KZ_RPS_FORCE >= 0 && KZ_CPUS >= 2)); then
@@ -1371,7 +1445,9 @@ _kz_plan_netdev() {
 			continue
 		fi
 		t=$(kz_txq_target "$cur" "$base" "$drops" "$verdict")
-		if [[ -z "$t" ]]; then
+		if ((KZ_KEEP)) && _kz_txq_keep "$i" "$cur" "$verdict"; then
+			: # decided there
+		elif [[ -z "$t" ]]; then
 			[[ "$verdict" == STALLED ]] && KZ_QDISC_SKIP+=("$i: tunnel STALLED - a longer queue would only hide the dead reader")
 		else
 			KZ_TXQ[$i]=$t
@@ -1396,6 +1472,20 @@ _kz_plan_netdev() {
 	return 0
 }
 
+# Keep mode, one interface: rc 0 when the rules file already covers it.
+_kz_txq_keep() { # IFACE CUR VERDICT
+	local s="" e
+	while IFS= read -r e; do [[ "${e%%=*}" == "$1" ]] && s=${e#*=}; done < <(_kz_txq_existing)
+	if is_uint "$s"; then
+		KZ_TXQ[$1]=$s KZ_TXQ_BEFORE[$1]=$s KZ_TXQ_WHY[$1]="kept from an earlier run"
+		# a longer queue is fine as it is; a STALLED tunnel's is left alone
+		if [[ "$3" != STALLED ]] && ((${2:-0} < s)); then KZ_TXQ_BEFORE[$1]=$2; fi
+		return 0
+	fi
+	# the rule for all tunnel names covers it
+	[[ "$1" =~ ^(tun|gre|backhaul) && -f "$(kz_path "$KZ_F_TXQ")" ]] && ((${2:-0} >= KZ_TXQ_BASE))
+}
+
 # Units whose open-file limit matters: x-ui (xray inherits it) and backhaul*.
 _kz_units() {
 	local -A seen=()
@@ -1407,6 +1497,12 @@ _kz_units() {
 			break
 		}
 	done
+	# converge: the tunnels' drop-ins, hook and processes are its tunnel step's,
+	# so that undoing one step never touches a file of the other
+	if ((QZ_CONVERGE)); then
+		((${#out[@]})) && printf '%s\n' "${out[@]}"
+		return 0
+	fi
 	for id in "${BH_IDS[@]}"; do
 		u=${BH[$id/unit]:-}
 		[[ "$u" == *.service ]] && out+=("$u")
@@ -1457,6 +1553,7 @@ _kz_plan_limits() {
 	local -a pids=("${XUI_PIDS[@]}" "${XRAY_PIDS[@]}")
 	local id
 	for id in "${BH_IDS[@]}"; do
+		((QZ_CONVERGE)) && break # its tunnel step
 		[[ -n "${BH[$id/pid]:-}" ]] && pids+=("${BH[$id/pid]}")
 	done
 	local -A seen=()
@@ -1504,6 +1601,12 @@ _kz_render_sysctl() {
 			[[ "${KZ_STATE[$k]}" == locked ]] && locked+=" $k"
 		done
 		((${#KZ_QDISC_IFACES[@]})) && qd=" ${KZ_QDISC_IFACES[*]}"
+		if ((KZ_KEEP)); then
+			# a tunnel that is down right now keeps its place
+			for k in $(_kz_saved_meta qdisc); do
+				[[ "$qd " == *" $k "* ]] || iface_exists "$k" || qd+=" $k"
+			done
+		fi
 		printf '# qzop-qdisc:%s\n' "$qd"
 		printf '# qzop-locked:%s\n' "$locked"
 		printf '# qzop-unsupported: %s%s\n' "$(uname -r)" "$KZ_UNSUPPORTED"
@@ -1556,7 +1659,7 @@ _kz_render_txq() {
 	while IFS= read -r e; do
 		n=${e%%=*} v=${e#*=}
 		[[ -n "${seen[$n]:-}" ]] && continue
-		iface_exists "$n" && continue
+		((!KZ_KEEP)) && iface_exists "$n" && continue
 		is_uint "$v" || continue
 		meta+=" $n=$v"
 		body+="ACTION==\"add|move|change\", SUBSYSTEM==\"net\", KERNEL==\"$n\", ATTR{tx_queue_len}=\"$v\""
@@ -1634,10 +1737,52 @@ $(if [[ "$u" == x-ui.service ]]; then printf '[Service]\nLimitNOFILE=%s\n' "$KZ_
 _kz_significant() { grep -v '^[[:space:]]*$' | grep -v '^#' || true; }
 _kz_sig_meta() { grep -E '^[^#]|^# qzop-(qdisc|locked|txq|rps|unsupported|reserved-before|fq|optin):' | grep -v '^[[:space:]]*$' || true; }
 
+_kz_saved_meta() { sed -n "s/^# qzop-$1: *//p" "$(kz_path "$KZ_F_SYSCTL")" 2>/dev/null | head -n1; } # NAME
+
+# Keep mode: rc 0 when FILE lacks something of the rendered text. Notes about
+# the moment it was written (interfaces that were up, keys this kernel
+# release refused) are no reason to write it again.
+_kz_keep_differs() { # PATH CONTENT FILE
+	local w m
+	case "$1" in
+	"$KZ_F_SYSCTL")
+		[[ "$(_kz_significant <"$3" | sed 's/[[:space:]]\+/ /g' | LC_ALL=C sort)" == "$(_kz_significant <<<"$2" | sed 's/[[:space:]]\+/ /g' | LC_ALL=C sort)" ]] || return 0
+		for m in optin reserved-before; do
+			[[ "$(_kz_saved_meta "$m")" == "$(sed -n "s/^# qzop-$m: *//p" <<<"$2" | head -n1)" ]] || return 0
+		done
+		if grep -q '^# qzop-reserved-before:' <<<"$2" && ! grep -q '^# qzop-reserved-before:' "$3"; then return 0; fi
+		m=" $(_kz_saved_meta fq) "
+		for w in $(sed -n 's/^# qzop-fq: *//p' <<<"$2" | head -n1); do
+			[[ "$m" == *" $w "* ]] || return 0
+		done
+		# verify checks the queues listed here: one that qzop is about to
+		# exchange belongs on the list, one that is fq already need not be
+		m=" $(_kz_saved_meta qdisc) "
+		for w in "${KZ_QDISC_IFACES[@]}"; do
+			case "${KZ_QD_BEFORE[$w]:-}" in fq | mq:fq) continue ;; esac
+			[[ "$m" == *" $w "* ]] || return 0
+		done
+		return 1
+		;;
+	"$KZ_F_TXQ")
+		while IFS= read -r w; do
+			grep -qxF -- "$w" "$3" || return 0
+		done < <(_kz_significant <<<"$2")
+		grep -q '^# qzop-txq:' "$3" || return 0
+		return 1
+		;;
+	esac
+	[[ "$(_kz_sig_meta <"$3")" != "$(_kz_sig_meta <<<"$2")" ]]
+}
+
 _kz_file_differs() { # PATH CONTENT
 	local f
 	f=$(kz_path "$1")
 	[[ -f "$f" ]] || return 0
+	if ((KZ_KEEP)); then
+		_kz_keep_differs "$1" "$2" "$f"
+		return
+	fi
 	[[ "$(_kz_sig_meta <"$f")" != "$(_kz_sig_meta <<<"$2")" ]]
 }
 
@@ -1697,8 +1842,10 @@ kernel_plan() {
 	_kz_plan_rps
 	_kz_plan_netdev
 	_kz_plan_fq
-	_kz_plan_rpstun
+	# opt-in RPS on a tunnel: the start hook and the guardian keep it as it is
+	((QZ_CONVERGE)) || _kz_plan_rpstun
 	_kz_plan_limits
+	_kz_carry
 	_kz_render
 
 	# Conflicts: simulate boot with the rendered file in place.
@@ -1750,6 +1897,7 @@ _kz_print_plan() {
 		ok-locked) printf '  %s= %-34s %s (already; host-locked, not persisted)%s\n' "$C_DIM" "$(_kz_dk "$k")" "${KZ_T[$k]}" "$C_RESET" ;;
 		locked) printf '  %s- %-34s %s  [SKIP host-locked, would be %s]%s\n' "$C_DIM" "$(_kz_dk "$k")" "${KZ_BEFORE[$k]}" "${KZ_T[$k]}" "$C_RESET" ;;
 		absent) printf '  %s- %-34s [SKIP not in this kernel]%s\n' "$C_DIM" "$(_kz_dk "$k")" "$C_RESET" ;;
+		kept) printf '  %s= %-34s %s (saved; not present right now)%s\n' "$C_DIM" "$(_kz_dk "$k")" "${KZ_T[$k]}" "$C_RESET" ;;
 		esac
 	done
 	KZ_ACTIONS=$((KZ_ACTIONS + n))
