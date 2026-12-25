@@ -822,6 +822,22 @@ t_fq() {
 	must "start hook: flow_limit back after a tunnel start" wait_fq qztmq "$lim" 25
 	up backhaulqa 1320 || bad "tunnel A back"
 
+	# (3b) what a rollback leaves on a multi-queue NIC: "mq 1:" with pfifo_fast
+	# under it, where a second "replace ... root handle 1: mq" changes nothing
+	tc qdisc del dev qztmq root 2>/dev/null || true
+	tc qdisc replace dev qztmq root handle 1: mq
+	for n in 1 2 3 4; do tc qdisc replace dev qztmq parent "1:$n" pfifo_fast; done
+	tc qdisc replace dev qztmq parent 1:4 sfq
+	attach() { QZOP_HOME=$HERE/.. bash -c 'source "$QZOP_HOME/lib/common.sh"; source "$QZOP_HOME/lib/reassert.sh"; ra_fq_attach qztmq "$(bk_root_qdisc qztmq)"'; }
+	attach >"$T/out" 2>&1 || bad "ra_fq_attach: rc $?"
+	must "explicit mq root: fq on the kernel's queues, an admin's sfq stays" \
+		[ "$(nfq qztmq)/$(tc qdisc show dev qztmq | grep -c '^qdisc sfq ')" == 3/1 ]
+	tc qdisc del dev qztmq root
+	attach >"$T/out" 2>&1 || bad "ra_fq_attach, kernel's own root: rc $?"
+	must "the kernel's own mq root: fq on all 4 queues" [ "$(nfq qztmq)" == 4 ]
+	"$QZ" --guardian-tick --only kernel >"$T/out" 2>&1 || true
+	must "guardian: and flow_limit $lim on them" [ "$(fqs qztmq flow_limit)" == "$lim" ]
+
 	# (4) saved targets and other people's reserved ports survive an overwrite
 	n=$(saved net.core.rmem_max)
 	echo 1111-1112 >/proc/sys/net/ipv4/ip_local_reserved_ports

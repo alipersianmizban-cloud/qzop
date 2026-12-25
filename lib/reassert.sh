@@ -239,6 +239,31 @@ ra_pass_txq() {
 	fi
 }
 
+# ra_fq_attach IFACE KIND: fq in place of the kernel's default queue(s), KIND
+# as bk_root_qdisc names it. A fresh mq root gives every TX queue the default
+# (fq), but only where there is none with a handle yet: "replace" on an
+# explicit "mq 1:" (a rollback leaves one) succeeds and changes nothing. There
+# the queues are exchanged one by one, and only the kernel's own kinds.
+ra_fq_attach() {
+	local i=$1 h q par rc=0
+	if [[ "$2" != mq:* ]]; then
+		run_to 10 tc qdisc replace dev "$i" root fq
+		return
+	fi
+	h=$(run_to 5 tc qdisc show dev "$i" 2>/dev/null | awk '$1 == "qdisc" && $2 == "mq" { print $3; exit }' || true)
+	if [[ -z "$h" || "$h" == 0: ]]; then
+		run_to 10 tc qdisc replace dev "$i" root handle 1: mq
+		return
+	fi
+	while read -r q par; do
+		run_to 10 tc qdisc replace dev "$i" parent "$par" fq || rc=1
+	done < <(run_to 5 tc qdisc show dev "$i" 2>/dev/null | awk -v h="$h" '
+		$1 == "qdisc" && $2 ~ /^(pfifo_fast|pfifo|fq_codel)$/ {
+			for (i = 4; i < NF; i++) if ($i == "parent" && index($(i + 1), h) == 1) print $2, $(i + 1) }')
+	: "$q"
+	return "$rc"
+}
+
 # ra_pass_qdisc IFACE: back to fq when the saved default is fq and a kernel
 # default sits there. An admin's shaping setup (htb, cake, ...) is not ours.
 ra_pass_qdisc() {
@@ -251,11 +276,7 @@ ra_pass_qdisc() {
 		_ra_note "$i:qdisc" "$q" fq 1
 		return 0
 	fi
-	if [[ "$q" == mq:* ]]; then
-		run_to 5 tc qdisc replace dev "$i" root handle 1: mq 2>/dev/null || true
-	else
-		run_to 5 tc qdisc replace dev "$i" root fq 2>/dev/null || true
-	fi
+	ra_fq_attach "$i" "$q" 2>/dev/null || true
 	now=$(bk_root_qdisc "$i")
 	case "$now" in
 	fq | mq:fq) _ra_note "$i:qdisc" "$q" "$now" 1 ;;

@@ -511,7 +511,7 @@ kz_sysctl_bin() {
 declare -ga KZ_KEYS=()
 declare -gA KZ_T=() KZ_WHY=() KZ_BEFORE=() KZ_STATE=() KZ_PREFIX=()
 declare -gA KZ_TXQ=() KZ_TXQ_BEFORE=() KZ_TXQ_WHY=() KZ_QD_BEFORE=()
-declare -ga KZ_QDISC_IFACES=() KZ_QDISC_SKIP=()
+declare -ga KZ_QDISC_IFACES=() KZ_QDISC_SKIP=() KZ_QDISC_REFUSED=()
 declare -gA KZ_FILE=()       # path -> rendered content ("" = not managed)
 declare -ga KZ_FILE_ORDER=()
 declare -ga KZ_CONFLICTS=()  # "file<TAB>line<TAB>key<TAB>value<TAB>ours"
@@ -528,7 +528,7 @@ KZ_PAM_SOFT=1024 KZ_SD_SOFT=1024
 
 _kz_reset() {
 	KZ_KEYS=() KZ_T=() KZ_WHY=() KZ_BEFORE=() KZ_STATE=() KZ_PREFIX=()
-	KZ_TXQ=() KZ_TXQ_BEFORE=() KZ_TXQ_WHY=() KZ_QD_BEFORE=() KZ_QDISC_IFACES=() KZ_QDISC_SKIP=()
+	KZ_TXQ=() KZ_TXQ_BEFORE=() KZ_TXQ_WHY=() KZ_QD_BEFORE=() KZ_QDISC_IFACES=() KZ_QDISC_SKIP=() KZ_QDISC_REFUSED=()
 	KZ_FILE=() KZ_FILE_ORDER=() KZ_CONFLICTS=() KZ_NOTES=()
 	KZ_RES_BEFORE="" KZ_RES_FOREIGN=""
 	KZ_UNITS=() KZ_PIDS=() KZ_UNIT_BEFORE=() KZ_PID_BEFORE=() KZ_PID_NAME=() KZ_RPS_BEFORE=()
@@ -1462,6 +1462,12 @@ _kz_plan_netdev() {
 		# Not where default_qdisc is locked or not visible (LXC): the apply step
 		# leaves queues alone there, so verify must not expect fq either.
 		if have tc && [[ "$KZ_FQ" == yes && ! "${KZ_STATE[net.core.default_qdisc]:-}" =~ ^(locked|absent)$ ]]; then
+			# converge does not try again what the kernel refused before
+			if ((KZ_KEEP)) && [[ "$qd" != fq && "$qd" != mq:fq && " $(_kz_saved_meta qdisc-refused) " == *" $i "* ]]; then
+				KZ_QDISC_REFUSED+=("$i")
+				KZ_QDISC_SKIP+=("$i: qdisc stays $qd, this kernel refused fq there earlier (qzop --tune-kernel tries again)")
+				continue
+			fi
 			case "$qd" in
 			fq | mq:fq) KZ_QDISC_IFACES+=("$i") ;;
 			pfifo_fast | fq_codel | pfifo | mq:pfifo_fast | mq:fq_codel | mq:pfifo | mq:-) KZ_QDISC_IFACES+=("$i") ;;
@@ -1608,6 +1614,7 @@ _kz_render_sysctl() {
 			done
 		fi
 		printf '# qzop-qdisc:%s\n' "$qd"
+		((${#KZ_QDISC_REFUSED[@]} == 0)) || printf '# qzop-qdisc-refused: %s\n' "${KZ_QDISC_REFUSED[*]}"
 		printf '# qzop-locked:%s\n' "$locked"
 		printf '# qzop-unsupported: %s%s\n' "$(uname -r)" "$KZ_UNSUPPORTED"
 		_kz_net_meta
@@ -2121,12 +2128,7 @@ _kz_apply_netdev() {
 				continue
 				;;
 			esac
-			if [[ "${KZ_QD_BEFORE[$i]}" == mq:* ]]; then
-				# a fresh mq root creates one default_qdisc (fq) child per TX queue
-				out=$(run_to 10 tc qdisc replace dev "$i" root handle 1: mq 2>&1) || true
-			else
-				out=$(run_to 10 tc qdisc replace dev "$i" root fq 2>&1) || true
-			fi
+			out=$(ra_fq_attach "$i" "${KZ_QD_BEFORE[$i]}" 2>&1) || true
 			case "$(bk_root_qdisc "$i")" in
 			fq | mq:fq)
 				log_ok "qdisc $i ${KZ_QD_BEFORE[$i]} -> $(bk_root_qdisc "$i")"
@@ -2135,6 +2137,7 @@ _kz_apply_netdev() {
 			*)
 				# BBR paces internally (>= 4.13): fq is an improvement, not a requirement
 				log_warn "qdisc on $i stays $(bk_root_qdisc "$i") ${out:+($out)}: BBR still paces internally"
+				KZ_QDISC_REFUSED+=("$i")
 				rerender=1
 				;;
 			esac

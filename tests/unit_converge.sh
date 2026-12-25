@@ -93,6 +93,24 @@ no_ "kernel: a queue that is fq already is not" _kz_keep_differs "$KZ_F_SYSCTL" 
 KZ_QDISC_IFACES=(eth0 eth1)
 yes_ "kernel: a queue about to become fq is" _kz_keep_differs "$KZ_F_SYSCTL" "$same" "$S"
 
+# a NIC whose kernel refused fq: not on every run again
+(
+	DEFAULT_NIC=lo TUN_IFACES=() KZ_FQ=yes KZ_KEEP=1
+	kz_has_cap() { return 0; }
+	have() { return 0; }
+	bk_root_qdisc() { echo "$QD"; }
+	plan_qd() { KZ_QDISC_IFACES=() KZ_QDISC_REFUSED=() KZ_QDISC_SKIP=() QD=$1 && _kz_plan_netdev && echo "${KZ_QDISC_IFACES[*]}/${KZ_QDISC_REFUSED[*]}"; }
+	eq "kernel: a default queue is planned" "$(plan_qd mq:pfifo_fast)" "lo/"
+	sed -i '1a # qzop-qdisc-refused: lo' "$S"
+	eq "kernel: one that was refused is not" "$(plan_qd mq:pfifo_fast)" "/lo"
+	eq "kernel: and is ours again once it is fq" "$(plan_qd mq:fq)" "lo/"
+	KZ_KEEP=0
+	eq "kernel: --tune-kernel tries again" "$(plan_qd mq:pfifo_fast)" "lo/"
+	eq "kernel: the note is not mistaken for the list" "$(_kz_saved_meta qdisc)" "eth0 tun-gone"
+	printf '%s %s\n' "$pass" "$fail" >"$T/n"
+)
+read -r pass fail <"$T/n"
+
 # --- dns: upstreams, Iran, cache, x-ui ---
 C=$R$DZ_F_CONF
 mkdir -p "$(dirname "$C")"
