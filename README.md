@@ -8,7 +8,7 @@ qzop never applies static templates. Every finding and (from Phase 2 on) every
 change is derived from live measurements taken on the server itself. Every
 state-changing action is snapshotted first and can be rolled back.
 
-> **Status: v1.1.0 (zero-drift self-healing: per-tunnel re-assert hook, guardian fast path).** Deep read-only profiler with a
+> **Status: v1.2.0 (packet path: fq flow_limit from evidence, stale DNS cache on Iran relays, system log caps).** Deep read-only profiler with a
 > health score; snapshots and rollback; an adaptive kernel / socket / conntrack /
 > NIC+TUN tuner (`--tune-kernel`); a measured local DNS cache that xray uses
 > through the OS resolver (`--tune-dns`); a Backhaul tunnel optimizer
@@ -38,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/in
 Options go after `bash -s --`, for example to install a specific branch or tag:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash -s -- --ref v1.1.0
+curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash -s -- --ref v1.2.0
 ```
 
 The installer puts qzop in `/opt/qzop`, links `/usr/local/bin/qzop`, installs
@@ -57,7 +57,7 @@ Each release (`vX.Y.Z` tag) also publishes `qzop-vX.Y.Z.tar.gz`, `install.sh` an
 `SHA256SUMS` on the GitHub release page, for offline installs:
 
 ```bash
-sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v1.1.0.tar.gz
+sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v1.2.0.tar.gz
 ```
 
 ### Updating
@@ -65,7 +65,7 @@ sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v1.1.0.tar.gz
 ```bash
 sudo qzop --update                 # same ref as installed (or QZOP_UPDATE_REF), atomic swap
 sudo qzop --update --check         # is there a newer commit? (rc 10 = yes)
-sudo qzop --update --ref v1.1.0    # a specific branch / tag / commit
+sudo qzop --update --ref v1.2.0    # a specific branch / tag / commit
 sudo qzop --update --from qzop.tar.gz   # offline / air-gapped servers
 sudo qzop --update --revert        # swap back to the previous install
 ```
@@ -86,7 +86,8 @@ keys are accepted, with safe characters only, and environment variables win:
 `QZOP_ROLE` (`iran`|`kharej`), `QZOP_BACKUP_KEEP`, `QZOP_DNS_TEST_DOMAIN`,
 `QZOP_LIVE_BPS`, `QZOP_IDLE_BURN_CPU`, `QZOP_REPO`, `QZOP_UPDATE_REF`, `QZOP_TXQUEUELEN`,
 `QZOP_BASELINE_KEEP`, `QZOP_GUARD_KEEP`, `QZOP_REASSERT_HOOK` (`0` = no start hook),
-`QZOP_REASSERT_SECS` (30), `QZOP_LOCK_WAIT`, and the guardian's `QZOP_GUARD_*` keys (see
+`QZOP_REASSERT_SECS` (30), `QZOP_LOCK_WAIT`, `QZOP_DNS_STALE` (3600, `0` = off),
+`QZOP_SYSLOG_CAP` (`0` = off), `QZOP_FQ_NICS` (a further NIC to watch), and the guardian's `QZOP_GUARD_*` keys (see
 below). Numeric keys accept whole numbers only; anything else is reported and
 ignored.
 
@@ -127,6 +128,9 @@ session (`journalctl -fu qzop-apply-<time>` to re-attach).
 | `sudo qzop --tune-kernel --dry-run` | Phase 2: live evidence + the exact plan; changes nothing |
 | `sudo qzop --tune-kernel` | Plan → confirm → snapshot → apply → closed-loop verify (auto-rollback on failure) |
 | `sudo qzop --tune-kernel --verify` | Re-check that every persisted qzop setting is live and survives boot (rc 1 = drift) |
+| `sudo qzop --tune-kernel --no-fq-limit` | fq `flow_limit` back to the kernel's 100 |
+| `sudo qzop --tune-kernel --udp-rcvbuf` / `--rps-tun UNIT` / `--max-orphans` | Opt-ins, each refused without its evidence, sticky, ended by the `--no-` form (see "Packet path") |
+| `sudo qzop --nic-ring [--dry-run] [--rx N] [--tx]` | Opt-in: larger vmxnet3 rings, undone by a timer unless `--nic-ring --confirm` follows; `--revert` undoes a kept one |
 | `sudo qzop --tune-dns --dry-run` | Phase 3: resolver benchmark + poisoning probe + the exact plan; changes nothing |
 | `sudo qzop --tune-dns` | dnsmasq cache + resolv.conf (+ the resolved stub), closed-loop verify, auto-rollback. x-ui.db is left alone (xray's `AsIs` freedom resolves through the OS, i.e. the cache); a dns block / `UseIP` that qzop v1.0.1/v1.0.2 wrote is released once |
 | `sudo qzop --tune-dns --force-xui-dns` | Opt-in, sticky: also write `127.0.0.1:53` into x-ui.db `xrayTemplateConfig.dns` (`--no-xui` ends it) |
@@ -230,6 +234,32 @@ Files it may create (all contain `qzop`, so rollback removes exactly these):
 `/etc/security/limits.d/99-qzop-nofile.conf`, `/etc/systemd/system.conf.d/99-qzop-nofile.conf`,
 `/etc/systemd/system/<unit>.service.d/99-qzop.conf`.
 
+### Packet path (v1.2.0)
+
+| Evidence | Decision |
+|---|---|
+| `flows_plimit` of a NIC's `fq` queues rising (one flow, for example a raw tunnel socket, was full while the queue had room) | **default:** `flow_limit` = 100 ms of the measured peak packet rate, 256 at least, at most 512 (≤ 1 GiB RAM) / 1024 (1–2 GiB) / 2048 (> 2 GiB). `limit 10000p` and all other parameters stay. Never on a TUN |
+| `Udp RcvbufErrors` rising | reported with the sockets concerned. **Opt-in** `--udp-rcvbuf`: `rmem_default` 2 MiB (2–4 GiB RAM) or 4 MiB (> 4 GiB); refused at ≤ 2 GiB. A running xray keeps its old buffers until it opens new sockets |
+| one CPU saturated with network softirq, others idle, low steal | **opt-in** `--rps-tun UNIT`: RPS on that unit's own TUN only, set again by that unit's start hook |
+| `TCPAbortOnMemory`, told apart in the kernel log: `too many orphaned sockets` or `out of memory -- consider tuning tcp_mem` | report only, with `tcp_max_orphans` and `tcp_mem`. **Opt-in** `--max-orphans`: 32768 (2–4 GiB) or 65536 (> 4 GiB), only when orphans are the cause |
+| vmxnet3 `pkts rx OOB` / `rx buf alloc fail` rising | **opt-in** `--nic-ring` (below) |
+
+Queues the kernel made itself (`mq 0:`) cannot be changed in place: the plan says
+so before the one rebuild per queue they need, in which packets waiting at that
+moment are lost. Later changes lose nothing. The start hook and the guardian's
+fast path know the saved `flow_limit` and put it back; snapshots store the `fq`
+parameters of every queue, RPS flow counts and ring sizes. Samples from every
+guardian pass (`/var/lib/qzop/qzop-net.tsv`) cover the hours between two runs.
+
+**`--nic-ring`.** The driver resets the NIC to change a ring and closes it when
+it cannot get the memory. So a systemd timer that restores the old rings (and the
+link and routes, if they were lost) starts before the change and does not depend
+on the SSH session or on qzop. Link, rings, default route and gateway are checked
+right after; one failure restores at once. After 300 s (`--revert-after`) the old
+rings come back unless `sudo qzop --nic-ring --confirm`, run from a **new** SSH
+session, keeps them in `/etc/udev/rules.d/99-qzop-nicring.rules`. The TX ring
+changes only with `--tx` and rising `ring full`. The guardian never does any of this.
+
 ## Phase 3: local DNS cache + 3x-ui sync (`--tune-dns`)
 
 | Evidence | Decision |
@@ -282,6 +312,15 @@ Files it may create: `/etc/dnsmasq.d/99-qzop-dns.conf`,
 then wait for DNS), one line `127.0.1.1 <hostname> # added by qzop` is appended;
 nothing else in the file changes. If cloud-init manages the file
 (`manage_etc_hosts`), it is only reported: an edit would be gone at the next boot.
+
+**Iran relays** (v1.2.0, dnsmasq ≥ 2.90) also get `use-stale-cache=3600`: a name
+that expired less than an hour ago is answered at once and refreshed in the
+background, which may hand out an address the CDN has just retired.
+`QZOP_DNS_STALE=0` turns it off. The cache grows from 10000 to 25000 entries when
+dnsmasq evicted valid entries (≥ 1 % of insertions) and 100 MiB are available.
+`--verify`, `--status` and `--audit --compare` show **answered without waiting**
+(cached + stale); a stale answer also counts as "forwarded", so the plain hit
+ratio would understate it.
 
 **Opt-in `--fast-boot`** (Ubuntu 26.04, canary): its `dnsmasq.service` waits for
 `network-online.target`, up to 120 s without DNS at boot. `sudo qzop --tune-dns
@@ -370,6 +409,7 @@ units qzop disabled; state lives in `/etc/qzop/99-qzop-tunnels.tsv`.
 |---|---|
 | root filesystem size, admin's `SystemMaxUse`, journal storage | `/etc/systemd/journald.conf.d/99-qzop-journal.conf`: `SystemMaxUse` 50M (≤ 12 GiB) or 100M, `MaxRetentionSec=7day` (`RuntimeMaxUse` too when the journal is volatile). A smaller admin cap is kept. journald restarted, journal rotated and vacuumed to the cap |
 | xray `log.access`/`log.error` from the live `config.json`, `dnsmasq.qzop.log`, `/var/log/qzop`, every other logrotate file, log directory permissions | `/etc/logrotate.d/qzop`: `copytruncate` (xray keeps its open fd), `compress`, `maxsize` (20M ×2 on small disks, 50M ×3), `missingok`; paths another file already rotates are skipped (no duplicate-entry errors); `su` where the directory is group/world-writable. Checked with `logrotate -d`; logs already over `maxsize` are rotated once |
+| `btmp`, `syslog`, `kern.log` (the distribution rotates them weekly or monthly, whatever their size) | `/etc/qzop/99-qzop-syslog.logrotate`, run every hour by `qzop-logrotate.timer`: `btmp` at 10M/20M, the others at 20M/50M (≤ / > 12 GiB disk), otherwise the distribution's own options. The files in `/etc/logrotate.d` stay as they are; a log that already has a size limit there is left to it. The plan names the addresses and users that fill `btmp`; sshd is never touched. `QZOP_SYSLOG_CAP=0` turns it off |
 | `/var/cache/apt` | `apt-get clean` from 20 MiB (lock held → skipped, not an error). Nothing under user, panel or x-ui data is touched |
 | virtualization, RAM, swap, free space, root filesystem | `/swapfile.qzop` (1 GiB, `0600`, written with `dd`, `mkswap`, `swapon`) + one `/etc/fstab` line tagged `# qzop-managed` + `vm.swappiness = 10` (`/etc/sysctl.d/99-qzop-disk.conf`) only on a VM/bare metal with ≤ 2 GiB RAM, no swap and ≥ 4 GiB free on ext4/xfs. Never in LXC/Docker/OpenVZ; btrfs/zfs/overlay skipped |
 
@@ -551,9 +591,11 @@ sudo tests/unit_guardian.sh  # backoff, rate limit, breaker + half-open, 2-of-3,
 sudo tests/unit_compare.sh   # compare verdicts/tolerances, baseline pruning, MSS table (nft -c)
 sudo tests/test_update.sh  # updater: staging, corrupt/truncated archives, revert (QZOP_TEST_NETWORK=1 for GitHub)
 tests/unit_drift.sh        # re-assert engine, fast path, snapshot pools, sticky keys, /etc/hosts, opt-ins
+sudo tests/unit_net.sh      # packet path: fq flow_limit, snapshot formats, opt-in gates, NIC rings (fake tc/ethtool)
 sudo tests/test_systemd.sh # test VM / CI only: 125 s network-online.target, x-ui untouched by foreign
                            # rollbacks, two tunnels + leftover units, dead upstreams, start hook with
-                           # two tunnels + crash loop, renamed TUN, uninstall, opt-in lock + boot unit
+                           # two tunnels + crash loop, renamed TUN, uninstall, opt-in lock + boot unit,
+                           # flow_limit on a real sch_fq, log caps, stale DNS cache, ring timer
 sudo tests/smoke.sh        # test VM / CI only: really applies and rolls back Phases 2-5
                            # (fake TUN tunnels + a veth peer in a netns for --tune-tunnels,
                            #  --apply, guardian drift heal / breaker / dead-man / DNS fail-safe)
@@ -562,11 +604,11 @@ sudo tests/smoke.sh        # test VM / CI only: really applies and rolls back Ph
 ### Releasing
 
 ```bash
-git tag -a v1.1.0 -m "qzop v1.1.0" && git push origin v1.1.0
+git tag -a v1.2.0 -m "qzop v1.2.0" && git push origin v1.2.0
 ```
 
 The `release` workflow re-runs ShellCheck and the unit tests, checks that the
-tag equals `QZOP_VERSION`, and publishes `qzop-v1.1.0.tar.gz`, `install.sh` and
+tag equals `QZOP_VERSION`, and publishes `qzop-v1.2.0.tar.gz`, `install.sh` and
 `SHA256SUMS` on the GitHub release.
 ```
 

@@ -100,8 +100,6 @@ trap cleanup EXIT
 
 # ---------------------------------------------------------------------------
 slow_target() { # SECONDS: network-online.target is reached only after that
-	systemctl stop network-online.target 2>/dev/null || true
-	systemctl stop qzop-test-slow.service 2>/dev/null || true
 	printf '[Unit]\nDefaultDependencies=no\nBefore=network-online.target\n[Service]\nType=oneshot\nRemainAfterExit=yes\nTimeoutStartSec=infinity\nExecStart=/bin/sleep %s\n[Install]\nWantedBy=network-online.target\n' \
 		"$1" >"$U/qzop-test-slow.service"
 	# 26.04's dnsmasq.service has this dependency itself; 24.04's does not
@@ -109,6 +107,10 @@ slow_target() { # SECONDS: network-online.target is reached only after that
 	printf '[Unit]\nWants=network-online.target\nAfter=network-online.target\n' >"$U/dnsmasq.service.d/qzop-test.conf"
 	systemctl daemon-reload
 	systemctl enable --quiet qzop-test-slow.service
+	# stopped last: whatever on this machine asks for the target again from
+	# now on gets the delay too (it used to be reached in between)
+	systemctl stop network-online.target 2>/dev/null || true
+	systemctl stop qzop-test-slow.service 2>/dev/null || true
 }
 purge_dnsmasq() { DEBIAN_FRONTEND=noninteractive apt-get -y -qq purge dnsmasq >/dev/null 2>&1 || true; }
 wild53() { ss -Hlun | grep -cE '(0\.0\.0\.0|\*|\[::\]):53 ' || true; }
@@ -735,7 +737,7 @@ wait_fq() { # IFACE LIMIT SECONDS
 }
 plimit() { tc -s qdisc show dev "$1" | grep -oE 'flows_plimit [0-9]+' | awk '{ n += $2 } END { print n + 0 }'; }
 optins() { # the values only an opt-in may change
-	echo "$(live net.core.rmem_default)/$(live net.ipv4.tcp_max_orphans)/$(live net.ipv4.tcp_mem)/$(cat /sys/class/net/backhaulq[ab]/queues/rx-*/rps_cpus | tr '\n' ' ')"
+	echo "$(live net.core.rmem_default)/$(live net.ipv4.tcp_max_orphans)/$(cat /sys/class/net/backhaulq[ab]/queues/rx-*/rps_cpus | tr '\n' ' ')"
 }
 
 t_fq() {
@@ -761,11 +763,12 @@ t_fq() {
 	tc qdisc replace dev qztmq parent 1:2 fq quantum 5000
 
 	# (1) no drops: nothing about fq; the opt-ins stay what they were
+	sysctl -q -w net.core.rmem_default=1048576 # what the RAM tier gives by default
 	opt=$(optins)
 	"$QZ" --tune-kernel --yes >"$T/out" 2>&1 || bad "tune-kernel: rc $?"
 	must "no evidence: flow_limit stays 100" [ "$(fqs qztmq flow_limit)" == 100 ]
 	must "no evidence: nothing saved" hasnt '^# qzop-fq:' "$SAVED"
-	must "opt-ins are off by default (UDP buffer, orphans, tcp_mem, RPS on TUN)" [ "$(optins)" == "$opt" ]
+	must "opt-ins are off by default (UDP buffer, orphans, RPS on TUN)" [ "$(optins)" == "$opt" ]
 	"$QZ" --tune-kernel --rps-tun backhaulqa --udp-rcvbuf --max-orphans --dry-run >"$T/out" 2>&1 || bad "opt-ins without evidence: rc $?"
 	must "opt-ins without evidence are refused" [ "$(grep -cE 'rps-tun .*refused|udp-rcvbuf refused|max-orphans refused' "$T/out")" -ge 2 ]
 	must "opt-ins refused: nothing changed" [ "$(optins)" == "$opt" ]
@@ -784,7 +787,7 @@ t_fq() {
 	must "all 4 queues have it" [ "$(nfq qztmq)/$(fqs qztmq flow_limit)" == "4/$lim" ]
 	must "the total limit stays 10000 packets" [ "$(fqs qztmq limit)" == 10000 ]
 	must "another parameter of a queue survives (quantum 5000)" grep -q 'quantum 5000' <<<"$(tc qdisc show dev qztmq parent 1:2)"
-	must "TUN interfaces get no fq" [ "$(nfq backhaulqa)$(nfq backhaulqb)" == 00 ]
+	must "TUN interfaces: flow_limit untouched" [ "$(fqs backhaulqa flow_limit)/$(fqs backhaulqb flow_limit)" == 100/100 ]
 	must "neither tunnel restarted" [ "$(both)" == "$was" ]
 	id=$("$QZ" --list-backups 2>/dev/null | grep -oE '[0-9]{8}-[0-9]{6}[^ ]*' | sort | tail -n1)
 	"$QZ" --tune-kernel --verify >"$T/out" 2>&1 || bad "verify: rc $?"
@@ -933,7 +936,7 @@ t_stale() {
 	done
 	"$QZ" --role iran --tune-dns --verify >"$T/out" 2>&1 || bad "verify: rc $?"
 	must "verify: stale answers counted" grep -qE 'stale cache .*3600 s .*[1-9][0-9]* answered from it' "$T/out"
-	must "verify: answered without waiting" grep -qE 'answered without waiting .*%.*stale [0-9.]+%' "$T/out"
+	must "verify: answered without waiting" grep -qE 'answered without waiting .*%.*cached [0-9.]+%, stale [0-9.]+%' "$T/out"
 	"$QZ" --status >"$T/out" 2>&1 || true
 	must "--status: answered without waiting" grep -qE 'answered without waiting [0-9.]+%' "$T/out"
 	"$QZ" --role kharej --tune-dns --yes >"$T/out" 2>&1 || bad "tune-dns kharej: rc $?"

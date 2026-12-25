@@ -1936,7 +1936,7 @@ _dz_print_plan() {
 	printf '  %sEvidence%s role %s%s, resolv.conf %s, port 53: %s\n' "$C_BOLD" "$C_RESET" "${DZ_ROLE:-?}" \
 		"$( ((DZ_IRAN)) && echo " ${C_YELLOW}(Iran network rules)${C_RESET}")" "$(_dz_resolv_kind)" "${p53:-free}"
 	printf '           dnsmasq %s, cache-size target %s (%s), stale cache %s, IPv6 egress %s\n' "${DZ_VER:-not installed}" "$DZ_CACHE" "$DZ_CACHE_WHY" \
-		"$( ((DZ_STALE)) && echo "$DZ_STALE s" || echo off)" \
+		"$(if ((DZ_STALE)); then echo "$DZ_STALE s"; elif ((DZ_INSTALL && DZ_IRAN && QZOP_DNS_STALE)); then echo "$QZOP_DNS_STALE s if the packaged dnsmasq is 2.90 or newer"; else echo off; fi)" \
 		"$(_dz_ipv6_egress && echo yes || echo no)"
 	printf '\n  %sUpstream benchmark%s (%s queries each + poisoning probe on %s)\n' "$C_BOLD" "$C_RESET" "$DZ_QUERIES" "${QZOP_DNS_POISON_DOMAINS// /, }"
 	for s in "${DZ_BENCH_ORDER[@]}"; do
@@ -2484,7 +2484,7 @@ dns_verify() {
 	local nw
 	if nw=$(dz_nowait "$(dz_stat local "$s2")" "$(dz_stat forwarded "$s2")" "$(dz_stat stale "$s2")"); then
 		read -r -a nw <<<"$nw"
-		_dz_vrow "answered without waiting" "-" "${nw[0]}% (cached ${nw[1]}%, stale ${nw[2]}%)" OK "since dnsmasq started; goal on a busy relay: >= 90%"
+		_dz_vrow "answered without waiting" "-" "${nw[0]}%" OK "cached ${nw[1]}%, stale ${nw[2]}%, since dnsmasq started (goal on a busy relay: >= 90%)"
 	fi
 	local stale
 	stale=$(_dz_conf_val use-stale-cache "$conf")
