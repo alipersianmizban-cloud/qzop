@@ -37,7 +37,7 @@ jobs:
       - name: tunnel optimizer unit tests (PMTU search vs scripted ping, mtu math, TOML patching, gates, IDLE-BURNING)
         run: tests/unit_tunnels.sh
       - name: disk guardian unit tests (journald cap, swap decision, logrotate coverage + logrotate -d)
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq logrotate >/dev/null && tests/unit_disk.sh
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq logrotate >/dev/null && sudo tests/unit_disk.sh
       - name: guardian unit tests (backoff, rate limit, circuit breaker, 2-of-3 anti-flapping, SSH dead-man, audit trail)
         run: sudo tests/unit_guardian.sh
       - name: compare unit tests (verdicts, tolerances, baseline pruning) + MSS clamp rendering checked by nft -c

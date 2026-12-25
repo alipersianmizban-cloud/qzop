@@ -586,7 +586,7 @@ shellcheck -x -s bash qzop install.sh lib/*.sh modules/*.sh tests/*.sh
 sudo tests/unit_kernel.sh  # pure calculations, boot-order simulation, mocked /proc/sys, udev text
 tests/unit_dns.sh          # fake resolvers (Iran poisoning, SERVFAIL, dead), selection, dnsmasq stats, mocked x-ui.db
 tests/unit_tunnels.sh      # PMTU search vs a scripted ping, mtu math, TOML patching, planning gates, IDLE-BURNING
-tests/unit_disk.sh         # journald cap, swap decision table, logrotate coverage, rendered stanzas (logrotate -d)
+sudo tests/unit_disk.sh    # journald cap, swap decision table, logrotate coverage, rendered stanzas (logrotate -d)
 sudo tests/unit_guardian.sh  # backoff, rate limit, breaker + half-open, 2-of-3, stall hysteresis, SSH dead-man, JSON trail
 sudo tests/unit_compare.sh   # compare verdicts/tolerances, baseline pruning, MSS table (nft -c)
 sudo tests/test_update.sh  # updater: staging, corrupt/truncated archives, revert (QZOP_TEST_NETWORK=1 for GitHub)
