@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 #
-# Regression tests on a real systemd (v1.0.5 to v1.2.0), for throw-away VMs only: it
+# Regression tests on a real systemd (v1.0.5 to v2.0.0), for throw-away VMs only: it
 # installs/purges dnsmasq, creates fake Backhaul units and a fake x-ui.
 #
 #   tests/test_systemd.sh [dnsboot] [xui] [tunnels] [outage]
-#                          [drift] [lock] [bootfix] [fq] [logs] [stale] [nicring]
+#                          [drift] [lock] [bootfix] [fq] [logs] [stale] [nicring] [json]
 #                          (default: all)
 #
 #   dnsboot  dnsmasq's start job waits for network-online.target (CLY927522:
@@ -30,6 +30,10 @@
 #   stale    use-stale-cache on an Iran relay, counted as answered at once
 #   nicring  the ring change comes back by its timer after the session is
 #            killed, stays after --confirm, and is undone on a failure
+#   json     --status/--audit --json and /run/qzop/status.json against the
+#            published schema with two live tunnels: exact values per unit, 5 s
+#            also on half a CPU and with a hung dnsmasq, no token and no name
+#            of a failed login, never a torn file, nothing restarted
 # shellcheck disable=SC2016  # small bash -c scripts expand their own variables
 set -euo pipefail
 
@@ -1014,7 +1018,118 @@ t_nicring() {
 	must "no failed qzop unit" bash -c '! systemctl --failed --no-legend | grep -q qzop'
 }
 
-(($#)) || set -- dnsboot xui tunnels outage drift lock bootfix fq logs stale nicring
+# --- v2.0.0 -----------------------------------------------------------------
+SJ=/run/qzop/status.json
+jd() { python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])); t = {x["unit"]: x for x in d["tunnels"]}; a = t.get("backhaulqa.service"); b = t.get("backhaulqb.service"); print(eval(sys.argv[2]))' "$1" "$2"; } # FILE EXPRESSION
+valid() { python3 -I "$HERE/fixtures/check_schema.py" "$HERE/../docs/schema/qzop-$1-1.json" "$2"; }                                                                                                               # KIND FILE
+jrun() { # NAME KIND cmd...: valid, under 5 s, under 64 KiB, nothing on stderr -> $T/j, JRC
+	local n=$1 k=$2 t0 t1
+	shift 2
+	t0=$(ms) JRC=0
+	"$@" >"$T/j" 2>"$T/jerr" || JRC=$?
+	t1=$(($(ms) - t0))
+	cp "$T/j" "$T/out"
+	must "$n: rc $JRC, and it says the same" [ "$JRC/$(jd "$T/j" 'd["complete"]')" == "$( ((JRC)) && echo 3/False || echo 0/True)" ]
+	must "$n: matches the published schema" valid "$k" "$T/j"
+	must "$n: $t1 ms" [ "$t1" -lt 5000 ]
+	must "$n: $(size "$T/j") bytes" [ "$(size "$T/j")" -lt 65536 ]
+	must "$n: nothing on stderr" [ ! -s "$T/jerr" ]
+}
+since() { date -d "$(prop "$1" ActiveEnterTimestamp)" +%s; }
+
+t_json() {
+	local was i p
+	tuned_pair
+	printf '\n[security]\ntoken = "S3cretTunnelToken"\n' | tee -a "$D/backhaulqa.toml" >>"$D/backhaulqb.toml"
+	"$QZ" --role iran --tune-dns --yes >"$T/out" 2>&1 || bad "tune-dns: rc $?"
+	"$QZ" --tune-kernel --yes >"$T/out" 2>&1 || bad "tune-kernel: rc $?"
+	"$QZ" --tune-tunnels --yes --no-mtu >"$T/out" 2>&1 || bad "tune-tunnels: rc $?"
+	[[ -e /var/log/btmp ]] || install -m 0660 -o root -g utmp /dev/null /var/log/btmp
+	python3 -I - <<'PY'
+import struct, time
+with open("/var/log/btmp", "ab") as f:
+    for name in (b"MyPassw0rd", b"root"):
+        f.write(struct.Struct("=hxxi32s4s32s256shhiii16s20x").pack(6, 1, b"ssh:notty", b"", name, b"x", 0, 0, 0, int(time.time()), 0, bytes([203, 0, 113, 77])))
+PY
+	was=$(both)
+
+	# (1) live documents
+	jrun "--status --json" status "$QZ" --role iran --status --json
+	must "complete" [ "$JRC" == 0 ]
+	must "two entries, by exact unit" [ "$(jd "$T/j" 'sorted(t)')" == "['backhaulqa.service', 'backhaulqb.service']" ]
+	must "each with its own interface and mtu" [ "$(jd "$T/j" '[a["state"]["interfaces"], a["state"]["mtu"], a["config"]["mtu"], b["state"]["interfaces"], b["state"]["mtu"], b["config"]["mtu"]]')" == "[['backhaulqa'], 1320, 1320, ['backhaulqb'], 1420, 1420]" ]
+	must "each with its own process" [ "$(jd "$T/j" '[a["state"]["main_pid"], b["state"]["main_pid"]]')" == "[$(prop backhaulqa MainPID), $(prop backhaulqb MainPID)]" ]
+	i=$(jd "$T/j" 'a["state"]["active_since_unix"]')
+	must "start time as systemd has it" [ "$((i - $(since backhaulqa)))" -ge -1 -a "$((i - $(since backhaulqa)))" -le 1 ]
+	must "each with its own MSS clamp" [ "$(jd "$T/j" '[x["state"]["mss_clamp"]["active"] for x in (a, b)] + [a["state"]["mss_clamp"]["ipv4"] < b["state"]["mss_clamp"]["ipv4"]]')" == "[True, True, True]" ]
+	must "start hook on both" [ "$(jd "$T/j" '[x["config"]["start_hook"] for x in (a, b)]')" == "[True, True]" ]
+	must "their queues are in interfaces[]" [ "$(jd "$T/j" '{"backhaulqa", "backhaulqb"} <= {i["name"] for i in d["interfaces"] if i["role"] == "tunnel" and i["queues"]}')" == True ]
+	must "DNS: managed, both latencies, stale cache on" [ "$(jd "$T/j" '[d["config"]["dns"]["managed_by_qzop"], d["state"]["dns"]["cache_latency_ms"] is not None, d["state"]["dns"]["upstream_latency_ms"] is not None, d["config"]["dns"]["stale_cache_s"], d["boot_cumulative"]["dns"]["stale_answers"] is not None]')" == "[True, True, True, 3600, True]" ]
+	must "kernel: no drift" [ "$(jd "$T/j" '[d["config"]["kernel"]["managed_by_qzop"], d["state"]["kernel"]["drifted_keys"]]')" == "[True, []]" ]
+	jrun "--audit --json" audit "$QZ" --role iran --audit --json
+	must "audit: the same tunnels" [ "$(jd "$T/j" 'sorted(t)')" == "['backhaulqa.service', 'backhaulqb.service']" ]
+	must "audit: source of the failed logins" [ "$(jd "$T/j" '"203.0.113.77" in [s["address"] for s in d["audit"]["login_sources"]]')" == True ]
+	must "audit: no token, no name of a failed login" hasnt 'S3cret\|MyPassw0rd' "$T/j"
+
+	# (2) one tunnel restarts by itself: only its entry changes
+	i=$(prop backhaulqb NRestarts)
+	systemctl kill -s KILL backhaulqb.service
+	sleep 1.5
+	up backhaulqb 1420 || bad "tunnel B back"
+	jrun "after B's crash" status "$QZ" --status --json
+	must "restarts counted for B, not for A" [ "$(jd "$T/j" '[a["boot_cumulative"]["restarts"], b["boot_cumulative"]["restarts"]]')" == "[0, $((i + 1))]" ]
+	must "a new PID for B" [ "$(jd "$T/j" 'b["state"]["main_pid"]')" == "$(prop backhaulqb MainPID)" ]
+
+	# (3) half a CPU; a dnsmasq that does not answer
+	jrun "on half a CPU" status systemd-run --quiet --wait --pipe -p CPUQuota=50% "$QZ" --status --json
+	p=$(prop dnsmasq MainPID)
+	kill -STOP "$p"
+	jrun "dnsmasq hangs" status "$QZ" --status --json
+	kill -CONT "$p"
+	must "dnsmasq hangs: the tunnels are there all the same" [ "$(jd "$T/j" '[a["class"], b["class"]] == [None, None] or len(t)')" == 2 ]
+
+	# (4) the guardian's file
+	was=$(both)
+	"$QZ" --role iran --guardian --yes >"$T/out" 2>&1 || bad "guardian: rc $?"
+	systemctl start qzop-guardian.service || bad "tick"
+	must "guardian: file written" [ -s "$SJ" ]
+	must "guardian: matches the published schema" valid status "$SJ"
+	must "guardian: complete, source and period" [ "$(jd "$SJ" '[d["complete"], d["source"], d["refresh_interval_s"]]')" == "[True, 'guardian', 180]" ]
+	must "guardian: 0640 root:adm" [ "$(stat -c '%a %U:%G' "$SJ")" == "640 root:adm" ]
+	must "guardian: this boot" [ "$(jd "$SJ" 'd["host"]["boot_id"]')" == "$(cat /proc/sys/kernel/random/boot_id)" ]
+	must "guardian: this tick's results" [ "$(jd "$SJ" 'sorted(c["name"] for c in d["state"]["guardian"]["checks"])')" == "['disk', 'dns', 'kernel', 'tunnels']" ]
+	must "guardian: tunnels, queues, stale counter" [ "$(jd "$SJ" '[len(t), a["class"] == b["class"], len(d["interfaces"][0]["queues"]) > 0, d["boot_cumulative"]["dns"]["stale_answers"] is not None]')" == "[2, True, True, True]" ]
+	must "guardian: no token, no name of a failed login" hasnt 'S3cret\|MyPassw0rd' "$SJ"
+	i=$(jd "$SJ" 'd["boot_cumulative"]["dns"]["stale_answers_at_unix"]')
+	: >"$T/torn"
+	(while :; do python3 -I -c 'import json; json.load(open("/run/qzop/status.json"))' 2>>"$T/torn" || true; done) &
+	p=$!
+	for _ in 1 2; do systemctl start qzop-guardian.service || bad "tick"; done
+	kill "$p" 2>/dev/null || true
+	wait "$p" 2>/dev/null || true
+	must "guardian: a reader never sees half a file" [ ! -s "$T/torn" ]
+	must "guardian: the stale counter is not asked for every tick" [ "$(jd "$SJ" 'd["boot_cumulative"]["dns"]["stale_answers_at_unix"]')" == "$i" ]
+	i=$(jd "$SJ" 'd["generated_at_unix"]')
+	"$QZ" --guardian-tick --dry-run >"$T/out" 2>&1 || true
+	must "guardian: a dry run leaves the file alone" [ "$(jd "$SJ" 'd["generated_at_unix"]')" == "$i" ]
+	must "neither tunnel restarted by any of it" untouched "$was"
+	must "no collector left behind" bash -c '! pgrep -f "^[^ ]*bash [^ ]*qzop .*--json" >/dev/null'
+
+	# (5) a minimal image: no rsyslog, no btmp (CLY927522)
+	DEBIAN_FRONTEND=noninteractive apt-get -y -qq purge rsyslog >/dev/null 2>&1 || true
+	rm -f /var/log/btmp /var/log/syslog /var/log/kern.log
+	"$QZ" --tune-disk --yes --no-swap --no-apt-clean >"$T/out" 2>&1 || bad "tune-disk: rc $?"
+	"$QZ" --tune-disk --verify >"$T/out" 2>&1 || bad "disk verify: rc $?"
+	must "log caps: SKIP with its reason" grep -qE 'system log caps .*SKIP.*rsyslog is not installed' "$T/out"
+	jrun "minimal image" status "$QZ" --status --json
+	must "log caps: the same reason in the JSON" [ "$(jd "$T/j" '[d["config"]["log_caps"]["managed"], d["config"]["log_caps"]["reason_code"], "rsyslog is not installed" in d["config"]["log_caps"]["reason"], d["state"]["disk"]["btmp_bytes"], d["state"]["ssh"]["failed_logins_per_hour"]]')" == "[False, 'no_log_files', True, None, None]" ]
+
+	"$QZ" --guardian --remove --yes >"$T/out" 2>&1 || bad "guardian --remove: rc $?"
+	must "without a guardian no file is left to grow old" [ ! -e "$SJ" ]
+	must "no failed qzop unit" bash -c '! systemctl --failed --no-legend | grep -q qzop'
+}
+
+(($#)) || set -- dnsboot xui tunnels outage drift lock bootfix fq logs stale nicring json
 for t in "$@"; do
 	printf '== %s\n' "$t"
 	"t_$t"

@@ -1,0 +1,581 @@
+{"$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "qzop.audit 1.0",
+  "type": "object",
+  "required": ["schema", "schema_version", "qzop_version", "generated_at", "generated_at_unix", "source", "refresh_interval_s", "window_s", "duration_ms", "complete", "errors", "truncated", "host", "health", "config", "state", "live_delta", "boot_cumulative", "cpus", "interfaces", "tunnels", "findings", "audit"],
+  "properties": {
+    "schema": {"description": "qzop.status or qzop.audit", "type": "string"},
+    "schema_version": {"description": "1.x only adds fields; a breaking change makes it 2.0", "type": "string"},
+    "qzop_version": {"type": "string"},
+    "generated_at": {"description": "when the measurement window ended, UTC (RFC 3339)", "type": "string"},
+    "generated_at_unix": {"description": "the same as Unix time: now minus this is the age of the data", "type": "integer"},
+    "source": {"description": "live = measured for this call; guardian = written by the timer to /run/qzop/status.json", "enum": ["live", "guardian"]},
+    "refresh_interval_s": {"description": "how often the guardian rewrites the file; null for live", "type": ["integer", "null"]},
+    "window_s": {"description": "length of the live_delta measurement window", "type": ["number", "null"]},
+    "duration_ms": {"description": "how long collecting took", "type": ["integer", "null"]},
+    "complete": {"description": "false = something is missing, see errors", "type": "boolean"},
+    "errors": {"description": "what is missing and why", "type": "array", "maxItems": 32, "items": {"type": "object",
+      "required": ["section", "code", "detail"],
+      "properties": {
+        "section": {"type": "string"},
+        "code": {"enum": ["deadline", "failed", "not_root"]},
+        "detail": {"type": ["string", "null"]}
+      }}},
+    "truncated": {"description": "lists that were cut to keep the document small, e.g. interfaces[].queues", "type": "array", "maxItems": 20, "items": {"type": "string"}},
+    "host": {"type": "object",
+      "required": ["hostname", "boot_id", "uptime_s", "os", "os_version", "kernel", "arch", "virtualization", "container", "cpu_model", "vcpus", "effective_cpus", "role", "role_confidence"],
+      "properties": {
+        "hostname": {"type": ["string", "null"]},
+        "boot_id": {"description": "changes at every boot: compare counters only between documents with the same boot_id", "type": ["string", "null"]},
+        "uptime_s": {"type": ["integer", "null"]},
+        "os": {"type": ["string", "null"]},
+        "os_version": {"type": ["string", "null"]},
+        "kernel": {"type": ["string", "null"]},
+        "arch": {"type": ["string", "null"]},
+        "virtualization": {"type": ["string", "null"]},
+        "container": {"type": ["boolean", "null"]},
+        "cpu_model": {"type": ["string", "null"]},
+        "vcpus": {"type": ["integer", "null"]},
+        "effective_cpus": {"description": "vcpus, or the cgroup CPU quota when that is lower", "type": ["number", "null"]},
+        "role": {"enum": ["iran-relay", "kharej-exit", "mixed", "unknown", null]},
+        "role_confidence": {"description": "override = set with --role or QZOP_ROLE", "enum": ["high", "medium", "low", "none", "override", null]}
+      }},
+    "health": {"type": "object",
+      "required": ["score", "grade", "critical", "warning", "info", "categories"],
+      "properties": {
+        "score": {"description": "0 to 100", "type": ["integer", "null"]},
+        "grade": {"enum": ["A", "B", "C", "D", "F", null]},
+        "critical": {"description": "number of findings", "type": ["integer", "null"]},
+        "warning": {"type": ["integer", "null"]},
+        "info": {"type": ["integer", "null"]},
+        "categories": {"type": "array", "maxItems": 8, "items": {"type": "object",
+          "required": ["name", "score", "max"],
+          "properties": {
+            "name": {"type": ["string", "null"]},
+            "score": {"type": ["integer", "null"]},
+            "max": {"type": ["integer", "null"]}
+          }}}
+      }},
+    "config": {"type": "object",
+      "required": ["kernel", "opt_ins", "dns", "guardian", "log_caps"],
+      "properties": {
+        "kernel": {"type": "object",
+          "required": ["managed_by_qzop", "congestion_control", "default_qdisc", "tcp_slow_start_after_idle", "tcp_mtu_probing", "rmem_default_bytes", "rmem_max_bytes", "wmem_max_bytes", "tcp_max_orphans", "tcp_mem_pressure_pages", "tcp_mem_max_pages", "netdev_max_backlog", "netdev_budget", "netdev_budget_usecs", "conntrack_max", "swappiness"],
+          "properties": {
+            "managed_by_qzop": {"type": ["boolean", "null"]},
+            "congestion_control": {"type": ["string", "null"]},
+            "default_qdisc": {"type": ["string", "null"]},
+            "tcp_slow_start_after_idle": {"type": ["boolean", "null"]},
+            "tcp_mtu_probing": {"type": ["integer", "null"]},
+            "rmem_default_bytes": {"description": "receive buffer of a new UDP socket", "type": ["integer", "null"]},
+            "rmem_max_bytes": {"type": ["integer", "null"]},
+            "wmem_max_bytes": {"type": ["integer", "null"]},
+            "tcp_max_orphans": {"type": ["integer", "null"]},
+            "tcp_mem_pressure_pages": {"type": ["integer", "null"]},
+            "tcp_mem_max_pages": {"type": ["integer", "null"]},
+            "netdev_max_backlog": {"type": ["integer", "null"]},
+            "netdev_budget": {"type": ["integer", "null"]},
+            "netdev_budget_usecs": {"type": ["integer", "null"]},
+            "conntrack_max": {"type": ["integer", "null"]},
+            "swappiness": {"type": ["integer", "null"]}
+          }},
+        "opt_ins": {"type": "object",
+          "required": ["udp_rcvbuf", "max_orphans", "nic_ring", "rps_tun_interfaces"],
+          "properties": {
+            "udp_rcvbuf": {"description": "--tune-kernel --udp-rcvbuf", "type": ["boolean", "null"]},
+            "max_orphans": {"description": "--tune-kernel --max-orphans", "type": ["boolean", "null"]},
+            "nic_ring": {"description": "--nic-ring, confirmed", "type": ["boolean", "null"]},
+            "rps_tun_interfaces": {"description": "--tune-kernel --rps-tun", "type": "array", "maxItems": 16, "items": {"type": "string"}}
+          }},
+        "dns": {"type": "object",
+          "required": ["managed_by_qzop", "resolvers", "upstreams", "cache_size", "stale_cache_s"],
+          "properties": {
+            "managed_by_qzop": {"type": ["boolean", "null"]},
+            "resolvers": {"description": "nameservers in resolv.conf", "type": "array", "maxItems": 8, "items": {"type": "string"}},
+            "upstreams": {"description": "servers qzop gave to dnsmasq", "type": "array", "maxItems": 8, "items": {"type": "string"}},
+            "cache_size": {"description": "entries", "type": ["integer", "null"]},
+            "stale_cache_s": {"description": "how old an expired answer may be served; 0 = off", "type": ["integer", "null"]}
+          }},
+        "guardian": {"type": "object",
+          "required": ["installed", "interval_s", "fast_path"],
+          "properties": {
+            "installed": {"type": ["boolean", "null"]},
+            "interval_s": {"type": ["integer", "null"]},
+            "fast_path": {"type": ["boolean", "null"]}
+          }},
+        "log_caps": {"type": "object",
+          "required": ["managed", "reason_code", "reason", "files"],
+          "properties": {
+            "managed": {"description": "size caps for btmp, syslog and kern.log", "type": ["boolean", "null"]},
+            "reason_code": {"enum": ["active", "disabled", "no_logrotate", "no_log_files", "already_capped", "not_configured", null]},
+            "reason": {"description": "the same in words", "type": ["string", "null"]},
+            "files": {"type": "array", "maxItems": 8, "items": {"type": "object",
+              "required": ["path", "cap_bytes"],
+              "properties": {
+                "path": {"type": ["string", "null"]},
+                "cap_bytes": {"type": ["integer", "null"]}
+              }}}
+          }}
+      }},
+    "state": {"type": "object",
+      "required": ["cpu", "memory", "disk", "kernel", "tcp", "conntrack", "dns", "ssh", "guardian", "xray", "tunnels"],
+      "properties": {
+        "cpu": {"type": "object",
+          "required": ["load1", "load5", "load15", "load1_per_core"],
+          "properties": {
+            "load1": {"type": ["number", "null"]},
+            "load5": {"type": ["number", "null"]},
+            "load15": {"type": ["number", "null"]},
+            "load1_per_core": {"type": ["number", "null"]}
+          }},
+        "memory": {"type": "object",
+          "required": ["total_bytes", "available_bytes", "available_pct", "swap_total_bytes", "swap_used_bytes"],
+          "properties": {
+            "total_bytes": {"type": ["integer", "null"]},
+            "available_bytes": {"type": ["integer", "null"]},
+            "available_pct": {"type": ["number", "null"]},
+            "swap_total_bytes": {"type": ["integer", "null"]},
+            "swap_used_bytes": {"type": ["integer", "null"]}
+          }},
+        "disk": {"type": "object",
+          "required": ["root_total_bytes", "root_available_bytes", "root_used_pct", "root_inodes_used_pct", "journald_bytes", "var_log_bytes", "btmp_bytes"],
+          "properties": {
+            "root_total_bytes": {"type": ["integer", "null"]},
+            "root_available_bytes": {"type": ["integer", "null"]},
+            "root_used_pct": {"type": ["number", "null"]},
+            "root_inodes_used_pct": {"type": ["number", "null"]},
+            "journald_bytes": {"type": ["integer", "null"]},
+            "var_log_bytes": {"type": ["integer", "null"]},
+            "btmp_bytes": {"description": "null = the file does not exist", "type": ["integer", "null"]}
+          }},
+        "kernel": {"type": "object",
+          "required": ["drifted_keys", "ring_change_unconfirmed"],
+          "properties": {
+            "drifted_keys": {"description": "settings that differ from what qzop saved, as key(live->saved)", "type": "array", "maxItems": 32, "items": {"type": "string"}},
+            "ring_change_unconfirmed": {"description": "a --nic-ring change waits for --confirm", "type": ["boolean", "null"]}
+          }},
+        "tcp": {"type": "object",
+          "required": ["established", "time_wait", "orphans", "memory_pages", "rtt_p50_ms", "rtt_p90_ms", "abort_cause"],
+          "properties": {
+            "established": {"type": ["integer", "null"]},
+            "time_wait": {"type": ["integer", "null"]},
+            "orphans": {"description": "limit: config.kernel.tcp_max_orphans", "type": ["integer", "null"]},
+            "memory_pages": {"description": "limits: config.kernel.tcp_mem_*", "type": ["integer", "null"]},
+            "rtt_p50_ms": {"type": ["number", "null"]},
+            "rtt_p90_ms": {"type": ["number", "null"]},
+            "abort_cause": {"description": "what the kernel log blames for boot_cumulative.tcp.abort_on_memory; unknown = aborts counted, no log line left", "enum": ["none", "orphans", "tcp_mem", "both", "unknown", null]}
+          }},
+        "conntrack": {"type": "object",
+          "required": ["loaded", "entries", "used_pct"],
+          "properties": {
+            "loaded": {"type": ["boolean", "null"]},
+            "entries": {"type": ["integer", "null"]},
+            "used_pct": {"type": ["number", "null"]}
+          }},
+        "dns": {"type": "object",
+          "required": ["service_active", "resolv_conf_ok", "cache_latency_ms", "upstream", "upstream_latency_ms", "answered_without_waiting_pct", "stale_pct"],
+          "properties": {
+            "service_active": {"type": ["boolean", "null"]},
+            "resolv_conf_ok": {"description": "the first nameserver is the local cache", "type": ["boolean", "null"]},
+            "cache_latency_ms": {"description": "a name the cache already has", "type": ["number", "null"]},
+            "upstream": {"description": "the server upstream_latency_ms was measured at", "type": ["string", "null"]},
+            "upstream_latency_ms": {"type": ["number", "null"]},
+            "answered_without_waiting_pct": {"description": "from cache or stale cache, since dnsmasq started", "type": ["number", "null"]},
+            "stale_pct": {"description": "the stale part of it", "type": ["number", "null"]}
+          }},
+        "ssh": {"type": "object",
+          "required": ["failed_logins_per_hour", "failed_logins_sampled", "sample_hours", "source_count"],
+          "properties": {
+            "failed_logins_per_hour": {"description": "from btmp, over at most the last 24 hours", "type": ["number", "null"]},
+            "failed_logins_sampled": {"type": ["integer", "null"]},
+            "sample_hours": {"type": ["number", "null"]},
+            "source_count": {"description": "different addresses in the sample", "type": ["integer", "null"]}
+          }},
+        "guardian": {"type": "object",
+          "required": ["timer_active", "last_tick_unix", "last_tick_status", "ssh_deadman", "checks", "breakers", "fast_path"],
+          "properties": {
+            "timer_active": {"type": ["boolean", "null"]},
+            "last_tick_unix": {"type": ["integer", "null"]},
+            "last_tick_status": {"description": "busy = skipped, another qzop run held the lock", "enum": ["ok", "deadman", "busy", null]},
+            "ssh_deadman": {"description": "true = tripped: every automatic action is frozen", "type": ["boolean", "null"]},
+            "checks": {"type": "array", "maxItems": 8, "items": {"type": "object",
+              "required": ["name", "status", "detail"],
+              "properties": {
+                "name": {"type": ["string", "null"]},
+                "status": {"enum": ["ok", "healed", "drift", "fail", "unmanaged", null]},
+                "detail": {"type": ["string", "null"]}
+              }}},
+            "breakers": {"description": "resources the guardian does not act on right now", "type": "array", "maxItems": 16, "items": {"type": "object",
+              "required": ["resource", "state", "until_unix", "failures", "reason"],
+              "properties": {
+                "resource": {"type": ["string", "null"]},
+                "state": {"enum": ["frozen", "half-open", "backoff", null]},
+                "until_unix": {"type": ["integer", "null"]},
+                "failures": {"type": ["integer", "null"]},
+                "reason": {"type": ["string", "null"]}
+              }}},
+            "fast_path": {"type": "object",
+              "required": ["repairs_24h", "last_unix"],
+              "properties": {
+                "repairs_24h": {"type": ["integer", "null"]},
+                "last_unix": {"type": ["integer", "null"]}
+              }}
+          }},
+        "xray": {"type": "object",
+          "required": ["installed", "service_active", "processes", "rss_bytes", "established"],
+          "properties": {
+            "installed": {"type": ["boolean", "null"]},
+            "service_active": {"type": ["boolean", "null"]},
+            "processes": {"type": ["integer", "null"]},
+            "rss_bytes": {"type": ["integer", "null"]},
+            "established": {"type": ["integer", "null"]}
+          }},
+        "tunnels": {"type": "object",
+          "required": ["live", "idle", "down", "leftover", "disabled"],
+          "properties": {
+            "live": {"type": ["integer", "null"]},
+            "idle": {"type": ["integer", "null"]},
+            "down": {"type": ["integer", "null"]},
+            "leftover": {"type": ["integer", "null"]},
+            "disabled": {"type": ["integer", "null"]}
+          }}
+      }},
+    "live_delta": {"type": "object",
+      "required": ["cpu", "softnet", "tcp", "udp", "ip", "xray"],
+      "properties": {
+        "cpu": {"type": "object",
+          "required": ["user_pct", "system_pct", "iowait_pct", "softirq_pct", "steal_pct", "idle_pct", "busiest_ksoftirqd_pct"],
+          "properties": {
+            "user_pct": {"type": ["number", "null"]},
+            "system_pct": {"type": ["number", "null"]},
+            "iowait_pct": {"type": ["number", "null"]},
+            "softirq_pct": {"type": ["number", "null"]},
+            "steal_pct": {"type": ["number", "null"]},
+            "idle_pct": {"type": ["number", "null"]},
+            "busiest_ksoftirqd_pct": {"description": "of one core", "type": ["number", "null"]}
+          }},
+        "softnet": {"type": "object",
+          "required": ["packets", "dropped", "squeezed"],
+          "properties": {
+            "packets": {"type": ["integer", "null"]},
+            "dropped": {"type": ["integer", "null"]},
+            "squeezed": {"type": ["integer", "null"]}
+          }},
+        "tcp": {"type": "object",
+          "required": ["segments_out", "retransmits", "retransmit_pct", "listen_overflows", "abort_on_memory"],
+          "properties": {
+            "segments_out": {"type": ["integer", "null"]},
+            "retransmits": {"type": ["integer", "null"]},
+            "retransmit_pct": {"type": ["number", "null"]},
+            "listen_overflows": {"type": ["integer", "null"]},
+            "abort_on_memory": {"type": ["integer", "null"]}
+          }},
+        "udp": {"type": "object",
+          "required": ["datagrams_in", "rcvbuf_errors"],
+          "properties": {
+            "datagrams_in": {"type": ["integer", "null"]},
+            "rcvbuf_errors": {"type": ["integer", "null"]}
+          }},
+        "ip": {"type": "object",
+          "required": ["out_discards"],
+          "properties": {
+            "out_discards": {"type": ["integer", "null"]}
+          }},
+        "xray": {"type": "object",
+          "required": ["cpu_pct", "io_bytes_per_s"],
+          "properties": {
+            "cpu_pct": {"description": "of one core", "type": ["number", "null"]},
+            "io_bytes_per_s": {"type": ["integer", "null"]}
+          }}
+      }},
+    "boot_cumulative": {"type": "object",
+      "required": ["softnet", "tcp", "udp", "ip", "conntrack", "memory", "dns"],
+      "properties": {
+        "softnet": {"type": "object",
+          "required": ["packets", "dropped", "squeezed"],
+          "properties": {
+            "packets": {"type": ["integer", "null"]},
+            "dropped": {"type": ["integer", "null"]},
+            "squeezed": {"type": ["integer", "null"]}
+          }},
+        "tcp": {"type": "object",
+          "required": ["segments_out", "retransmits", "retransmit_pct", "listen_overflows", "abort_on_memory", "log_too_many_orphans", "log_out_of_tcp_mem"],
+          "properties": {
+            "segments_out": {"type": ["integer", "null"]},
+            "retransmits": {"type": ["integer", "null"]},
+            "retransmit_pct": {"type": ["number", "null"]},
+            "listen_overflows": {"type": ["integer", "null"]},
+            "abort_on_memory": {"description": "TCPAbortOnMemory: orphans and tcp_mem together", "type": ["integer", "null"]},
+            "log_too_many_orphans": {"description": "kernel log lines, rate limited by the kernel: at least this many", "type": ["integer", "null"]},
+            "log_out_of_tcp_mem": {"description": "the same for tcp_mem", "type": ["integer", "null"]}
+          }},
+        "udp": {"type": "object",
+          "required": ["datagrams_in", "rcvbuf_errors", "top_sockets"],
+          "properties": {
+            "datagrams_in": {"type": ["integer", "null"]},
+            "rcvbuf_errors": {"type": ["integer", "null"]},
+            "top_sockets": {"description": "sockets with the most drops; each counts since it was opened", "type": "array", "maxItems": 5, "items": {"type": "object",
+              "required": ["process", "port", "drops", "rcvbuf_bytes"],
+              "properties": {
+                "process": {"type": ["string", "null"]},
+                "port": {"type": ["integer", "null"]},
+                "drops": {"type": ["integer", "null"]},
+                "rcvbuf_bytes": {"type": ["integer", "null"]}
+              }}}
+          }},
+        "ip": {"type": "object",
+          "required": ["out_discards"],
+          "properties": {
+            "out_discards": {"type": ["integer", "null"]}
+          }},
+        "conntrack": {"type": "object",
+          "required": ["dropped", "early_dropped", "insert_failed"],
+          "properties": {
+            "dropped": {"type": ["integer", "null"]},
+            "early_dropped": {"type": ["integer", "null"]},
+            "insert_failed": {"type": ["integer", "null"]}
+          }},
+        "memory": {"type": "object",
+          "required": ["oom_kills"],
+          "properties": {
+            "oom_kills": {"type": ["integer", "null"]}
+          }},
+        "dns": {"type": "object",
+          "required": ["counted_from", "service_start_unix", "answered_from_cache", "forwarded", "stale_answers", "stale_answers_at_unix"],
+          "properties": {
+            "counted_from": {"enum": ["service_start", null]},
+            "service_start_unix": {"description": "dnsmasq's start: another value means the counters began again", "type": ["integer", "null"]},
+            "answered_from_cache": {"type": ["integer", "null"]},
+            "forwarded": {"type": ["integer", "null"]},
+            "stale_answers": {"type": ["integer", "null"]},
+            "stale_answers_at_unix": {"description": "when stale_answers was read (at most every 30 minutes)", "type": ["integer", "null"]}
+          }}
+      }},
+    "cpus": {"type": "array", "maxItems": 64, "items": {"type": "object",
+      "required": ["cpu", "live_delta", "boot_cumulative"],
+      "properties": {
+        "cpu": {"type": ["integer", "null"]},
+        "live_delta": {"type": "object",
+          "required": ["softirq_pct", "idle_pct", "softnet_packets", "softnet_dropped", "softnet_squeezed"],
+          "properties": {
+            "softirq_pct": {"type": ["number", "null"]},
+            "idle_pct": {"type": ["number", "null"]},
+            "softnet_packets": {"type": ["integer", "null"]},
+            "softnet_dropped": {"type": ["integer", "null"]},
+            "softnet_squeezed": {"type": ["integer", "null"]}
+          }},
+        "boot_cumulative": {"type": "object",
+          "required": ["softnet_packets", "softnet_dropped", "softnet_squeezed"],
+          "properties": {
+            "softnet_packets": {"type": ["integer", "null"]},
+            "softnet_dropped": {"type": ["integer", "null"]},
+            "softnet_squeezed": {"type": ["integer", "null"]}
+          }}
+      }}},
+    "interfaces": {"description": "the uplink, other physical devices and tunnels", "type": "array", "maxItems": 32, "items": {"type": "object",
+      "required": ["name", "role", "kind", "driver", "config", "state", "live_delta", "boot_cumulative", "queues"],
+      "properties": {
+        "name": {"type": "string"},
+        "role": {"enum": ["uplink", "physical", "tunnel", null]},
+        "kind": {"description": "ether, tun, gre, ...", "type": ["string", "null"]},
+        "driver": {"type": ["string", "null"]},
+        "config": {"type": "object",
+          "required": ["mtu", "txqueuelen", "qdisc", "rx_queues", "tx_queues", "rx_ring", "rx_ring_max", "tx_ring", "tx_ring_max"],
+          "properties": {
+            "mtu": {"type": ["integer", "null"]},
+            "txqueuelen": {"type": ["integer", "null"]},
+            "qdisc": {"description": "root qdisc", "type": ["string", "null"]},
+            "rx_queues": {"type": ["integer", "null"]},
+            "tx_queues": {"type": ["integer", "null"]},
+            "rx_ring": {"type": ["integer", "null"]},
+            "rx_ring_max": {"type": ["integer", "null"]},
+            "tx_ring": {"type": ["integer", "null"]},
+            "tx_ring_max": {"type": ["integer", "null"]}
+          }},
+        "state": {"type": "object",
+          "required": ["up", "ifindex"],
+          "properties": {
+            "up": {"type": ["boolean", "null"]},
+            "ifindex": {"description": "changes when the interface is created again: its counters restart", "type": ["integer", "null"]}
+          }},
+        "live_delta": {"type": "object",
+          "required": ["rx_bytes_per_s", "tx_bytes_per_s", "rx_packets_per_s", "tx_packets_per_s", "rx_dropped", "tx_dropped", "rx_errors", "tx_errors", "fq_flows_plimit"],
+          "properties": {
+            "rx_bytes_per_s": {"type": ["integer", "null"]},
+            "tx_bytes_per_s": {"type": ["integer", "null"]},
+            "rx_packets_per_s": {"type": ["integer", "null"]},
+            "tx_packets_per_s": {"type": ["integer", "null"]},
+            "rx_dropped": {"type": ["integer", "null"]},
+            "tx_dropped": {"type": ["integer", "null"]},
+            "rx_errors": {"type": ["integer", "null"]},
+            "tx_errors": {"type": ["integer", "null"]},
+            "fq_flows_plimit": {"description": "sum over the queues", "type": ["integer", "null"]}
+          }},
+        "boot_cumulative": {"type": "object",
+          "required": ["counted_from", "rx_bytes", "tx_bytes", "rx_packets", "tx_packets", "rx_dropped", "tx_dropped", "rx_errors", "tx_errors", "fq_flows_plimit", "rx_no_descriptor", "rx_alloc_failed", "tx_ring_full"],
+          "properties": {
+            "counted_from": {"enum": ["interface_creation", null]},
+            "rx_bytes": {"type": ["integer", "null"]},
+            "tx_bytes": {"type": ["integer", "null"]},
+            "rx_packets": {"type": ["integer", "null"]},
+            "tx_packets": {"type": ["integer", "null"]},
+            "rx_dropped": {"type": ["integer", "null"]},
+            "tx_dropped": {"type": ["integer", "null"]},
+            "rx_errors": {"type": ["integer", "null"]},
+            "tx_errors": {"type": ["integer", "null"]},
+            "fq_flows_plimit": {"description": "sum over the queues, counted from their creation", "type": ["integer", "null"]},
+            "rx_no_descriptor": {"description": "vmxnet3 \"pkts rx OOB\": no free receive buffer", "type": ["integer", "null"]},
+            "rx_alloc_failed": {"description": "vmxnet3", "type": ["integer", "null"]},
+            "tx_ring_full": {"description": "vmxnet3", "type": ["integer", "null"]}
+          }},
+        "queues": {"description": "one entry per qdisc; an mq root counts its children again", "type": "array", "maxItems": 64, "items": {"type": "object",
+          "required": ["queue", "kind", "handle", "flow_limit", "limit", "backlog_packets", "live_delta", "boot_cumulative"],
+          "properties": {
+            "queue": {"description": "TX queue number; null for a root qdisc", "type": ["integer", "null"]},
+            "kind": {"type": ["string", "null"]},
+            "handle": {"description": "changes when the qdisc is created again: its counters restart", "type": ["string", "null"]},
+            "flow_limit": {"description": "fq only", "type": ["integer", "null"]},
+            "limit": {"type": ["integer", "null"]},
+            "backlog_packets": {"type": ["integer", "null"]},
+            "live_delta": {"type": "object",
+              "required": ["packets", "dropped", "flows_plimit", "flows_plimit_per_s"],
+              "properties": {
+                "packets": {"type": ["integer", "null"]},
+                "dropped": {"type": ["integer", "null"]},
+                "flows_plimit": {"type": ["integer", "null"]},
+                "flows_plimit_per_s": {"type": ["number", "null"]}
+              }},
+            "boot_cumulative": {"type": "object",
+              "required": ["counted_from", "packets", "dropped", "flows_plimit"],
+              "properties": {
+                "counted_from": {"enum": ["qdisc_creation", null]},
+                "packets": {"type": ["integer", "null"]},
+                "dropped": {"type": ["integer", "null"]},
+                "flows_plimit": {"description": "drops because one flow had flow_limit packets queued", "type": ["integer", "null"]}
+              }}
+          }}}
+      }}},
+    "tunnels": {"description": "one entry per Backhaul unit, by its exact systemd name", "type": "array", "maxItems": 32, "items": {"type": "object",
+      "required": ["unit", "class", "config", "state", "live_delta", "boot_cumulative"],
+      "properties": {
+        "unit": {"type": "string"},
+        "class": {"description": "leftover = its interface or config belongs to another, running unit", "enum": ["live", "idle", "burning", "down", "leftover", "disabled", null]},
+        "config": {"type": "object",
+          "required": ["enabled", "mode", "transport", "mtu", "peer", "config_file", "config_found", "start_hook"],
+          "properties": {
+            "enabled": {"type": ["boolean", "null"]},
+            "mode": {"enum": ["server", "client", "unknown", null]},
+            "transport": {"type": ["string", "null"]},
+            "mtu": {"type": ["integer", "null"]},
+            "peer": {"type": ["string", "null"]},
+            "config_file": {"type": ["string", "null"]},
+            "config_found": {"type": ["boolean", "null"]},
+            "start_hook": {"description": "qzop-reassert@ runs at every start of this unit", "type": ["boolean", "null"]}
+          }},
+        "state": {"type": "object",
+          "required": ["verdict", "active_state", "sub_state", "main_pid", "active_since_unix", "interfaces", "mtu", "established", "rss_bytes", "leftover_of", "mss_clamp"],
+          "properties": {
+            "verdict": {"enum": ["LIVE", "IDLE", "IDLE-BURNING", "STALLED", "FAILED", "CRASH-LOOP", "STOPPED", "DISABLED", "UNKNOWN", null]},
+            "active_state": {"description": "systemd ActiveState", "type": ["string", "null"]},
+            "sub_state": {"description": "systemd SubState", "type": ["string", "null"]},
+            "main_pid": {"type": ["integer", "null"]},
+            "active_since_unix": {"type": ["integer", "null"]},
+            "interfaces": {"description": "names; their queues are in interfaces[]", "type": "array", "maxItems": 8, "items": {"type": "string"}},
+            "mtu": {"description": "of the interface", "type": ["integer", "null"]},
+            "established": {"description": "TCP connections of the process", "type": ["integer", "null"]},
+            "rss_bytes": {"type": ["integer", "null"]},
+            "leftover_of": {"type": ["string", "null"]},
+            "mss_clamp": {"type": "object",
+              "required": ["active", "ipv4", "ipv6"],
+              "properties": {
+                "active": {"type": ["boolean", "null"]},
+                "ipv4": {"description": "null while active = follows the route MTU", "type": ["integer", "null"]},
+                "ipv6": {"type": ["integer", "null"]}
+              }}
+          }},
+        "live_delta": {"type": "object",
+          "required": ["rx_bytes_per_s", "tx_bytes_per_s", "rx_dropped", "tx_dropped", "cpu_pct", "io_bytes_per_s"],
+          "properties": {
+            "rx_bytes_per_s": {"type": ["integer", "null"]},
+            "tx_bytes_per_s": {"type": ["integer", "null"]},
+            "rx_dropped": {"type": ["integer", "null"]},
+            "tx_dropped": {"type": ["integer", "null"]},
+            "cpu_pct": {"description": "of one core", "type": ["number", "null"]},
+            "io_bytes_per_s": {"type": ["integer", "null"]}
+          }},
+        "boot_cumulative": {"type": "object",
+          "required": ["counted_from", "rx_bytes", "tx_bytes", "rx_dropped", "tx_dropped", "restarts"],
+          "properties": {
+            "counted_from": {"description": "for the byte and drop counters", "enum": ["interface_creation", null]},
+            "rx_bytes": {"type": ["integer", "null"]},
+            "tx_bytes": {"type": ["integer", "null"]},
+            "rx_dropped": {"type": ["integer", "null"]},
+            "tx_dropped": {"type": ["integer", "null"]},
+            "restarts": {"description": "systemd NRestarts", "type": ["integer", "null"]}
+          }}
+      }}},
+    "findings": {"description": "most severe first", "type": "array", "maxItems": 48, "items": {"type": "object",
+      "required": ["severity", "category", "points", "title", "recommendation"],
+      "properties": {
+        "severity": {"enum": ["CRIT", "WARN", "INFO", null]},
+        "category": {"type": ["string", "null"]},
+        "points": {"description": "taken off the score", "type": ["integer", "null"]},
+        "title": {"type": ["string", "null"]},
+        "recommendation": {"type": ["string", "null"]}
+      }}},
+    "audit": {"type": "object",
+      "required": ["role_signals", "sysctl", "dns_benchmark", "path_mtu", "largest_logs", "login_sources", "processes", "xray"],
+      "properties": {
+        "role_signals": {"type": "array", "maxItems": 24, "items": {"type": "string"}},
+        "sysctl": {"type": "array", "maxItems": 48, "items": {"type": "object",
+          "required": ["key", "value"],
+          "properties": {
+            "key": {"type": ["string", "null"]},
+            "value": {"type": ["string", "null"]}
+          }}},
+        "dns_benchmark": {"description": "empty with --quick", "type": "array", "maxItems": 8, "items": {"type": "object",
+          "required": ["resolver", "system", "median_ms", "failures"],
+          "properties": {
+            "resolver": {"type": ["string", "null"]},
+            "system": {"description": "the resolver this host uses", "type": ["boolean", "null"]},
+            "median_ms": {"description": "null = no answer", "type": ["number", "null"]},
+            "failures": {"description": "of 3 queries", "type": ["integer", "null"]}
+          }}},
+        "path_mtu": {"description": "empty with --quick or --no-pmtu", "type": "array", "maxItems": 16, "items": {"type": "object",
+          "required": ["target", "result", "mtu"],
+          "properties": {
+            "target": {"type": ["string", "null"]},
+            "result": {"description": "blocked = no reply to ping", "enum": ["measured", "blocked", "unknown", null]},
+            "mtu": {"type": ["integer", "null"]}
+          }}},
+        "largest_logs": {"type": "array", "maxItems": 5, "items": {"type": "object",
+          "required": ["path", "bytes"],
+          "properties": {
+            "path": {"type": ["string", "null"]},
+            "bytes": {"type": ["integer", "null"]}
+          }}},
+        "login_sources": {"description": "failed SSH logins, most first", "type": "array", "maxItems": 5, "items": {"type": "object",
+          "required": ["address", "failures"],
+          "properties": {
+            "address": {"type": ["string", "null"]},
+            "failures": {"description": "in the sample of state.ssh", "type": ["integer", "null"]}
+          }}},
+        "processes": {"description": "xray and Backhaul processes", "type": "array", "maxItems": 32, "items": {"type": "object",
+          "required": ["name", "pid", "open_files", "open_files_limit"],
+          "properties": {
+            "name": {"type": ["string", "null"]},
+            "pid": {"type": ["integer", "null"]},
+            "open_files": {"type": ["integer", "null"]},
+            "open_files_limit": {"type": ["integer", "null"]}
+          }}},
+        "xray": {"type": "object",
+          "required": ["freedom_strategy", "dns_servers", "log_level", "inbounds", "inbound_protocols", "outbound_protocols"],
+          "properties": {
+            "freedom_strategy": {"type": ["string", "null"]},
+            "dns_servers": {"description": "empty = xray uses the OS resolver", "type": "array", "maxItems": 8, "items": {"type": "string"}},
+            "log_level": {"type": ["string", "null"]},
+            "inbounds": {"type": ["integer", "null"]},
+            "inbound_protocols": {"type": "array", "maxItems": 16, "items": {"type": "string"}},
+            "outbound_protocols": {"type": "array", "maxItems": 16, "items": {"type": "string"}}
+          }}
+      }}
+  }}

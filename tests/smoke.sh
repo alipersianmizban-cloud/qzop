@@ -10,7 +10,8 @@
 #
 set -euo pipefail
 
-QZ=${QZ:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/qzop}
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+QZ=${QZ:-$HERE/../qzop}
 SYSCTL_KEY=net.ipv4.tcp_fin_timeout
 SYSCTL_PATH=/proc/sys/net/ipv4/tcp_fin_timeout
 QZFILE=/etc/sysctl.d/99-qzop-smoke.conf
@@ -21,7 +22,7 @@ T0=$(mktemp /tmp/qzop-smoke.XXXXXX)
 # stand-in, removed again at exit
 SYSCTL_CONF_MADE=0
 cleanup() {
-	rm -f -- "$T0" "$T0.out" "$T0.sysctl" "$T0.rc" "$T0.bad" "$T0.ping"
+	rm -f -- "$T0" "$T0.out" "$T0.sysctl" "$T0.rc" "$T0.bad" "$T0.ping" "$T0.audit" "$T0.status"
 	((SYSCTL_CONF_MADE)) && rm -f -- /etc/sysctl.conf
 	[[ "$(type -t bh_teardown)" == function ]] && bh_teardown
 	return 0
@@ -59,11 +60,20 @@ command -v jq >/dev/null && have_jq=1
 out=$("$QZ" --audit --quick --no-color 2>/dev/null) || bad "audit exited non-zero"
 grep -q 'HEALTH SCORE' <<<"$out" && ok "text audit renders score"
 
-json=$("$QZ" --audit --quick --json 2>/dev/null) || bad "json audit exited non-zero"
-if ((have_jq)); then
-	jq -e '.score.total >= 0 and .score.total <= 100 and (.findings | type == "array")' <<<"$json" >/dev/null &&
-		ok "json audit is valid and scored"
-fi
+"$QZ" --audit --quick --json >"$T0.audit" 2>/dev/null || bad "json audit: rc $?"
+"$QZ" --status --json >"$T0.status" 2>/dev/null || bad "json status: rc $?"
+for d in audit status; do
+	(($(stat -c %s "$T0.$d") < 65536)) && ok "--$d --json is under 64 KiB"
+	if ((have_jq)); then
+		jq -e --arg d "$d" '.schema == "qzop." + $d and .complete and .health.score >= 0 and .health.score <= 100
+			and (.tunnels | type == "array") and (.config.log_caps.reason | length > 0)' "$T0.$d" >/dev/null &&
+			ok "--$d --json is valid, complete and scored"
+	fi
+	if command -v python3 >/dev/null; then
+		python3 -I "$HERE/fixtures/check_schema.py" "$HERE/../docs/schema/qzop-$d-1.json" "$T0.$d" &&
+			ok "--$d --json matches the published schema"
+	fi
+done
 
 # Baseline snapshot
 "$QZ" --backup --reason smoke >/dev/null 2>&1 || bad "backup failed"

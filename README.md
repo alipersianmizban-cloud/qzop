@@ -8,7 +8,7 @@ qzop never applies static templates. Every finding and (from Phase 2 on) every
 change is derived from live measurements taken on the server itself. Every
 state-changing action is snapshotted first and can be rolled back.
 
-> **Status: v1.2.0 (packet path: fq flow_limit from evidence, stale DNS cache on Iran relays, system log caps).** Deep read-only profiler with a
+> **Status: v2.0.0 (fleet observability: versioned JSON, `/run/qzop/status.json` at every guardian tick).** Deep read-only profiler with a
 > health score; snapshots and rollback; an adaptive kernel / socket / conntrack /
 > NIC+TUN tuner (`--tune-kernel`); a measured local DNS cache that xray uses
 > through the OS resolver (`--tune-dns`); a Backhaul tunnel optimizer
@@ -38,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/in
 Options go after `bash -s --`, for example to install a specific branch or tag:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash -s -- --ref v1.2.0
+curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash -s -- --ref v2.0.0
 ```
 
 The installer puts qzop in `/opt/qzop`, links `/usr/local/bin/qzop`, installs
@@ -57,7 +57,7 @@ Each release (`vX.Y.Z` tag) also publishes `qzop-vX.Y.Z.tar.gz`, `install.sh` an
 `SHA256SUMS` on the GitHub release page, for offline installs:
 
 ```bash
-sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v1.2.0.tar.gz
+sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v2.0.0.tar.gz
 ```
 
 ### Updating
@@ -65,7 +65,7 @@ sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v1.2.0.tar.gz
 ```bash
 sudo qzop --update                 # same ref as installed (or QZOP_UPDATE_REF), atomic swap
 sudo qzop --update --check         # is there a newer commit? (rc 10 = yes)
-sudo qzop --update --ref v1.2.0    # a specific branch / tag / commit
+sudo qzop --update --ref v2.0.0    # a specific branch / tag / commit
 sudo qzop --update --from qzop.tar.gz   # offline / air-gapped servers
 sudo qzop --update --revert        # swap back to the previous install
 ```
@@ -109,13 +109,14 @@ session (`journalctl -fu qzop-apply-<time>` to re-attach).
 |---|---|
 | `sudo qzop` | Interactive menu |
 | `sudo qzop --audit` | Deep **read-only** audit + 0–100 health score |
-| `sudo qzop --audit --json` | Same as JSON on stdout (evidence for tickets / later phases) |
+| `sudo qzop --audit --json` | Everything of `--status --json` plus findings, score per category, sysctls, probes ([schema](docs/schema/qzop-audit-1.json)) |
 | `sudo qzop --audit --quick` | No DNS/PMTU probes: zero network traffic |
 | `sudo qzop --audit --baseline` | Snapshot whose purpose is its live metrics (compare against it later) |
 | `sudo qzop --audit --compare ID` | Measure now, diff against a snapshot's metrics: IMPROVED / UNCHANGED / REGRESSED (`--json` too) |
 | `sudo qzop --apply [--yes]` | Whole pipeline: baseline snapshot → kernel → dns → backhaul → disk → guardian, each verified with its own auto-rollback |
 | `sudo qzop --apply --dry-run` | Every module's plan; nothing written |
 | `sudo qzop --status` | One-screen dashboard, printed once (exit 0: safe after `&&` and in scripts) |
+| `sudo qzop --status --json` | One JSON document in under 5 s for a fleet monitor ([schema](docs/schema/qzop-status-1.json), [below](#json-for-a-fleet-monitor-v20)) |
 | `sudo qzop --status --watch` | The same, refreshed every 10 s until Ctrl-C (`-w`, `--interval N`) |
 | `sudo qzop --status --live [--watch]` | Per-interface / per-process rates over a 2 s sample |
 | `sudo qzop --guardian` / `--verify` / `--remove` | Install / check / remove the qzop-guardian + hourly qzop-logrotate timers |
@@ -507,6 +508,61 @@ or **CHANGED** for settings with no better/worse. Window metrics follow the
 traffic of the moment: compare at a similar hour. Baselines are pruned
 separately from regular snapshots (`QZOP_BASELINE_KEEP`, default 3).
 
+## JSON for a fleet monitor (v2.0)
+
+Two ways to the same document:
+
+- **`/run/qzop/status.json`**: the guardian writes it at every tick (3 minutes)
+  from what it measured anyway. Read it for polling: no wait, no load. It is
+  replaced by a rename, so a reader never sees half a file. Mode 0640
+  `root:adm`, like the system logs: a collector needs root or group `adm`.
+- **`qzop --status --json`** measures now: about 3 s, never more than 5 s.
+
+`qzop --audit --json` is the same document with the findings and full detail.
+
+The fields, their types and limits are published in
+[`docs/schema`](docs/schema) (JSON Schema). `schema_version` 1.x only ever
+adds fields; a changed or removed one makes it 2.0. The shape never depends on
+the server: an unknown value is `null`, an empty list `[]`. Units are part of
+the names (`_bytes`, `_ms`, `_pct`, `_per_s`, `_unix`).
+
+| Group | What it is | Use it for |
+|---|---|---|
+| `config` | settings (sysctls, upstreams, mtu, caps) | drift between servers |
+| `state` | how things are at this moment | gauges, alerts |
+| `live_delta` | what happened in the measurement window (`window_s`, 2 s) | a look at one server |
+| `boot_cumulative` | counters | rates between two polls |
+
+The entries of `cpus[]`, `interfaces[]` (with `queues[]`) and `tunnels[]` carry
+the same groups. `tunnels[]` has one entry per Backhaul unit, by its exact
+systemd name.
+
+**Rates**: (new − old) / (difference of `generated_at_unix`) of a
+`boot_cumulative` counter, when all of these are the same in both documents,
+otherwise the counter has begun again and that interval is skipped:
+
+- `host.boot_id`, for every counter;
+- `state.ifindex` of the interface; `handle` of a queue (and, where the kernel
+  shows `0:`, also skip when a counter went down);
+- `state.active_since_unix` of the tunnel for its own interface's counters;
+- `boot_cumulative.dns.service_start_unix` for the DNS counters.
+
+**Health of the data**: the age is now − `generated_at_unix`; alert when it
+exceeds three times `refresh_interval_s`. `complete: false` (exit code 3) means
+a part is missing: `errors[]` names the section and why (`deadline`, `failed`,
+`not_root`), everything else in the document is good. The exit code never says
+anything about the server's health; that is `health` and `findings`. The
+document stays under 64 KiB; a list that had to be cut is named in `truncated`.
+
+Some numbers need care: `boot_cumulative.udp.top_sockets` counts since each
+socket was opened; the `log_*` counts of aborted TCP connections are lower
+bounds (the kernel limits its own messages); `dns.stale_answers` is read at most every 30
+minutes, because dnsmasq gives it only by writing to the journal.
+
+Not in any document: tunnel tokens, and the user names of failed logins (people
+type passwords there). `--audit --compare --json` has a format of its own and is
+not part of this schema.
+
 ## Snapshots and rollback
 
 ```
@@ -592,6 +648,7 @@ sudo tests/unit_compare.sh   # compare verdicts/tolerances, baseline pruning, MS
 sudo tests/test_update.sh  # updater: staging, corrupt/truncated archives, revert (QZOP_TEST_NETWORK=1 for GitHub)
 tests/unit_drift.sh        # re-assert engine, fast path, snapshot pools, sticky keys, /etc/hosts, opt-ins
 sudo tests/unit_net.sh      # packet path: fq flow_limit, snapshot formats, opt-in gates, NIC rings (fake tc/ethtool)
+sudo tests/unit_json.sh     # JSON documents: published schema, hostile values, size and time limits, hung tools, privacy
 sudo tests/test_systemd.sh # test VM / CI only: 125 s network-online.target, x-ui untouched by foreign
                            # rollbacks, two tunnels + leftover units, dead upstreams, start hook with
                            # two tunnels + crash loop, renamed TUN, uninstall, opt-in lock + boot unit,
@@ -604,11 +661,11 @@ sudo tests/smoke.sh        # test VM / CI only: really applies and rolls back Ph
 ### Releasing
 
 ```bash
-git tag -a v1.2.0 -m "qzop v1.2.0" && git push origin v1.2.0
+git tag -a v2.0.0 -m "qzop v2.0.0" && git push origin v2.0.0
 ```
 
 The `release` workflow re-runs ShellCheck and the unit tests, checks that the
-tag equals `QZOP_VERSION`, and publishes `qzop-v1.2.0.tar.gz`, `install.sh` and
+tag equals `QZOP_VERSION`, and publishes `qzop-v2.0.0.tar.gz`, `install.sh` and
 `SHA256SUMS` on the GitHub release.
 ```
 

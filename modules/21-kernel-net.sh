@@ -221,7 +221,9 @@ _kz_net_t0() {
 }
 
 # The kernel's own words since boot (rate-limited by it: "at least")
+KZ_ABORT_SKIP=0 # 1 = lib/telemetry.sh asks itself, next to everything else
 _kz_abort_log() {
+	((KZ_ABORT_SKIP)) && return 0
 	local re='too many orphaned sockets|out of memory -- consider tuning tcp_mem'
 	{
 		if have journalctl && has_systemd; then

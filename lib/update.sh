@@ -220,6 +220,9 @@ _qz_up_revert() {
 	v=$("$prefix/qzop" --version 2>&1 || true)
 	log_ok "reverted to the previous install: $v (commit $(qz_install_info "$prefix/INSTALL_INFO" commit | cut -c1-12))"
 	log_info "the version you reverted from is kept at $prefix.prev"
+	# a version before 2.0 would leave it to grow old; a newer one writes it
+	# again at the guardian's next tick
+	tm_guardian_forget
 }
 
 update_main() {

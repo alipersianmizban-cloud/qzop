@@ -564,7 +564,10 @@ _dk_plan_syslog() {
 			fi
 		done
 	fi
-	((${#DK_SL_FILES[@]})) || return 0
+	if ((${#DK_SL_FILES[@]} == 0)); then
+		_dk_note "system log caps: $(dk_syslog_why | cut -f2)"
+		return 0
+	fi
 	_dk_set_file "$DK_F_SYSLOG" "$(_dk_hdr "size caps between the distribution's weekly/monthly rotations; the files in" \
 		"/etc/logrotate.d are not touched. Run every hour by qzop-logrotate.timer." \
 		"Off: QZOP_SYSLOG_CAP=0 in /etc/qzop/qzop.conf, then qzop --tune-disk.")
@@ -594,6 +597,36 @@ $(dk_syslog_conf "$DK_SMALL" "$btmp" "$DK_RSYSLOG_ROTATE" "${files# }" "$dated")
 }
 
 # dk_syslog_cap PATH < config -> its "size" value
+# dk_syslog_why -> "CODE<TAB>text": are the size caps in place, and if not, why
+: "${QZOP_DK_VARLOG:=/var/log}" # test hook
+dk_syslog_why() {
+	local all f have_r=0 free=0 seen=0
+	if ((QZOP_SYSLOG_CAP == 0)); then
+		printf 'disabled\tturned off by QZOP_SYSLOG_CAP=0\n'
+	elif [[ -f "$(dk_path "$DK_F_SYSLOG")" ]]; then
+		printf 'active\t%s\n' "$DK_F_SYSLOG"
+	elif ! have logrotate; then
+		printf 'no_logrotate\tlogrotate is not installed (qzop --tune-disk installs it)\n'
+	else
+		all=$(cat /etc/logrotate.conf /etc/logrotate.d/* 2>/dev/null || true)
+		[[ -x "$DK_RSYSLOG_ROTATE" ]] && have_r=1
+		for f in btmp syslog kern.log; do
+			[[ -e "$QZOP_DK_VARLOG/$f" ]] || continue
+			[[ "$f" == btmp ]] || ((have_r)) || continue
+			seen=1
+			dk_lr_sized "$QZOP_DK_VARLOG/$f" <<<"$all" >/dev/null || free=1
+		done
+		if ((!seen)); then
+			printf 'no_log_files\tnothing to cap here: %s, no %s/btmp (the journal has its own cap)\n' \
+				"$( ((have_r)) && echo "no syslog or kern.log" || echo "rsyslog is not installed")" "$QZOP_DK_VARLOG"
+		elif ((!free)); then
+			printf 'already_capped\tevery log has a size limit in its own logrotate file\n'
+		else
+			printf 'not_configured\tnot set up yet: qzop --tune-disk\n'
+		fi
+	fi
+	return 0
+}
 dk_syslog_cap() { awk -v p="$1" '$1 == p { on = 1 } on && $1 == "size" { print $2; exit }'; }
 
 _dk_btmp_text() { # "records<TAB>rate..." -> one line
@@ -1016,7 +1049,7 @@ disk_verify() {
 			fi
 		done < <(grep -oE '^/var/log/[^ ]+' "$lf")
 	else
-		_dk_vrow "system log caps" "-" "not managed" SKIP
+		_dk_vrow "system log caps" "-" "not managed" SKIP "$(dk_syslog_why | cut -f2)"
 	fi
 
 	_dk_vrow "apt cache" "$(_dk_hb "${st[apt]:-}")" "$(human_bytes "$(_dk_apt_cache)")" INFO

@@ -260,6 +260,7 @@ uninstall() {
 		removed=1
 	done
 	((removed)) && ok "qzop-guardian / qzop-logrotate timers removed"
+	rm -f -- /run/qzop/status.json /run/qzop/dns-stale.tsv
 	remove_hooks
 	if have systemctl && [[ -d /run/systemd/system ]]; then systemctl daemon-reload >/dev/null 2>&1 || true; fi
 	[[ -L "$QZOP_BIN" ]] && rm -f -- "$QZOP_BIN"

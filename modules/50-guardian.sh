@@ -1232,7 +1232,9 @@ guardian_tick_main() {
 		((GD_DRY)) || kz_net_record
 	fi
 	AUDIT_SILENT=1
+	((GD_DRY)) || tm_guardian_begin
 	audit_collect 2 >/dev/null 2>&1
+	((GD_DRY)) || tm_guardian_measured
 	printf '\n=== tick %s (%s) ===\n' "$GD_TICK" "$(date -Is)" >>"$(gd_runlog_file)" 2>/dev/null || true
 	for c in ${only//,/ }; do
 		case "$c" in
@@ -1273,6 +1275,7 @@ guardian_tick_main() {
 		esac
 		log_info "guardian: ${s//$'\t'/ | }"
 	done
+	((GD_DRY)) || tm_guardian_write
 	return 0
 }
 
@@ -1484,6 +1487,7 @@ guardian_apply() {
 			run_to 60 systemctl disable --now "$t" >/dev/null 2>&1 || true
 		done
 		for f in "${GD_FILE_ORDER[@]}"; do rm -f -- "$(gd_path "$f")"; done
+		tm_guardian_forget
 		run_to 60 systemctl daemon-reload || true
 		log_ok "qzop-guardian removed (state and audit trail kept in $QZOP_GD_STATE_DIR, $(gd_log_file))"
 		return 0

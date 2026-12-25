@@ -9,6 +9,7 @@
 # Phase 4: Backhaul tunnel optimizer (PMTU-sized mtu) + disk/logrotate/swap guardian.
 # Phase 5: qzop-guardian (closed-loop self-healing), --status dashboard,
 #          --audit --compare, unified --apply, opt-in MSS clamping.
+# v2.0:    versioned JSON for a fleet monitor (--status --json, /run/qzop/status.json).
 # v1.1.0:  zero-drift self-healing (qzop-reassert@ hook, guardian fast path).
 # https://github.com/alipersianmizban-cloud/qzop    License: MIT
 #
@@ -43,6 +44,10 @@ source "$QZOP_HOME/lib/profiler.sh"
 source "$QZOP_HOME/lib/backup.sh"
 # shellcheck source=lib/compare.sh
 source "$QZOP_HOME/lib/compare.sh"
+# shellcheck source=lib/json.sh
+source "$QZOP_HOME/lib/json.sh"
+# shellcheck source=lib/telemetry.sh
+source "$QZOP_HOME/lib/telemetry.sh"
 # shellcheck source=lib/status.sh
 source "$QZOP_HOME/lib/status.sh"
 # shellcheck source=lib/modules.sh
@@ -95,7 +100,7 @@ ${C_BOLD}USAGE${C_RESET}
                                 whole pipeline: baseline snapshot, then kernel -> dns ->
                                 backhaul -> disk -> guardian (each verified, self-rollback)
   qzop --audit [opts]           deep read-only profiler + health score
-        --json                  JSON on stdout (pipe to jq / save as evidence)
+        --json                  JSON on stdout (docs/schema/qzop-audit-1.json)
         --quick                 no DNS/PMTU probes (zero network traffic)
         --window N              measurement window in seconds (default 2)
         --no-pmtu               skip DF-ping path-MTU probes
@@ -104,6 +109,8 @@ ${C_BOLD}USAGE${C_RESET}
   qzop --status [--watch|-w] [--interval N] [--live]
                                 one-screen dashboard (modules, tunnels, guardian, snapshots),
                                 printed once; --watch refreshes; --live = per-interface/process rates
+  qzop --status --json          the same facts as JSON (docs/schema/qzop-status-1.json); the
+                                guardian writes them to $QZOP_STATUS_FILE every tick
   qzop --backup [--reason TEXT] atomic snapshot to $QZOP_BACKUP_ROOT/<timestamp>/
   qzop --list-backups           list snapshots
   qzop --rollback [latest|undo|baseline|ID] [--dry-run] [--diff] [--yes] [--no-restart] [--include-db] [--full]

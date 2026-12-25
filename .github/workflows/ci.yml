@@ -48,6 +48,8 @@ jobs:
         run: tests/unit_drift.sh
       - name: packet path tests (fq flow_limit, snapshot formats, opt-in gates, NIC rings; fake tc and ethtool)
         run: sudo apt-get install -y -qq shellcheck >/dev/null && sudo tests/unit_net.sh
+      - name: JSON documents (published schema, hostile values, 64 KiB, 5 s deadline, hung tools, no jq/python3, privacy)
+        run: sudo tests/unit_json.sh
       - name: self-updater tests (staging, corrupt archives, revert) + real GitHub download
         run: sudo env QZOP_TEST_NETWORK=1 QZOP_TEST_REF=${{ github.sha }} tests/test_update.sh
 
@@ -95,14 +97,15 @@ jobs:
   # uninstall (drift); opt-in ReadOnlyPaths= (lock); opt-in dnsmasq boot unit
   # and /etc/hosts (bootfix). v1.2.0: flow_limit on a real sch_fq with two
   # tunnels (fq), size caps for system logs (logs), use-stale-cache (stale),
-  # the ring change that undoes itself (nicring)
+  # the ring change that undoes itself (nicring). v2.0.0: the JSON documents
+  # and the guardian's status file against docs/schema (json)
   regression-systemd:
     needs: lint
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-26.04]
-        part: [dnsboot, xui, tunnels, outage, drift, lock, bootfix, fq, logs, stale, nicring]
+        part: [dnsboot, xui, tunnels, outage, drift, lock, bootfix, fq, logs, stale, nicring, json]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

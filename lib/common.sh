@@ -22,7 +22,7 @@ _QZOP_COMMON_LOADED=1
 # ---------------------------------------------------------------------------
 # Constants & tunables (all overridable through the environment)
 # ---------------------------------------------------------------------------
-QZOP_VERSION="1.2.0"
+QZOP_VERSION="2.0.0"
 QZOP_PHASE="5"
 : "${QZOP_CONFIG:=/etc/qzop/qzop.conf}"
 : "${QZOP_HOME:=/opt/qzop}"
@@ -271,7 +271,9 @@ run_to() {
 	local secs=$1
 	shift
 	if have timeout; then
-		timeout -k 2 "$secs" "$@"
+		# QZ_RUN_FG=1 keeps the command in our process group, so that one signal
+		# to the group ends a whole measurement (lib/telemetry.sh)
+		if ((${QZ_RUN_FG:-0})); then timeout --foreground -k 2 "$secs" "$@"; else timeout -k 2 "$secs" "$@"; fi
 	else
 		"$@"
 	fi

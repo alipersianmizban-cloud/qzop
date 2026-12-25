@@ -388,6 +388,7 @@ _st_dashboard() {
 status_usage() {
 	cat <<EOF
 Usage: qzop --status [--watch|-w] [--interval SECONDS] [--live]
+       qzop --status --json
 
   (default)     print the dashboard once and exit 0 (safe in scripts and
                 after &&: sudo qzop --apply --yes && sudo qzop --status)
@@ -395,6 +396,10 @@ Usage: qzop --status [--watch|-w] [--interval SECONDS] [--live]
   --interval N  refresh period, implies --watch (dashboard: 5..300,
                 --live: 1..60 seconds)
   --live        per-interface / per-process rates over a 2 s sample
+  --json        one JSON document (docs/schema/qzop-status-1.json) in under
+                5 s. Exit code: 0 complete, 3 partial ("complete": false, the
+                missing parts are in "errors"). The guardian writes the same
+                document to $QZOP_STATUS_FILE at every tick
   --once        accepted for compatibility (it is the default)
 EOF
 }
@@ -402,12 +407,13 @@ EOF
 status_main() {
 	# one frame by default: a status that never returns would block
 	# `qzop --apply --yes && qzop --status` and every script that calls it
-	local once=1 watch=0 force_once=0 interval="" live=0
+	local once=1 watch=0 force_once=0 interval="" live=0 json=0 rc=0
 	while (($#)); do
 		case "$1" in
 		--once) force_once=1 ;;
 		--watch | -w) watch=1 ;;
 		--live) live=1 ;;
+		--json) json=1 ;;
 		--interval)
 			shift
 			if ! { is_uint "${1:-}" && (($1 >= 1 && $1 <= 300)); }; then die "--interval needs 1..300 seconds"; fi
@@ -422,6 +428,11 @@ status_main() {
 		esac
 		shift
 	done
+	if ((json)); then
+		((watch || live)) && die "--json prints one document: it does not go with --watch, --interval or --live" 2
+		tm_main status 2 || rc=$?
+		return "$rc"
+	fi
 	((watch && !force_once)) && once=0
 	[[ -t 1 ]] || once=1
 	_qz_init_glyphs

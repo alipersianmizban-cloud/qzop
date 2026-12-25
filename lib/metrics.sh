@@ -263,6 +263,7 @@ mx_softirq_netrx() {
 # Populates the W_* globals below. Pids may be any process or kernel thread.
 declare -gA W_RX_BPS=() W_TX_BPS=() W_RX_PPS=() W_TX_PPS=() W_RX_DROP=() W_TX_DROP=() W_RX_ERR=() W_TX_ERR=()
 declare -gA W_PID_CPU=() W_PID_IO_BPS=()
+MX_WINDOW_HOOK="" # called with 0 / 1 where the window opens / closes
 W_ELAPSED=0
 W_CPU_US=0 W_CPU_SY=0 W_CPU_WA=0 W_CPU_HI=0 W_CPU_SI=0 W_CPU_ST=0 W_CPU_ID=0
 W_TCP_OUTSEGS=0 W_TCP_RETRANS=0 W_TCP_RETRANS_PCT=0
@@ -294,7 +295,9 @@ mx_window_sample() {
 		io0[$pid]=$(mx_pid_io "$pid")
 	done
 
+	[[ -z "$MX_WINDOW_HOOK" ]] || "$MX_WINDOW_HOOK" 0
 	sleep "$secs"
+	[[ -z "$MX_WINDOW_HOOK" ]] || "$MX_WINDOW_HOOK" 1
 
 	# --- T1 ---------------------------------------------------------------
 	up1=$(mx_uptime)

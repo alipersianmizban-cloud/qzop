@@ -46,6 +46,8 @@ AUDIT_WINDOW=2
 # Discovered entities
 declare -ga XRAY_PIDS=() XUI_PIDS=() BH_PIDS=() KSOFT_PIDS=() RELAY_PIDS=()
 declare -ga BH_IDS=() TUN_IFACES=()
+# probes lib/telemetry.sh started during the window: target -> file descriptor
+declare -gA PRE_DNS=() PRE_PMTU=()
 declare -gA BH=()                 # BH[id/field]
 EFFECTIVE_CPUS=1
 SS_ESTAB_P=""                     # cached `ss -tnpH state established`
@@ -286,12 +288,11 @@ discover_backhaul() {
 		done < <(run_to 10 systemctl list-units 'backhaul*' --all --no-legend --no-pager --plain 2>/dev/null || true)
 	fi
 	# (b) any unit file on disk whose ExecStart runs a backhaul binary
-	for f in /etc/systemd/system/*.service /lib/systemd/system/*.service /usr/lib/systemd/system/*.service; do
-		[[ -f "$f" ]] || continue
-		if grep -qiE '^[[:space:]]*ExecStart=.*backhaul' "$f" 2>/dev/null; then
-			units+=("${f##*/}")
-		fi
-	done
+	#     (one grep for all of them: there are hundreds)
+	while IFS= read -r f; do
+		[[ -f "$f" ]] && units+=("${f##*/}")
+	done < <(grep -lisE -- '^[[:space:]]*ExecStart=.*backhaul' /etc/systemd/system/*.service \
+		/lib/systemd/system/*.service /usr/lib/systemd/system/*.service 2>/dev/null || true)
 	# (c) running processes -> owning unit (cgroup)
 	local -A pid_unit=()
 	for pid in "${BH_PIDS[@]}"; do
@@ -407,6 +408,7 @@ bh_inspect_unit() {
 			UnitFileState) BH["$u/enabled"]=$v ;;
 			MainPID) BH["$u/pid"]=$v ;;
 			NRestarts) BH["$u/restarts"]=$v ;;
+			ActiveEnterTimestampMonotonic) BH["$u/active_us"]=$v ;;
 			WorkingDirectory) wd=$v ;;
 			FragmentPath) frag=$v ;;
 			LimitNOFILE) BH["$u/limit_nofile"]=$v ;;
@@ -416,7 +418,7 @@ bh_inspect_unit() {
 			esac
 		done < <(run_to 10 systemctl show "$u" --no-pager \
 			-p LoadState -p ActiveState -p SubState -p UnitFileState -p MainPID \
-			-p NRestarts -p WorkingDirectory -p FragmentPath -p LimitNOFILE -p ExecStart 2>/dev/null || true)
+			-p NRestarts -p ActiveEnterTimestampMonotonic -p WorkingDirectory -p FragmentPath -p LimitNOFILE -p ExecStart 2>/dev/null || true)
 	fi
 	# Fallback: parse the unit file text (no systemd, e.g. containers/chroots).
 	if [[ -z "$argv" ]]; then
@@ -1367,8 +1369,6 @@ section_sockets() {
 	if declare -F _kz_abort_log >/dev/null; then
 		local ab_orphan ab_mem
 		read -r ab_orphan ab_mem <<<"$(_kz_abort_log)" || true
-		m_set sockets/abort_orphans_log "${ab_orphan:-0}"
-		m_set sockets/abort_tcp_mem_log "${ab_mem:-0}"
 		st=OK
 		((${ab_orphan:-0} + ${ab_mem:-0} > 0)) && st=INFO
 		rpt_kv "TCP aborts in kernel log" "too many orphaned sockets x${ab_orphan:-0} (limit $omax), tcp_mem exhausted x${ab_mem:-0} (this boot; rate-limited lines)" "$st"
@@ -1657,6 +1657,11 @@ section_nic_driver() {
 # "blocked" (ICMP filtered) / "unknown".
 pmtu_probe() {
 	local host=$1 hi=$((DEFAULT_MTU - 28)) lo=1172 mid best=""
+	if [[ -n "${PRE_PMTU[$host]:-}" ]]; then
+		IFS= read -r -t 1.5 best <&"${PRE_PMTU[$host]}" || best=unknown
+		echo "$best"
+		return
+	fi
 	have ping || {
 		echo unknown
 		return
@@ -1758,6 +1763,10 @@ PY
 # dns_bench SERVER -> "median min fails"
 dns_bench() {
 	local server=$1 n r fails=0
+	if [[ -n "${PRE_DNS[$server]:-}" ]]; then
+		cat <&"${PRE_DNS[$server]}" || true
+		return
+	fi
 	local -a ok=()
 	for n in 1 2 3; do
 		r=$(dns_query "$server" "$QZOP_DNS_TEST_DOMAIN")
@@ -2174,108 +2183,6 @@ section_score() {
 }
 
 # ---------------------------------------------------------------------------
-# JSON output
-# ---------------------------------------------------------------------------
-json_value() {
-	local v=$1
-	if [[ "$v" =~ ^-?(0|[1-9][0-9]*)([.][0-9]+)?$ ]]; then
-		printf '%s' "$v"
-	elif [[ "$v" == true || "$v" == false ]]; then
-		printf '%s' "$v"
-	else
-		json_escape "$v"
-	fi
-}
-
-json_path() {
-	local p=$1 seg out="" first=1
-	local -a segs
-	IFS='/' read -r -a segs <<<"$p"
-	for seg in "${segs[@]}"; do
-		((first)) || out+=","
-		first=0
-		if [[ "$seg" =~ ^#([0-9]+)$ ]]; then
-			out+=${BASH_REMATCH[1]}
-		else
-			out+=$(json_escape "$seg")
-		fi
-	done
-	printf '[%s]' "$out"
-}
-
-# Records: one JSON array [path, value] per line.
-json_records() {
-	local k f i=0 c ts
-	printf -v ts '%(%Y-%m-%dT%H:%M:%S%z)T' -1
-	printf '[%s,%s]\n' "$(json_path qzop/version)" "$(json_escape "$QZOP_VERSION")"
-	printf '[%s,%s]\n' "$(json_path qzop/phase)" "$QZOP_PHASE"
-	printf '[%s,%s]\n' "$(json_path qzop/generated_at)" "$(json_escape "$ts")"
-	printf '[%s,%s]\n' "$(json_path qzop/window_s)" "$(json_value "$W_ELAPSED")"
-	for k in "${M_KEYS[@]}"; do
-		printf '[%s,%s]\n' "$(json_path "metrics/$k")" "$(json_value "${M[$k]}")"
-	done
-	local cat pts sev title rec phase
-	while IFS='|' read -r cat pts sev title rec phase; do
-		[[ -n "$cat" ]] || continue
-		printf '[["findings",%d],{"category":%s,"points":%d,"severity":%s,"title":%s,"recommendation":%s,"phase":%s}]\n' \
-			"$i" "$(json_escape "$cat")" "$pts" "$(json_escape "$sev")" "$(json_escape "$title")" \
-			"$(json_escape "$rec")" "$(json_escape "$phase")"
-		i=$((i + 1))
-	done < <(sorted_findings)
-	((i)) || printf '[["findings"],[]]\n'
-	printf '[%s,%d]\n' "$(json_path score/total)" "$SCORE_TOTAL"
-	printf '[%s,%s]\n' "$(json_path score/grade)" "$(json_escape "$SCORE_GRADE")"
-	for c in "${CAT_ORDER[@]}"; do
-		printf '[%s,{"max":%d,"deducted":%d,"score":%d}]\n' "$(json_path "score/categories/$c")" \
-			"${CAT_MAX[$c]}" "${CAT_DEDUCT[$c]}" "$((CAT_MAX[$c] - CAT_DEDUCT[$c]))"
-	done
-	return 0
-}
-
-emit_json() {
-	if have jq; then
-		json_records | jq -n 'reduce inputs as $r ({}; setpath($r[0]; $r[1]))'
-	elif have python3; then
-		json_records | python3 -I -c '
-import json, sys
-root = {}
-for line in sys.stdin:
-    path, val = json.loads(line)
-    node = root
-    for i, seg in enumerate(path[:-1]):
-        empty = [] if isinstance(path[i + 1], int) else {}
-        if isinstance(node, list):
-            while len(node) <= seg:
-                node.append(None)
-            if node[seg] is None:
-                node[seg] = empty
-        elif seg not in node:
-            node[seg] = empty
-        node = node[seg]
-    last = path[-1]
-    if isinstance(node, list):
-        while len(node) <= last:
-            node.append(None)
-    node[last] = val
-print(json.dumps(root, indent=2))'
-	else
-		# Dependency-free fallback: flat object keyed by the "/" path.
-		local line first=1
-		printf '{\n'
-		while IFS= read -r line; do
-			[[ "$line" =~ ^\[\[(.*)\],(.*)\]$ ]] || continue
-			((first)) || printf ',\n'
-			first=0
-			local p=${BASH_REMATCH[1]} v=${BASH_REMATCH[2]}
-			p=${p//\",\"//}
-			p=${p//\"/}
-			printf '  %s: %s' "$(json_escape "$p")" "$v"
-		done < <(json_records)
-		printf '\n}\n'
-	fi
-}
-
-# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 audit_usage() {
@@ -2284,7 +2191,8 @@ Usage: qzop --audit [--json] [--quick] [--window SECONDS] [--no-pmtu] [--role ir
        qzop --audit --baseline [--window SECONDS]
        qzop --audit --compare <snapshot-id|latest> [--window SECONDS] [--json]
 
-  --json          machine-readable JSON on stdout (nothing else on stdout)
+  --json          machine-readable JSON on stdout (nothing else on stdout),
+                  described by docs/schema/qzop-audit-1.json; rc 3 = partial
   --quick         skip DNS latency and PMTU probes (no network traffic)
   --window N      measurement window in seconds (default 2, 1..30)
   --no-pmtu       skip DF-ping path MTU probes
@@ -2298,10 +2206,13 @@ EOF
 
 # Silent evidence collection for modules: same measurements as --audit (no
 # DNS/PMTU probes), results in M[] / FINDINGS[] / BH[] / TUN_IFACES.
+AUDIT_FULL=0        # 1 = the network probes AUDIT_QUICK / AUDIT_PMTU ask for, too
+AUDIT_ON_SECTION="" # called with the name of every section that is finished
 audit_collect() {
 	local window=${1:-$AUDIT_WINDOW}
-	local saved_silent=$AUDIT_SILENT
-	AUDIT_SILENT=1 AUDIT_QUICK=1 AUDIT_PMTU=0
+	local saved_silent=$AUDIT_SILENT s
+	AUDIT_SILENT=1
+	((AUDIT_FULL)) || AUDIT_QUICK=1 AUDIT_PMTU=0
 	# every run is a fresh measurement: --status --watch calls this once per
 	# refresh, and findings (points), metrics or tunnels left over from the
 	# previous one would lower the score each time (88 -> 76 -> 64)
@@ -2318,14 +2229,10 @@ audit_collect() {
 	done
 	log_info "collecting live evidence (${window}s measurement window) ..."
 	mx_window_sample "$window" "${sample_pids[@]}"
-	section_hardware
-	section_role
-	section_kernel
-	section_nic
-	section_dns
-	section_xui
-	section_backhaul
-	compute_score
+	for s in hardware role kernel nic pmtu dns xui backhaul score; do
+		"section_$s"
+		[[ -z "$AUDIT_ON_SECTION" ]] || "$AUDIT_ON_SECTION" "$s"
+	done
 	AUDIT_SILENT=$saved_silent
 	QZ_AUDIT_DONE=1
 	return 0
@@ -2372,7 +2279,11 @@ audit_main() {
 		baseline_main "$AUDIT_WINDOW"
 		return
 	fi
-	((AUDIT_JSON)) && QZOP_QUIET=1
+	if ((AUDIT_JSON)); then
+		local rc=0
+		tm_main audit "$AUDIT_WINDOW" || rc=$?
+		return "$rc"
+	fi
 	_qz_init_glyphs
 	is_root || log_warn "not running as root: per-process I/O, FD and socket ownership data will be incomplete"
 
@@ -2406,12 +2317,7 @@ audit_main() {
 	section_backhaul
 	section_score
 	QZ_AUDIT_DONE=1
-
-	if ((AUDIT_JSON)); then
-		emit_json
-	else
-		printf '\n%sAudit complete. Nothing was modified. Machine-readable: qzop --audit --json%s\n' "$C_DIM" "$C_RESET"
-	fi
+	printf '\n%sAudit complete. Nothing was modified. Machine-readable: qzop --audit --json%s\n' "$C_DIM" "$C_RESET"
 	return 0
 }
 
@@ -2429,6 +2335,7 @@ bh_tally() {
 		v=$(m_get "backhaul/$id/verdict")
 		if [[ "${BH[$id/enabled]:-}" =~ ^(disabled|masked) && -z "${BH[$id/pid]:-}" ]]; then
 			BH_N_OFF=$((BH_N_OFF + 1))
+			BH["$id/class"]=disabled
 			continue
 		fi
 		if [[ "$v" == CRASH-LOOP && "${BH[$id/active]:-}" == active && "${BH[$id/sub]:-}" == running ]]; then
@@ -2436,11 +2343,15 @@ bh_tally() {
 			if is_uint "${v%%.*}" && ((${v%%.*} > 0)); then v=LIVE; else v=IDLE; fi
 		fi
 		case "$v" in
-		LIVE) BH_N_LIVE=$((BH_N_LIVE + 1)) ;;
-		IDLE | UNKNOWN) BH_N_IDLE=$((BH_N_IDLE + 1)) ;;
-		IDLE-BURNING) BH_N_IDLE=$((BH_N_IDLE + 1)) BH_N_BURN=$((BH_N_BURN + 1)) ;;
+		LIVE) BH_N_LIVE=$((BH_N_LIVE + 1)) BH["$id/class"]=live ;;
+		IDLE | UNKNOWN) BH_N_IDLE=$((BH_N_IDLE + 1)) BH["$id/class"]=idle ;;
+		IDLE-BURNING) BH_N_IDLE=$((BH_N_IDLE + 1)) BH_N_BURN=$((BH_N_BURN + 1)) BH["$id/class"]=burning ;;
 		*)
-			if [[ -n "${BH[$id/collides]:-}" ]]; then BH_N_LEFT=$((BH_N_LEFT + 1)); else BH_N_DOWN=$((BH_N_DOWN + 1)); fi
+			if [[ -n "${BH[$id/collides]:-}" ]]; then
+				BH_N_LEFT=$((BH_N_LEFT + 1)) BH["$id/class"]=leftover
+			else
+				BH_N_DOWN=$((BH_N_DOWN + 1)) BH["$id/class"]=down
+			fi
 			;;
 		esac
 	done
