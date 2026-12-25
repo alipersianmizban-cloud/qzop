@@ -1176,7 +1176,7 @@ host_fp() { # fingerprint of all a converge could touch: any write, reload or re
 	echo "snapshots $(snaps)"
 	echo "tunnels $(both) rtun $(one rtunqa) dnsmasq $(one dnsmasq) x-ui $(one x-ui)"
 	echo "timer $(prop qzop-guardian.timer ActiveEnterTimestampMonotonic)"
-	nft -a list ruleset
+	nft -a list ruleset 2>/dev/null | sed 's/packets [0-9]* bytes [0-9]*/packets/'
 	tc qdisc show
 }
 content_fp() { qz_files | grep -v converge.env | sort -u | xargs sha256sum; }

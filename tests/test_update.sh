@@ -75,8 +75,12 @@ mut_badrun() {
 
 # ---------------------------------------------------------------------------
 # base install (the real installer, into a temp prefix)
-QZOP_PREFIX=$PREFIX QZOP_BIN=$T/bin/qzop bash "$REPO/install.sh" --local "$REPO" --no-deps >/dev/null 2>&1 ||
+QZOP_PREFIX=$PREFIX QZOP_BIN=$T/bin/qzop bash "$REPO/install.sh" --local "$REPO" --no-deps >"$T/out" 2>&1 ||
 	bad "base install failed"
+grep -q -- '--converge$' "$T/out" && ok "installer: runs --converge by default"
+QZOP_PREFIX=$PREFIX QZOP_BIN=$T/bin/qzop bash "$REPO/install.sh" --local "$REPO" --no-deps --code-only >"$T/out" 2>&1 ||
+	bad "install --code-only failed"
+! grep -q -- '--converge$' "$T/out" && ok "installer: --code-only does not"
 [[ -x "$QZ" && "$(readlink -f "$T/bin/qzop")" == "$PREFIX/qzop" ]] && ok "installer: temp prefix + link"
 grep -q '^commit=' "$PREFIX/INSTALL_INFO" && grep -q '^version=' "$PREFIX/INSTALL_INFO" && ok "installer: INSTALL_INFO records commit/version"
 base_ver=$("$QZ" --version)

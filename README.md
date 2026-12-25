@@ -142,7 +142,7 @@ keys are accepted, with safe characters only, and environment variables win:
 `QZOP_LIVE_BPS`, `QZOP_IDLE_BURN_CPU`, `QZOP_REPO`, `QZOP_UPDATE_REF`, `QZOP_TXQUEUELEN`,
 `QZOP_BASELINE_KEEP`, `QZOP_GUARD_KEEP`, `QZOP_REASSERT_HOOK` (`0` = no start hook),
 `QZOP_REASSERT_SECS` (30), `QZOP_LOCK_WAIT`, `QZOP_DNS_STALE` (3600, `0` = off),
-`QZOP_SYSLOG_CAP` (`0` = off), `QZOP_FQ_NICS` (a further NIC to watch), and the guardian's `QZOP_GUARD_*` keys (see
+`QZOP_CONVERGE_SKIP` (steps `--converge` leaves out), `QZOP_SYSLOG_CAP` (`0` = off), `QZOP_FQ_NICS` (a further NIC to watch), and the guardian's `QZOP_GUARD_*` keys (see
 below). Numeric keys accept whole numbers only; anything else is reported and
 ignored.
 

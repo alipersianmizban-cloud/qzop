@@ -336,7 +336,7 @@ main() {
 		# shellcheck disable=SC1091
 		. /etc/os-release
 		case "${ID:-}:${VERSION_ID:-}" in
-		ubuntu:24.04 | ubuntu:26.04) ok "OS: ${PRETTY_NAME:-$ID}" os_ok=1 ;;
+		ubuntu:24.04 | ubuntu:26.04) os_ok=1 && ok "OS: ${PRETTY_NAME:-$ID}" ;;
 		*) warn "'${PRETTY_NAME:-unknown}' is not supported (Ubuntu 24.04 and 26.04 are): installing the command only" ;;
 		esac
 	fi
