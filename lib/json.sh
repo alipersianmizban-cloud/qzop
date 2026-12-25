@@ -273,7 +273,7 @@ interfaces[].boot_cumulative.rx_no_descriptor|int|S|vmxnet3 "pkts rx OOB": no fr
 interfaces[].boot_cumulative.rx_alloc_failed|int|S|vmxnet3
 interfaces[].boot_cumulative.tx_ring_full|int|S|vmxnet3
 interfaces[].queues|list:64|S|one entry per qdisc; an mq root counts its children again
-interfaces[].queues[].queue|int|S|TX queue number; null for a root qdisc
+interfaces[].queues[].queue|int|S|TX queue number; null for the root qdisc: on a single-queue NIC that is the only entry
 interfaces[].queues[].kind|str|S|
 interfaces[].queues[].handle|str|S|changes when the qdisc is created again: its counters restart
 interfaces[].queues[].flow_limit|int|S|fq only

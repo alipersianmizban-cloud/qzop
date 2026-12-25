@@ -161,12 +161,98 @@ err=$(
 ) 2>&1
 eq "churning processes: stderr stays clean" "$err" ""
 
-# --- ss owners ---------------------------------------------------------------------
-ssp=$'udp UNCONN 0 0 127.0.0.53%lo:53 0.0.0.0:* users:(("systemd-resolve",pid=571,fd=13))\ntcp LISTEN 0 4096 127.0.0.53%lo:53 0.0.0.0:* users:(("systemd-resolve",pid=571,fd=14))'
-eq "port 53 owner: no stray quote" "$(ss_proc_names <<<"$ssp")" "systemd-resolve"
-ssp+=$'\nudp UNCONN 0 0 127.0.0.1:53 0.0.0.0:* users:(("dnsmasq",pid=9,fd=4),("dnsmasq",pid=10,fd=4))'
-eq "several owners, each once, in order" "$(ss_proc_names <<<"$ssp")" "systemd-resolve dnsmasq"
-eq "no owner info (container)" "$(ss_proc_names <<<'udp UNCONN 0 0 0.0.0.0:53 0.0.0.0:*')" ""
+# --- one ss for everything -----------------------------------------------------------
+mkdir -p "$T/ssbin"
+cat >"$T/ssbin/ss" <<EOF
+#!/bin/sh
+cat "$T/ss.txt"
+exit \$(cat "$T/ss.rc")
+EOF
+chmod +x "$T/ssbin/ss"
+scan() { # RC, socket lines on stdin -> SS_*
+	cat >"$T/ss.txt"
+	echo "$1" >"$T/ss.rc"
+	SS_STATE=""
+	local PATH=$T/ssbin:$PATH
+	ss_scan_load || true
+}
+scan 0 <<'EOF'
+udp   UNCONN 0      0      127.0.0.53%lo:53    0.0.0.0:* users:(("systemd-resolve",pid=571,fd=13)) skmem:(r0,rb212992,t0,tb212992,f0,w0,o0,bl0,d0)
+tcp   LISTEN 0      4096   127.0.0.53%lo:53    0.0.0.0:* users:(("systemd-resolve",pid=571,fd=14))
+EOF
+eq "port 53 owner: no stray quote" "$SS_P53" "systemd-resolve"
+scan 0 <<'EOF'
+udp   UNCONN 0      0      127.0.0.53%lo:53    0.0.0.0:* users:(("systemd-resolve",pid=571,fd=13)) skmem:(r0,rb212992,t0,tb212992,f0,w0,o0,bl0,d0)
+udp   UNCONN 0      0          127.0.0.1:53    0.0.0.0:* users:(("dnsmasq",pid=9,fd=4),("dnsmasq",pid=10,fd=4)) skmem:(r0,rb212992,t0,tb212992,f0,w0,o0,bl0,d7)
+udp   UNCONN 0      0               [::]:443      [::]:* users:(("xray-linux-amd6",pid=20,fd=9)) skmem:(r0,rb1048576,t0,tb212992,f0,w0,o0,bl0,d597)
+udp   ESTAB  0      0         10.0.0.1:5353 10.0.0.2:53 users:(("other",pid=30,fd=9)) skmem:(r0,rb1,t0,tb1,f0,w0,o0,bl0,d1)
+tcp   LISTEN 0      4096         0.0.0.0:443   0.0.0.0:* users:(("xray-linux-amd6",pid=20,fd=3)) skmem:(r0) bbr cwnd:10
+tcp   ESTAB  0      0          10.0.0.1:443   1.1.1.1:9 users:(("xray-linux-amd6",pid=20,fd=4)) skmem:(r0) bbr rto:204 rtt:80.5/10 rcv_rtt:900 minrtt:1
+tcp   ESTAB  0      0          10.0.0.1:443   1.1.1.1:8 users:(("xray-linux-amd6",pid=20,fd=5),("xray-linux-amd6",pid=20,fd=6)) skmem:(r0) bbr rto:204 rtt:9/1 minrtt:1
+tcp   ESTAB  0      0          10.0.0.1:443   1.1.1.1:7 users:(("nginx",pid=40,fd=5),("nginx",pid=41,fd=5)) skmem:(r0) bbr rto:204 rtt:100/1 minrtt:1
+tcp   ESTAB  0      0          10.0.0.1:443   1.1.1.1:6 skmem:(r0) bbr rto:204 rtt:20.25/1 minrtt:1
+EOF
+eq "several owners, each once, in order" "$SS_P53" "systemd-resolve dnsmasq"
+eq "connections per process, forked workers counted each" "$SS_STATE $(pid_estab 20) $(pid_estab 40) $(pid_estab 41) $(pid_estab 99)" "ok 2 1 1 0"
+eq "RTT: number, median, p90; not rcv_rtt or minrtt" "$SS_RTT" "4 20.25 80.5"
+eq "UDP sockets by drops" "$(printf '%s;' "${SS_UDP_TOP[@]}")" "597 xray-linux-amd6 1048576 443;7 dnsmasq 212992 53;1 other 1 5353;"
+scan 0 <<<'udp UNCONN 0 0 0.0.0.0:53 0.0.0.0:*'
+eq "no owner info (container)" "$SS_P53/$SS_P53_ANON" "/1"
+scan 1 <<<'tcp ESTAB 0 0 10.0.0.1:443 1.1.1.1:9 users:(("xray",pid=20,fd=4)) rtt:80/1'
+eq "ss failed: no numbers instead of wrong ones" "$SS_STATE $(pid_estab 20)" "failed ?"
+scan 124 </dev/null
+eq "ss was stopped: said so" "$SS_STATE" "timed out"
+SS_STATE=""
+
+# --- one systemctl for all units: an answer goes to the unit it names -----------------
+cat >"$T/ssbin/systemctl" <<'EOF'
+#!/bin/sh
+# show UNIT...: stops at a template, like systemctl; "bhalias" is bh1's other name
+shift
+first=1
+for u; do
+	case "$u" in
+	-*) break ;;
+	*@.service) echo "Unit name $u is neither a valid invocation ID nor unit name." >&2; exit 1 ;;
+	esac
+	[ "$first" = 1 ] || echo
+	first=0
+	id=$u
+	[ "$u" != bhalias.service ] || id=bh1.service
+	n=$(echo "$id" | tr -dc 0-9)
+	printf 'Id=%s\nNames=%s bhx%s.service\nMainPID=10%s\nActiveState=active\nExecStart={ path=/b ; argv[]=/b -c /etc/bh%s.toml ; pid=1 }\n' "$id" "$id$([ "$id" = "$u" ] || echo " $u")" "$n" "$n" "$n"
+done
+EOF
+chmod +x "$T/ssbin/systemctl"
+props=$(
+	has_systemd() { return 0; }
+	PATH=$T/ssbin:$PATH AUDIT_CUT="" BH=()
+	bh_unit_props bh1.service bh2.service bhtpl@.service bh3.service bhalias.service
+	for u in bh1 bh2 bhtpl@ bh3 bhalias; do echo "$u:${BH[$u.service/pid]:-none}:${BH[$u.service/argv]:-none}"; done
+)
+eq "units: each its own PID, with a template in the list" "$props" "bh1:101:/b -c /etc/bh1.toml
+bh2:102:/b -c /etc/bh2.toml
+bhtpl@:none:none
+bh3:103:/b -c /etc/bh3.toml
+bhalias:101:/b -c /etc/bh1.toml"
+
+# --- numbers without a process each: the same as the awk they replaced ---------------
+RANDOM=7 bad=0 n=0
+rnd() { case $((RANDOM % 6)) in 0) REPLY=0 ;; 1) REPLY=$((RANDOM % 100)).$((RANDOM % 10)) ;; 2) REPLY=$((RANDOM * RANDOM)) ;; 3) REPLY=-$((RANDOM % 50)).$((RANDOM % 100)) ;; 4) REPLY=0.$((RANDOM % 100000)) ;; 5) REPLY=$((RANDOM * RANDOM * RANDOM)) ;; esac; }
+for _ in $(seq 400); do
+	rnd
+	a=$REPLY
+	rnd
+	b=$REPLY
+	for op in / "*" + -; do r_calc 3 "$a" "$op" "$b" && echo "$a $op $b $REPLY"; done
+	for op in ">" ">=" "<" "<=" "=="; do if fcmp "$a" "$op" "$b"; then echo "$a $op $b 1"; else echo "$a $op $b 0"; fi; done
+done >"$T/num"
+eq "r_calc and fcmp agree with awk" "$(awk '
+	$2 == "/" { w = ($3 + 0 == 0) ? 0 : $1 / $3 } $2 == "*" { w = $1 * $3 } $2 == "+" { w = $1 + $3 } $2 == "-" { w = $1 - $3 }
+	$2 == ">" { w = $1 + 0 > $3 + 0 } $2 == ">=" { w = $1 + 0 >= $3 + 0 } $2 == "<" { w = $1 + 0 < $3 + 0 } $2 == "<=" { w = $1 + 0 <= $3 + 0 } $2 == "==" { w = $1 + 0 == $3 + 0 }
+	{ n++; d = $4 - w; if (d < 0) d = -d; e = w < 0 ? -w : w; if (d > 0.00051 + e * 1e-14) bad++ } END { print n, bad + 0 }' "$T/num")" "3600 0"
+eq "percent, rounding, not a number" "$(fpct 1 3) $(fpct 1 0) $(fround 2.5) $(fround -0.4) $(fcalc 1 1e3 / 4)" "33.3 0.0 3 0 250.0"
+eq "human_bytes" "$(human_bytes 1023) $(human_bytes 5376) $(human_bytes 1073741824) $(human_bytes 0)" "1023 B 5.2 KiB 1.0 GiB 0 B"
 
 # --- multi-queue TUN: one name per interface, not per queue fd ----------------------
 if [[ $EUID -eq 0 && -c /dev/net/tun ]] && have python3; then

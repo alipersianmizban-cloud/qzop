@@ -270,6 +270,8 @@ have() { command -v "$1" >/dev/null 2>&1; }
 run_to() {
 	local secs=$1
 	shift
+	# a measurement with a deadline cannot wait longer than this for one command
+	((${QZ_RUN_MAX:-0} == 0 || secs <= QZ_RUN_MAX)) || secs=$QZ_RUN_MAX
 	if have timeout; then
 		# QZ_RUN_FG=1 keeps the command in our process group, so that one signal
 		# to the group ends a whole measurement (lib/telemetry.sh)
@@ -408,8 +410,92 @@ is_num() { [[ "${1:-}" =~ ^-?[0-9]+([.][0-9]+)?$ ]]; }
 # Floating point helpers (POSIX awk only: works with mawk and busybox awk).
 # fcalc PRECISION a OP b    e.g. fcalc 2 "$load" / "$cores"
 fcalc() {
-	local prec=$1 a=$2 op=$3 b=$4
-	awk -v a="$a" -v b="$b" -v op="$op" -v p="$prec" 'BEGIN {
+	r_calc "$@"
+	printf '%s\n' "$REPLY"
+}
+# r_*: the same helpers, with the result in REPLY. x=$(helper) starts a shell
+# each time; an audit asks a few hundred times, and on a server without idle
+# CPU every new process has to queue.
+r_calc() { _qz_calc "$@" || REPLY=$(_qz_calc_awk "$@"); }
+r_pct() { # A B: A in percent of B
+	_qz_calc 6 "${1:-0}" / "${2:-0}" && _qz_calc 1 "$REPLY" "*" 100 ||
+		REPLY=$(_qz_calc_awk 1 "$(_qz_calc_awk 6 "${1:-0}" / "${2:-0}")" "*" 100)
+}
+r_round() {
+	_qz_calc 0 "${1:-0}" + 0 || REPLY=$(awk -v a="${1:-0}" 'BEGIN { printf "%d\n", (a < 0 ? a - 0.5 : a + 0.5) }')
+	[[ "$REPLY" != -0 ]] || REPLY=0
+}
+r_line() { # FILE [DEFAULT]: the first line
+	REPLY=""
+	{ IFS= read -r REPLY <"$1"; } 2>/dev/null || [[ -n "$REPLY" ]] || REPLY=${2-}
+}
+r_sysctl() { # KEY [DEFAULT]
+	r_line "/proc/sys/${1//.//}" "${2-}"
+	REPLY=${REPLY//$'\t'/ }
+}
+r_trim() {
+	REPLY=${1#"${1%%[![:space:]]*}"}
+	REPLY=${REPLY%"${REPLY##*[![:space:]]}"}
+}
+# The same without a process per number (an audit needs hundreds, and on a busy
+# server each one waits for the CPU): fixed point in the shell, awk only for
+# what does not fit in 64 bits or is not a plain decimal number.
+_qz_dec() { # VALUE -> _DI digits without the point, _DD decimals, _DS sign; rc 1 = not plain
+	[[ "${1:-0}" =~ ^(-?)([0-9]+)(\.([0-9]*))?$ ]] || return 1
+	_DS=${BASH_REMATCH[1]} _DI=${BASH_REMATCH[2]}${BASH_REMATCH[4]} _DD=${#BASH_REMATCH[4]}
+	((${#_DI} <= 17))
+}
+_qz_calc() { # PRECISION A OP B -> REPLY; rc 1 = leave it to awk
+	local p=$1 op=$3 a b da db d n q sg="" pow=1000000000000000000
+	_qz_dec "$2" || return 1
+	a=$((10#$_DI)) da=$_DD
+	[[ -z "$_DS" ]] || a=$((-a))
+	_qz_dec "$4" || return 1
+	b=$((10#$_DI)) db=$_DD
+	[[ -z "$_DS" ]] || b=$((-b))
+	if [[ "$op" == "*" ]]; then
+		q=${a#-} n=${b#-}
+		((${#q} + ${#n} <= 17)) || return 1
+		n=$((a * b)) d=$((da + db))
+	else # the same number of decimals on both sides
+		d=$((da > db ? da : db))
+		q=${a#-} n=${b#-}
+		((${#q} + d - da <= 17 && ${#n} + d - db <= 17)) || return 1
+		a=$((a * ${pow:0:d - da + 1})) b=$((b * ${pow:0:d - db + 1}))
+		case "$op" in
+		+) n=$((a + b)) ;;
+		-) n=$((a - b)) ;;
+		/)
+			if ((b == 0)); then
+				n=0 d=0
+			else
+				((b > 0)) || a=$((-a)) b=$((-b))
+				q=${a#-}
+				((${#q} + p + 1 <= 18 && ${#b} <= 17)) || return 1
+				((a >= 0)) || sg=- a=$((-a))
+				n=$(((2 * a * ${pow:0:p + 1} + b) / (2 * b))) d=$p
+			fi
+			;;
+		*) return 1 ;;
+		esac
+	fi
+	((n >= 0)) || sg=- n=$((-n))
+	((d <= 18 && p <= 9)) || return 1
+	if ((d > p)); then
+		q=${pow:0:d - p + 1}
+		n=$(((n + q / 2) / q))
+	elif ((d < p)); then
+		((${#n} + p - d <= 18)) || return 1
+		n=$((n * ${pow:0:p - d + 1}))
+	fi
+	if ((p > 0)); then
+		while ((${#n} <= p)); do n=0$n; done
+		n=${n:0:${#n}-p}.${n:${#n}-p}
+	fi
+	REPLY=$sg$n
+}
+_qz_calc_awk() {
+	awk -v a="$2" -v b="$4" -v op="$3" -v p="$1" 'BEGIN {
 		if (op == "/") { r = (b + 0 == 0) ? 0 : a / b }
 		else if (op == "*") { r = a * b }
 		else if (op == "+") { r = a + b }
@@ -418,10 +504,31 @@ fcalc() {
 		printf "%." p "f\n", r
 	}'
 }
-# fpct part total -> percentage with 1 decimal (0 when total is 0)
-fpct() { fcalc 1 "$(fcalc 6 "${1:-0}" / "${2:-0}")" "*" 100; }
+fpct() {
+	r_pct "$@"
+	printf '%s\n' "$REPLY"
+}
 # fcmp a OP b -> exit 0 when the comparison holds. OP in: > >= < <= ==
 fcmp() {
+	local a b da d pow=1000000000000000000
+	if _qz_dec "${1:-0}"; then
+		a=$_DS$((10#$_DI)) da=$_DD
+		if _qz_dec "${3:-0}"; then
+			b=$_DS$((10#$_DI)) d=$((da > _DD ? da : _DD))
+			if ((${#a} + d - da <= 18 && ${#b} + d - _DD <= 18)); then
+				a=$((a * ${pow:0:d - da + 1})) b=$((b * ${pow:0:d - _DD + 1}))
+				case "$2" in
+				">") ((a > b)) ;;
+				">=") ((a >= b)) ;;
+				"<") ((a < b)) ;;
+				"<=") ((a <= b)) ;;
+				"==") ((a == b)) ;;
+				*) return 1 ;;
+				esac
+				return
+			fi
+		fi
+	fi
 	awk -v a="${1:-0}" -v b="${3:-0}" -v op="$2" 'BEGIN {
 		a += 0; b += 0
 		if (op == ">") exit !(a > b)
@@ -432,19 +539,35 @@ fcmp() {
 		exit 1
 	}'
 }
-# Round a float to the nearest integer.
-fround() { awk -v a="${1:-0}" 'BEGIN { printf "%d\n", (a < 0 ? a - 0.5 : a + 0.5) }'; }
+fround() {
+	r_round "$@"
+	printf '%s\n' "$REPLY"
+}
 
 # human_bytes 123456 -> "120.6 KiB"
 human_bytes() {
-	awk -v b="${1:-0}" 'BEGIN {
+	local b=${1:-0} i=0 t d=1
+	local -a iec=(B KiB MiB GiB TiB PiB)
+	if [[ "$b" =~ ^[0-9]{1,16}$ ]]; then
+		b=$((10#$b))
+		while ((b / d >= 1024 && i < 5)); do d=$((d * 1024)) i=$((i + 1)); done
+		if ((i == 0)); then
+			printf '%d B\n' "$b"
+		else
+			# half to even, like printf: 5.25 -> 5.2
+			t=$(((b * 20 + d) / (2 * d)))
+			(((b * 20 + d) % (2 * d) != 0 || t % 2 == 0)) || t=$((t - 1))
+			printf '%d.%d %s\n' $((t / 10)) $((t % 10)) "${iec[i]}"
+		fi
+		return 0
+	fi
+	awk -v b="$b" 'BEGIN {
 		split("B KiB MiB GiB TiB PiB", u, " ")
 		i = 1; b += 0
 		while (b >= 1024 && i < 6) { b /= 1024; i++ }
 		if (i == 1) printf "%d %s\n", b, u[i]; else printf "%.1f %s\n", b, u[i]
 	}'
 }
-# human_rate bytes_per_second -> "1.2 MiB/s"
 human_rate() { printf '%s/s\n' "$(human_bytes "${1:-0}")"; }
 
 # Trim leading/trailing whitespace.

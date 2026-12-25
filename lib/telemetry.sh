@@ -96,7 +96,9 @@ tm_sample() { # 0|1
 		printf -v f '%s\n' "${l[@]}"
 		out+="@${s%%:*} $1"$'\n'"$f"
 	done
-	out+="@tc $1"$'\n'"$(run_to 3 tc -s qdisc show 2>/dev/null || true)"$'\n'
+	f=$(_timed 3 tc -s qdisc show 2>/dev/null || true)
+	[[ "$f" != *'!cut'* ]] || _cut tc
+	out+="@tc $1"$'\n'"$f"$'\n'
 	TM_SAMPLE[$1]=$out
 }
 
@@ -261,10 +263,10 @@ tm_sec_config() {
 	[[ -r "$f" ]] && while IFS= read -r e; do
 		[[ "$e" == "# qzop-optin:"* ]] && v=" ${e#*:} " && break
 	done <"$f"
-	tm_put config.opt_ins.udp_rcvbuf "$([[ "$v" == *" udp-rcvbuf="* ]] && echo 1 || echo 0)"
-	tm_put config.opt_ins.max_orphans "$([[ "$v" == *" max-orphans="* ]] && echo 1 || echo 0)"
-	tm_put config.opt_ins.nic_ring "$([[ -f "${QZOP_NR_ROOT:-}${NR_F_RULE:-/etc/udev/rules.d/99-qzop-nicring.rules}" ]] && echo 1 || echo 0)"
-	tm_put state.kernel.ring_change_unconfirmed "$([[ -f "${QZOP_NR_ROOT:-}${NR_F_STATE:-/run/qzop-nicring.state}" ]] && echo 1 || echo 0)"
+	if [[ "$v" == *" udp-rcvbuf="* ]]; then tm_put config.opt_ins.udp_rcvbuf 1; else tm_put config.opt_ins.udp_rcvbuf 0; fi
+	if [[ "$v" == *" max-orphans="* ]]; then tm_put config.opt_ins.max_orphans 1; else tm_put config.opt_ins.max_orphans 0; fi
+	if [[ -f "${QZOP_NR_ROOT:-}${NR_F_RULE:-/etc/udev/rules.d/99-qzop-nicring.rules}" ]]; then tm_put config.opt_ins.nic_ring 1; else tm_put config.opt_ins.nic_ring 0; fi
+	if [[ -f "${QZOP_NR_ROOT:-}${NR_F_STATE:-/run/qzop-nicring.state}" ]]; then tm_put state.kernel.ring_change_unconfirmed 1; else tm_put state.kernel.ring_change_unconfirmed 0; fi
 	if [[ -r "$QZOP_RA_ROOT$RA_F_RPSTUN" ]]; then
 		local -a t=()
 		while IFS=$'\t' read -r u i _; do [[ "$u" == *.service && -n "$i" ]] && t+=("$i"); done <"$QZOP_RA_ROOT$RA_F_RPSTUN"
@@ -274,7 +276,7 @@ tm_sec_config() {
 	# system log caps, and why there are none
 	if declare -F dk_syslog_why >/dev/null; then
 		IFS=$'\t' read -r v e <<<"$(dk_syslog_why)"
-		tm_put config.log_caps.managed "$([[ "$v" == active ]] && echo 1 || echo 0)"
+		if [[ "$v" == active ]]; then tm_put config.log_caps.managed 1; else tm_put config.log_caps.managed 0; fi
 		tm_put config.log_caps.reason_code "$v"
 		tm_put config.log_caps.reason "$e"
 		f=$(dk_path "$DK_F_SYSLOG")
@@ -411,7 +413,8 @@ tm_sec_network() { # [M] interfaces and every counter of the window
 		tm_put "$p.name" "$i"
 		if [[ "$i" == "$DEFAULT_NIC" ]]; then v=uplink; elif [[ -e "$s/device" ]]; then v=physical; else v=tunnel; fi
 		tm_put "$p.role" "$v"
-		tm_put "$p.kind" "$(iface_kind "$i")"
+		r_kind "$i"
+		tm_put "$p.kind" "$REPLY"
 		drv=""
 		if [[ -e "$s/device/driver" ]]; then drv=$(readlink -f "$s/device/driver" 2>/dev/null || true); fi
 		drv=${drv##*/}
@@ -428,11 +431,13 @@ tm_sec_network() { # [M] interfaces and every counter of the window
 		done
 		tm_put "$p.boot_cumulative.counted_from" interface_creation
 		if [[ -e "$s/device" ]] && have ethtool; then
-			run_to 3 ethtool -g "$i" 2>/dev/null | awk -v p="$p.config." '
+			_eth -g "$i"
+			awk -v p="$p.config." '
 				/^Pre-set maximums/ { m = "_max" } /^Current hardware/ { m = "" }
-				$1 == "RX:" || $1 == "TX:" { if ($2 ~ /^[0-9]+$/) print p tolower(substr($1, 1, 2)) "_ring" m "\t" $2 }' >&"$TM_FD" || true
+				$1 == "RX:" || $1 == "TX:" { if ($2 ~ /^[0-9]+$/) print p tolower(substr($1, 1, 2)) "_ring" m "\t" $2 }' <<<"$REPLY" >&"$TM_FD" || true
 			if [[ "$drv" == vmxnet3 ]] && declare -F _kz_nic_now >/dev/null; then
-				read -r -a a <<<"$(_kz_nic_now "$i")"
+				a=("${M[nic/rx_oob]-}" "${M[nic/rx_alloc_fail]-}" "${M[nic/tx_ring_full]-}")
+				[[ "$i" == "$DEFAULT_NIC" && -n "${a[0]}" ]] || read -r -a a <<<"$(_kz_nic_now "$i")"
 				tm_put "$p.boot_cumulative.rx_no_descriptor" "${a[0]:-}"
 				tm_put "$p.boot_cumulative.rx_alloc_failed" "${a[1]:-}"
 				tm_put "$p.boot_cumulative.tx_ring_full" "${a[2]:-}"
@@ -451,27 +456,37 @@ tm_sec_network() { # [M] interfaces and every counter of the window
 tm_sec_kernel_log() {
 	local o="" m="" n c
 	declare -F _kz_abort_log >/dev/null || return 0
-	read -r o m <<<"$(KZ_ABORT_SKIP=0 _kz_abort_log)" || true
+	if ! n=$(KZ_ABORT_SKIP=0 _kz_abort_log); then
+		tm_err kernel_log deadline "journalctl did not finish: the cause of TCP aborts is not known"
+		return 0
+	fi
+	read -r o m <<<"$n" || true
 	is_uint "$o" && is_uint "$m" || return 0
 	tm_put boot_cumulative.tcp.log_too_many_orphans "$o"
 	tm_put boot_cumulative.tcp.log_out_of_tcp_mem "$m"
-	n=$(mx_snmp_get /proc/net/netstat TcpExt TCPAbortOnMemory)
+	r_snmp /proc/net/netstat TcpExt TCPAbortOnMemory
+	n=$REPLY
 	if ((o > 0 && m > 0)); then c=both; elif ((o > 0)); then c=orphans; elif ((m > 0)); then c=tcp_mem
 	elif is_uint "$n" && ((n > 0)); then c=unknown; else c=none; fi
 	tm_put state.tcp.abort_cause "$c"
 }
 
-tm_sec_sockets() { # the UDP sockets that lose most
-	local d p rb port i=0
-	declare -F _kz_udp_holders >/dev/null || return 0
-	while read -r d p rb port; do
-		[[ -n "$d" ]] || continue
+tm_sec_sockets() { # [M] the UDP sockets that lose most
+	local d p rb port i=0 l
+	if ! ss_scan_load; then
+		l=failed
+		[[ "$SS_STATE" != "timed out" ]] || l=deadline
+		! have ss || tm_err sockets "$l" "ss gave no answer ($SS_STATE): no connections per process, no RTT, no UDP sockets"
+		return 0
+	fi
+	for l in "${SS_UDP_TOP[@]}"; do
+		read -r d p rb port <<<"$l"
 		tm_put "boot_cumulative.udp.top_sockets.$i.process" "$p"
 		tm_put "boot_cumulative.udp.top_sockets.$i.port" "$port"
 		tm_put "boot_cumulative.udp.top_sockets.$i.drops" "$d"
 		tm_put "boot_cumulative.udp.top_sockets.$i.rcvbuf_bytes" "$rb"
 		i=$((i + 1))
-	done < <(_kz_udp_holders)
+	done
 	return 0
 }
 
@@ -517,7 +532,7 @@ tm_btmp() {
 }
 tm_sec_logins() {
 	[[ -r "$QZOP_BTMP" ]] || return 0
-	tm_btmp "$QZOP_BTMP" "$(date +%s)" "$([[ "$TM_KIND" == audit ]] && echo 1 || echo 0)" >&"$TM_FD" || true
+	tm_btmp "$QZOP_BTMP" "$EPOCHSECONDS" "$([[ "$TM_KIND" == audit ]] && echo 1 || echo 0)" >&"$TM_FD" || true
 }
 
 # --- DNS ---------------------------------------------------------------------
@@ -540,7 +555,7 @@ tm_stale_saved() {
 	local pid st ep l f s
 	{ read -r pid st ep l f s <"$QZOP_STALE_FILE"; } 2>/dev/null || return 1
 	[[ "$pid $st" == "$TM_DNS_ID" ]] && is_uint "$ep" && is_uint "$s" || return 1
-	(($(date +%s) - ep < TM_STALE_EVERY + 600)) || return 1
+	((EPOCHSECONDS - ep < TM_STALE_EVERY + 600)) || return 1
 	printf '%s %s %s %s\n' "$ep" "$l" "$f" "$s"
 }
 tm_stale_read() { # the same, asked for now: dnsmasq writes it to the journal
@@ -548,7 +563,7 @@ tm_stale_read() { # the same, asked for now: dnsmasq writes it to the journal
 	st=$(_dz_stats_signal 2>/dev/null || true)
 	s=$(dz_stat stale "$st")
 	is_uint "$s" || return 1
-	printf '%s %s %s %s\n' "$(date +%s)" "$(dz_stat local "$st")" "$(dz_stat forwarded "$st")" "$s"
+	printf '%s %s %s %s\n' "$EPOCHSECONDS" "$(dz_stat local "$st")" "$(dz_stat forwarded "$st")" "$s"
 }
 _tm_dns_pct() { # LOCAL FORWARDED STALE
 	local nw s
@@ -649,15 +664,17 @@ tm_sec_xray() { # [M]
 	tm_put state.xray.processes "$n"
 	if ((n)); then
 		for pid in "${XRAY_PIDS[@]}"; do
-			cpu+=" ${M[xray/proc/$pid/cpu_pct]-0}"
-			io+=" ${M[xray/proc/$pid/io_bps]-0}"
+			r_calc 1 "$cpu" + "${M[xray/proc/$pid/cpu_pct]-0}"
+			cpu=$REPLY
+			r_calc 0 "$io" + "${M[xray/proc/$pid/io_bps]-0}"
+			io=$REPLY
 			v=${M[xray/proc/$pid/rss_kb]-0}
 			is_uint "$v" && rss=$((rss + v))
 			v=${M[xray/proc/$pid/estab]-}
 			if is_uint "$v"; then est=$((est + v)); else est=""; fi
 		done
-		tm_put live_delta.xray.cpu_pct "$(awk '{ for (i = 1; i <= NF; i++) s += $i } END { printf "%.1f", s }' <<<"$cpu")"
-		tm_put live_delta.xray.io_bytes_per_s "$(awk '{ for (i = 1; i <= NF; i++) s += $i } END { printf "%.0f", s }' <<<"$io")"
+		tm_put live_delta.xray.cpu_pct "$cpu"
+		tm_put live_delta.xray.io_bytes_per_s "$io"
 		_tm_kb state.xray.rss_bytes "$rss"
 		tm_put state.xray.established "$est"
 	fi
@@ -698,7 +715,13 @@ tm_sec_tunnels() { # [M]
 	tm_put state.tunnels.disabled "$BH_N_OFF"
 	((${#BH_IDS[@]})) || return 0
 	_tm_btime
-	if have nft; then mss=$(run_to 5 nft list table inet qzop_mss 2>/dev/null || true); fi
+	if have nft; then
+		mss=$(run_to 5 nft list table inet qzop_mss 2>/dev/null) || {
+			i=$?
+			((i != 124 && i != 137)) || mss='!cut'
+		}
+	fi
+	[[ "$mss" != '!cut' ]] || tm_err tunnels deadline "nft did not answer in time: the MSS clamps are not known"
 	for id in "${BH_IDS[@]}"; do
 		p=tunnels.$n
 		n=$((n + 1))
@@ -758,7 +781,7 @@ tm_sec_tunnels() { # [M]
 		tm_put "$p.boot_cumulative.tx_bytes" "$ctb"
 		tm_put "$p.boot_cumulative.rx_dropped" "$crd"
 		tm_put "$p.boot_cumulative.tx_dropped" "$ctd"
-		have nft || continue
+		if ! have nft || [[ "$mss" == '!cut' ]]; then continue; fi
 		IFS=' ' read -r s v en <<<"$(tm_mss_of "${ifs[0]}" <<<"$mss")"
 		tm_put "$p.state.mss_clamp.active" "$s"
 		tm_put "$p.state.mss_clamp.ipv4" "${v#-}"
@@ -814,7 +837,7 @@ tm_sec_probes() { # [M] audit only: resolver benchmark and path MTU
 		s=${k#dns/latency/}
 		s=${s%/median_ms}
 		tm_put "audit.dns_benchmark.$i.resolver" "$s"
-		tm_put "audit.dns_benchmark.$i.system" "$([[ "$s" == "$first" ]] && echo 1 || echo 0)"
+		if [[ "$s" == "$first" ]]; then tm_put "audit.dns_benchmark.$i.system" 1; else tm_put "audit.dns_benchmark.$i.system" 0; fi
 		tm_m "audit.dns_benchmark.$i.median_ms" "$k"
 		tm_m "audit.dns_benchmark.$i.failures" "dns/latency/$s/failures"
 		i=$((i + 1))
@@ -870,7 +893,7 @@ tm_sec_guardian() {
 	[[ -r "$(gd_state_file)" ]] || return 0
 	gd_state_load
 	if [[ -n "$(gd_x_get global deadman)" ]]; then tm_put state.guardian.ssh_deadman 1; else tm_put state.guardian.ssh_deadman 0; fi
-	now=$(date +%s) i=0
+	now=$EPOCHSECONDS i=0
 	for k in "${GD_KEYS[@]}"; do
 		st="" ep=""
 		if ((${GD_FROZEN[$k]:-0} > now)); then st=frozen ep=${GD_FROZEN[$k]}
@@ -948,33 +971,49 @@ _tm_prefetch() {
 	return 0
 }
 
-_tm_window() { # 0 = opens, 1 = closed
-	if (($1 == 0)); then
+_tm_window() { # 0 = opens, found = the tunnels are known, 1 = closed
+	if [[ "$1" == 0 ]]; then
 		tm_sample 0
-		# these mostly wait; the disk and the process table are left for later,
-		# they would show up in the CPU and iowait numbers of the window
+		# none of these needs what the window measures, and the CPU time they
+		# use is taken out of its numbers (_mx_own_ticks)
 		tm_sec dns &
 		((TM_STALE)) && tm_sec dns_stale &
+		tm_sec kernel_log &
+		tm_sec logins &
+	elif [[ "$1" == found ]]; then
 		[[ "$TM_KIND" != audit ]] || _tm_prefetch
 	else
 		tm_sample 1
-		printf '!at\t%s\n' "$(date +%s)" >&"$TM_FD"
-		tm_sec kernel_log &
-		tm_sec sockets &
-		tm_sec logins &
+		printf '!at\t%s\n' "$EPOCHSECONDS" >&"$TM_FD"
 	fi
 	return 0
 }
+_tm_cuts() { # commands that were stopped: their fields are empty, say why
+	local c
+	for c in $AUDIT_CUT; do
+		case "$c" in
+		systemctl) tm_err tunnels deadline "systemctl did not answer in time: the state of the units is not known" ;;
+		logs) tm_err host deadline "the size of the logs was not known in time" ;;
+		totals) tm_err kernel deadline "ss -s did not answer in time" ;;
+		nft) tm_err role deadline "nft did not answer in time: port-forward rules were not counted" ;;
+		tc) tm_err network deadline "tc did not answer in time: no queue counters" ;;
+		esac
+	done
+}
 _tm_on_section() {
 	case "$1" in
-	hardware) tm_sec host ;;
+	# what takes long gets its own shell: the next section need not wait
+	disk) tm_sec host & ;;
 	role) tm_sec role ;;
-	kernel) tm_sec kernel ;;
-	nic) tm_sec network ;;
+	kernel) tm_sec kernel && tm_sec sockets ;;
+	nic) tm_sec network & ;;
 	dns) [[ "$TM_KIND" != audit ]] || tm_sec probes ;;
 	xui) tm_sec xray ;;
-	backhaul) tm_sec tunnels ;;
-	score) tm_sec health ;;
+	backhaul) tm_sec tunnels & ;;
+	score)
+		_tm_cuts
+		tm_sec health
+		;;
 	esac
 }
 
@@ -984,6 +1023,8 @@ tm_collector() { # KIND WINDOW, in its own process group, records to TM_FD
 	trap - EXIT INT TERM HUP ERR
 	set +eE
 	exec </dev/null >/dev/null 2>/dev/null
+	# no single command may use up the time of all the others
+	QZ_RUN_MAX=3
 	QZ_RUN_FG=1 KZ_ABORT_SKIP=1 QZOP_QUIET=1 QZOP_LOG_FILE=""
 	TM_KIND=$1 TM_STALE=0
 	for s in config guardian dns host role kernel network kernel_log sockets logins xray tunnels health; do tm_need "$s"; done
@@ -1013,7 +1054,7 @@ _tm_kill() {
 
 # tm_assemble KIND SOURCE START_MS < collector lines -> the document; rc 3 = partial
 tm_assemble() {
-	local kind=$1 src=$2 t0=$3 l s c d at="" ended=0 now ne=0
+	local kind=$1 src=$2 t0=$3 l s c d at="" ended=0 now ne=0 iso
 	local -a out=()
 	local -A need=()
 	while IFS= read -r l; do
@@ -1031,7 +1072,8 @@ tm_assemble() {
 		esac
 	done
 	# a section that did not report: the deadline came first, or it broke
-	c=deadline d="not finished in time"
+	r_line /proc/loadavg
+	c=deadline d="not finished in time (load average $REPLY)"
 	((TM_CUT)) || c=failed d="the collector stopped before this section was finished"
 	for s in config guardian dns dns_stale host role kernel network kernel_log sockets logins probes xray tunnels health; do
 		[[ -n "${need[$s]:-}" ]] || continue
@@ -1042,16 +1084,18 @@ tm_assemble() {
 		out+=("errors.0.section"$'\t'collector "errors.0.code"$'\t'"$c" "errors.0.detail"$'\t'"$d")
 		ne=1
 	fi
-	is_uint "$at" || at=$(date +%s)
+	is_uint "$at" || at=$EPOCHSECONDS
+	TZ=UTC0 printf -v iso '%(%Y-%m-%dT%H:%M:%SZ)T' "$at"
 	now=$(_tm_ms)
 	out+=("schema"$'\t'"qzop.$kind" "schema_version"$'\t'"$JS_SCHEMA_VERSION" "qzop_version"$'\t'"$QZOP_VERSION"
-		"generated_at"$'\t'"$(date -u -d "@$at" +%Y-%m-%dT%H:%M:%SZ)" "generated_at_unix"$'\t'"$at" "source"$'\t'"$src"
+		"generated_at"$'\t'"$iso" "generated_at_unix"$'\t'"$at" "source"$'\t'"$src"
 		"window_s"$'\t'"$TM_WINDOW" "duration_ms"$'\t'"$((now - t0))" "complete"$'\t'"$((ne == 0))")
 	[[ "$src" == guardian ]] && out+=("refresh_interval_s"$'\t'"$(_tm_interval)")
 	printf '%s\n' "${out[@]}" | js_render "$kind"
 	((ne == 0)) || return 3
 }
 _tm_ms() { local t=${EPOCHREALTIME/[.,]/}; echo "${t%???}"; }
+_tm_left() { local t=${EPOCHREALTIME/[.,]/}; left=$((end - ${t%???})); } # for the loop in tm_main
 
 TM_CUT=0 TM_WINDOW=2 TM_STALE=0
 tm_main() { # KIND WINDOW
@@ -1072,7 +1116,7 @@ tm_main() { # KIND WINDOW
 	((mon)) || set +m
 	qz_on_exit _tm_kill
 	while :; do
-		left=$((end - $(_tm_ms)))
+		_tm_left
 		if ((left <= 0)); then
 			TM_CUT=1
 			break
@@ -1112,8 +1156,9 @@ tm_guardian_begin() {
 }
 TM_T0=0 TM_AT=""
 _tm_guardian_window() {
+	[[ "$1" != found ]] || return 0
 	tm_sample "$1"
-	(($1 == 0)) || TM_AT=$(date +%s)
+	(($1 == 0)) || TM_AT=$EPOCHSECONDS
 }
 # Right after it: M, BH and W_* describe the system as the tick found it
 tm_guardian_measured() {
@@ -1128,6 +1173,7 @@ tm_guardian_measured() {
 			tm_need "$s"
 			tm_sec "$s"
 		done
+		_tm_cuts
 		printf '!at\t%s\n' "$TM_AT"
 	)
 	KZ_ABORT_SKIP=0

@@ -550,11 +550,17 @@ otherwise the counter has begun again and that interval is skipped:
 **Health of the data**: the age is now − `generated_at_unix`; alert when it
 exceeds three times `refresh_interval_s`. `complete: false` (exit code 3) means
 a part is missing: `errors[]` names the section and why (`deadline`, `failed`,
-`not_root`), everything else in the document is good. The exit code never says
+`not_root`), everything else in the document is good. A single command that hangs (`ss`,
+`systemctl`, `nft`, ...) is stopped after 3 s and costs its own section only. The exit code never says
 anything about the server's health; that is `health` and `findings`. The
 document stays under 64 KiB; a list that had to be cut is named in `truncated`.
 
-Some numbers need care: `boot_cumulative.udp.top_sockets` counts since each
+`queues[].queue` is the number of the TX queue, and `null` for the root qdisc. A
+NIC with one queue has only that one entry (`null`, `fq`), which is complete;
+with several queues the root (`mq`) comes first and each `fq` below it has its number.
+
+Some numbers need care: `live_delta.cpu` leaves out what qzop itself used while it
+measured (counted as idle); `boot_cumulative.udp.top_sockets` counts since each
 socket was opened; the `log_*` counts of aborted TCP connections are lower
 bounds (the kernel limits its own messages); `dns.stale_answers` is read at most every 30
 minutes, because dnsmasq gives it only by writing to the journal.

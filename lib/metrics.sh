@@ -44,12 +44,15 @@ mx_cpu_count() {
 mx_cpu_quota() {
 	local quota="" period="" line=""
 	if [[ -r /sys/fs/cgroup/cpu.max ]]; then
-		line=$(read_first_line /sys/fs/cgroup/cpu.max || true)
+		r_line /sys/fs/cgroup/cpu.max
+		line=$REPLY
 		quota=${line%% *}
 		period=${line##* }
 	elif [[ -r /sys/fs/cgroup/cpu/cpu.cfs_quota_us ]]; then
-		quota=$(read_first_line /sys/fs/cgroup/cpu/cpu.cfs_quota_us || true)
-		period=$(read_first_line /sys/fs/cgroup/cpu/cpu.cfs_period_us || true)
+		r_line /sys/fs/cgroup/cpu/cpu.cfs_quota_us
+		quota=$REPLY
+		r_line /sys/fs/cgroup/cpu/cpu.cfs_period_us
+		period=$REPLY
 	fi
 	if is_uint "$quota" && is_uint "$period" && ((period > 0 && quota > 0)); then
 		fcalc 2 "$quota" / "$period"
@@ -58,10 +61,10 @@ mx_cpu_quota() {
 }
 
 mx_uptime() {
-	local up _
-	read -r up _ </proc/uptime
-	printf '%s\n' "$up"
+	r_uptime
+	printf '%s\n' "$REPLY"
 }
+r_uptime() { read -r REPLY _ </proc/uptime; }
 
 # ---------------------------------------------------------------------------
 # Process helpers
@@ -91,55 +94,59 @@ mx_pid_name() {
 
 # utime+stime in clock ticks (whole thread group).
 mx_pid_ticks() {
-	local pid=$1 stat rest
-	stat=$(read_first_line "/proc/$pid/stat" 2>/dev/null) || {
-		echo 0
-		return 0
-	}
+	r_ticks "$1"
+	echo "$REPLY"
+}
+r_ticks() { # PID -> REPLY
+	local stat
+	local -a f=()
+	r_line "/proc/$1/stat"
+	stat=$REPLY REPLY=0
+	[[ -n "$stat" ]] || return 0
 	# Field 2 (comm) may contain spaces: drop everything up to the last ')'.
-	rest=${stat##*) }
-	# rest starts at field 3 (state); utime=field 14 -> index 11, stime -> 12.
-	local -a f
-	read -r -a f <<<"$rest"
-	echo $((${f[11]:-0} + ${f[12]:-0}))
+	# The rest starts at field 3 (state); utime=field 14 -> index 11, stime -> 12.
+	read -r -a f <<<"${stat##*) }"
+	REPLY=$((${f[11]:-0} + ${f[12]:-0}))
 }
 
 # rchar+wchar: every read()/write() including sockets and /dev/net/tun.
 mx_pid_io() {
-	local pid=$1 k v total=0
-	[[ -r "/proc/$pid/io" ]] || {
-		echo 0
-		return 0
-	}
+	r_io "$1"
+	echo "$REPLY"
+}
+r_io() { # PID -> REPLY
+	local k v
+	REPLY=0
+	[[ -r "/proc/$1/io" ]] || return 0
 	while read -r k v; do
-		case "$k" in rchar: | wchar:) total=$((total + v)) ;; esac
-	done 2>/dev/null <"/proc/$pid/io" || true
-	echo "$total"
+		case "$k" in rchar: | wchar:) REPLY=$((REPLY + v)) ;; esac
+	done 2>/dev/null <"/proc/$1/io" || true
 }
 
 mx_pid_rss_kb() {
+	r_rss "$1"
+	echo "$REPLY"
+}
+r_rss() { # PID -> REPLY
 	local k v _
+	REPLY=0
 	while read -r k v _; do
-		[[ "$k" == "VmRSS:" ]] && {
-			echo "$v"
-			return 0
-		}
+		[[ "$k" == "VmRSS:" ]] && REPLY=$v && break
 	done 2>/dev/null <"/proc/$1/status" || true
-	echo 0
 }
 
 # "open_fds soft_limit"
 mx_pid_fd_usage() {
-	local pid=$1 open=0 limit="" line
-	if [[ -d "/proc/$pid/fd" ]]; then
-		open=$(find "/proc/$pid/fd" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)
-	fi
+	local open=0 limit="" line
+	# since Linux 6.2 the size of the directory is the number of descriptors;
+	# counting tens of thousands of entries takes a while
+	open=$(stat -c %s "/proc/$1/fd" 2>/dev/null || echo 0)
+	((open > 0)) || open=$(find "/proc/$1/fd" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)
 	while IFS= read -r line; do
-		if [[ "$line" == "Max open files"* ]]; then
-			limit=$(awk '{print $4}' <<<"$line")
-			break
-		fi
-	done 2>/dev/null <"/proc/$pid/limits" || true
+		[[ "$line" == "Max open files"* ]] || continue
+		read -r _ _ _ limit _ <<<"$line"
+		break
+	done 2>/dev/null <"/proc/$1/limits" || true
 	printf '%s %s\n' "$open" "${limit:-unknown}"
 }
 
@@ -180,7 +187,7 @@ mx_pid_unit() {
 # Single pass over /proc building PROC_NAME[pid] = argv0 basename (or comm for
 # kernel threads). Uses only builtins (no fork per process), so it stays cheap
 # even on hosts with thousands of tasks.
-declare -gA PROC_NAME=()
+declare -ga PROC_NAME=() # indexed by pid, so its keys come out sorted
 mx_proc_scan() {
 	local d pid argv0 comm
 	PROC_NAME=()
@@ -189,11 +196,11 @@ mx_proc_scan() {
 		argv0=""
 		{ IFS= read -r -d '' argv0 <"$d/cmdline"; } 2>/dev/null || true
 		if [[ -n "$argv0" ]]; then
-			PROC_NAME[$pid]=${argv0##*/}
+			PROC_NAME[pid]=${argv0##*/}
 		else
 			comm=""
 			{ IFS= read -r comm <"$d/comm"; } 2>/dev/null || true
-			[[ -n "$comm" ]] && PROC_NAME[$pid]=$comm
+			[[ -n "$comm" ]] && PROC_NAME[pid]=$comm
 		fi
 	done
 	return 0
@@ -205,7 +212,7 @@ mx_find_pids() {
 	((${#PROC_NAME[@]})) || mx_proc_scan
 	for pid in "${!PROC_NAME[@]}"; do
 		[[ "${PROC_NAME[$pid]}" =~ $re ]] && printf '%s\n' "$pid"
-	done | sort -n
+	done
 	return 0
 }
 
@@ -214,15 +221,21 @@ mx_find_pids() {
 # ---------------------------------------------------------------------------
 # mx_snmp_get /proc/net/snmp Tcp RetransSegs
 mx_snmp_get() {
-	local file=$1 proto=$2 field=$3
-	[[ -r "$file" ]] || {
-		echo 0
-		return 0
-	}
-	awk -v p="$proto:" -v f="$field" '
-		$1 == p && !hdr { for (i = 2; i <= NF; i++) idx[$i] = i; hdr = 1; next }
-		$1 == p && hdr  { if (f in idx) { print $(idx[f]); found = 1 }; exit }
-		END { if (!found) print 0 }' "$file"
+	r_snmp "$@"
+	echo "$REPLY"
+}
+r_snmp() { # FILE PROTO FIELD -> REPLY
+	local i
+	local -a h=() v=()
+	REPLY=0
+	{
+		while read -r -a h; do
+			read -r -a v || break # the line of names, then the line of values
+			[[ "${h[0]}" == "$2:" ]] || continue
+			for i in "${!h[@]}"; do [[ "${h[i]}" == "$3" ]] && REPLY=${v[i]:-0} && break; done
+			break
+		done <"$1"
+	} 2>/dev/null || true
 }
 
 # Normalised /proc/net/dev: "iface rxB rxP rxErr rxDrop txB txP txErr txDrop"
@@ -241,19 +254,25 @@ mx_netdev_snapshot() {
 #   dropped      = packets lost because the per-CPU backlog (netdev_max_backlog) was full
 #   time_squeeze = NAPI ran out of budget (netdev_budget / budget_usecs) with work left
 mx_softnet_snapshot() {
-	local line drop=0 squeeze=0
+	r_softnet
+	echo "$REPLY"
+}
+r_softnet() { # -> REPLY
+	local drop=0 squeeze=0
 	local -a f
-	while read -r line; do
-		read -r -a f <<<"$line"
+	while read -r -a f; do
 		drop=$((drop + 16#${f[1]:-0}))
 		squeeze=$((squeeze + 16#${f[2]:-0}))
 	done 2>/dev/null </proc/net/softnet_stat || true
-	printf '%s %s\n' "$drop" "$squeeze"
+	REPLY="$drop $squeeze"
 }
 
 # Per-CPU NET_RX softirq counters (space-separated).
 mx_softirq_netrx() {
-	awk '$1 == "NET_RX:" { $1 = ""; sub(/^ /, ""); print; exit }' /proc/softirqs 2>/dev/null || true
+	local k v
+	while read -r k v; do
+		[[ "$k" == NET_RX: ]] && printf '%s\n' "$v" && break
+	done 2>/dev/null </proc/softirqs || true
 }
 
 # ---------------------------------------------------------------------------
@@ -264,6 +283,8 @@ mx_softirq_netrx() {
 declare -gA W_RX_BPS=() W_TX_BPS=() W_RX_PPS=() W_TX_PPS=() W_RX_DROP=() W_TX_DROP=() W_RX_ERR=() W_TX_ERR=()
 declare -gA W_PID_CPU=() W_PID_IO_BPS=()
 MX_WINDOW_HOOK="" # called with 0 / 1 where the window opens / closes
+MX_WINDOW_WORK="" # runs inside the window: its time is not added to the wait
+declare -gA MX_T0=() MX_IO0=() MX_UP0=() # pid -> CPU ticks, bytes, uptime where it was first read
 W_ELAPSED=0
 W_CPU_US=0 W_CPU_SY=0 W_CPU_WA=0 W_CPU_HI=0 W_CPU_SI=0 W_CPU_ST=0 W_CPU_ID=0
 W_TCP_OUTSEGS=0 W_TCP_RETRANS=0 W_TCP_RETRANS_PCT=0
@@ -271,53 +292,106 @@ W_LISTEN_OVF=0 W_LISTEN_DROPS=0
 W_NETRX_TOTAL=0 W_NETRX_MAXSHARE=0 W_NETRX_MAXCPU=""
 W_SOFTNET_DROP=0 W_SOFTNET_SQUEEZE=0
 
+# One more process to measure, found by MX_WINDOW_WORK while the window is open.
+mx_window_add() { # PID...
+	local pid up
+	r_uptime
+	up=$REPLY
+	for pid; do
+		[[ -z "${MX_T0[$pid]:-}" ]] || continue
+		r_ticks "$pid"
+		MX_T0[$pid]=$REPLY
+		r_io "$pid"
+		MX_IO0[$pid]=$REPLY
+		MX_UP0[$pid]=$up
+	done
+}
+# CPU ticks of this shell and of its finished children -> REPLY "USER SYSTEM"
+_mx_own_ticks() {
+	local l
+	local -a f=()
+	REPLY="0 0"
+	{ IFS= read -r l <"/proc/$BASHPID/stat"; } 2>/dev/null || return 0
+	read -r -a f <<<"${l##*) }"
+	REPLY="$((${f[11]:-0} + ${f[13]:-0})) $((${f[12]:-0} + ${f[14]:-0}))"
+}
 mx_window_sample() {
 	local secs=${1:-2}
 	shift || true
 	local -a pids=("$@")
 	local pid up0 up1 cpu0 cpu1 net0 net1 sirq0 sirq1
 	local out0 ret0 out1 ret1 ovf0 ovf1 drp0 drp1
-	local -A t0=() io0=()
+	local own0 own1 left
 
 	# --- T0 ---------------------------------------------------------------
-	up0=$(mx_uptime)
-	cpu0=$(read_first_line /proc/stat)
+	r_uptime
+	up0=$REPLY
+	r_line /proc/stat
+	cpu0=$REPLY
 	net0=$(mx_netdev_snapshot)
 	sirq0=$(mx_softirq_netrx)
 	local sn0 sn1
-	sn0=$(mx_softnet_snapshot)
-	out0=$(mx_snmp_get /proc/net/snmp Tcp OutSegs)
-	ret0=$(mx_snmp_get /proc/net/snmp Tcp RetransSegs)
-	ovf0=$(mx_snmp_get /proc/net/netstat TcpExt ListenOverflows)
-	drp0=$(mx_snmp_get /proc/net/netstat TcpExt ListenDrops)
-	for pid in "${pids[@]}"; do
-		t0[$pid]=$(mx_pid_ticks "$pid")
-		io0[$pid]=$(mx_pid_io "$pid")
-	done
+	r_softnet
+	sn0=$REPLY
+	r_snmp /proc/net/snmp Tcp OutSegs
+	out0=$REPLY
+	r_snmp /proc/net/snmp Tcp RetransSegs
+	ret0=$REPLY
+	r_snmp /proc/net/netstat TcpExt ListenOverflows
+	ovf0=$REPLY
+	r_snmp /proc/net/netstat TcpExt ListenDrops
+	drp0=$REPLY
+	MX_T0=() MX_IO0=() MX_UP0=()
+	mx_window_add "${pids[@]}"
+	_mx_own_ticks
+	own0=$REPLY
 
 	[[ -z "$MX_WINDOW_HOOK" ]] || "$MX_WINDOW_HOOK" 0
-	sleep "$secs"
+	[[ -z "$MX_WINDOW_WORK" ]] || "$MX_WINDOW_WORK"
+	r_uptime
+	r_calc 2 "$REPLY" - "$up0"
+	r_calc 2 "$secs" - "$REPLY"
+	left=$REPLY
+	if fcmp "$left" ">" 0; then sleep "$left"; fi
 	[[ -z "$MX_WINDOW_HOOK" ]] || "$MX_WINDOW_HOOK" 1
 
 	# --- T1 ---------------------------------------------------------------
-	up1=$(mx_uptime)
-	cpu1=$(read_first_line /proc/stat)
+	r_uptime
+	up1=$REPLY
+	r_line /proc/stat
+	cpu1=$REPLY
+	_mx_own_ticks
+	own1=$REPLY
 	net1=$(mx_netdev_snapshot)
 	sirq1=$(mx_softirq_netrx)
-	sn1=$(mx_softnet_snapshot)
-	out1=$(mx_snmp_get /proc/net/snmp Tcp OutSegs)
-	ret1=$(mx_snmp_get /proc/net/snmp Tcp RetransSegs)
-	ovf1=$(mx_snmp_get /proc/net/netstat TcpExt ListenOverflows)
-	drp1=$(mx_snmp_get /proc/net/netstat TcpExt ListenDrops)
+	r_softnet
+	sn1=$REPLY
+	r_snmp /proc/net/snmp Tcp OutSegs
+	out1=$REPLY
+	r_snmp /proc/net/snmp Tcp RetransSegs
+	ret1=$REPLY
+	r_snmp /proc/net/netstat TcpExt ListenOverflows
+	ovf1=$REPLY
+	r_snmp /proc/net/netstat TcpExt ListenDrops
+	drp1=$REPLY
 
-	W_ELAPSED=$(fcalc 3 "$up1" - "$up0")
+	r_calc 3 "$up1" - "$up0"
+	W_ELAPSED=$REPLY
 	fcmp "$W_ELAPSED" ">" 0 || W_ELAPSED=$secs
 
 	# --- CPU breakdown ----------------------------------------------------
 	# /proc/stat: user nice system idle iowait irq softirq steal [guest..]
+	# What qzop itself used in the window counts as idle: the numbers describe
+	# the server, not the measurement.
 	local cpu_line
-	cpu_line=$(awk -v a="$cpu0" -v b="$cpu1" 'BEGIN {
+	cpu_line=$(awk -v a="$cpu0" -v b="$cpu1" -v o0="$own0" -v o1="$own1" 'BEGIN {
 		na = split(a, x, " "); split(b, y, " ")
+		split(o0, p, " "); split(o1, q, " ")
+		u = q[1] - p[1]; s = q[2] - p[2]
+		if (u > y[2] - x[2]) u = y[2] - x[2]
+		if (s > y[4] - x[4]) s = y[4] - x[4]
+		if (u > 0) { y[2] -= u; y[5] += u }
+		if (s > 0) { y[4] -= s; y[5] += s }
 		for (i = 2; i <= 9; i++) { d[i] = (y[i] - x[i]); if (d[i] < 0) d[i] = 0; t += d[i] }
 		if (t <= 0) t = 1
 		printf "%.1f %.1f %.1f %.1f %.1f %.1f %.1f\n",
@@ -337,33 +411,47 @@ mx_window_sample() {
 		[[ -n "$name" && -n "${n0[$name]:-}" ]] || continue
 		local -a o
 		read -r -a o <<<"${n0[$name]}"
-		W_RX_BPS[$name]=$(fcalc 0 "$((rb - o[0]))" / "$W_ELAPSED")
-		W_RX_PPS[$name]=$(fcalc 0 "$((rp - o[1]))" / "$W_ELAPSED")
+		r_calc 0 "$((rb - o[0]))" / "$W_ELAPSED"
+		W_RX_BPS[$name]=$REPLY
+		r_calc 0 "$((rp - o[1]))" / "$W_ELAPSED"
+		W_RX_PPS[$name]=$REPLY
 		W_RX_ERR[$name]=$((re - o[2]))
 		W_RX_DROP[$name]=$((rd - o[3]))
-		W_TX_BPS[$name]=$(fcalc 0 "$((tb - o[4]))" / "$W_ELAPSED")
-		W_TX_PPS[$name]=$(fcalc 0 "$((tp - o[5]))" / "$W_ELAPSED")
+		r_calc 0 "$((tb - o[4]))" / "$W_ELAPSED"
+		W_TX_BPS[$name]=$REPLY
+		r_calc 0 "$((tp - o[5]))" / "$W_ELAPSED"
+		W_TX_PPS[$name]=$REPLY
 		W_TX_ERR[$name]=$((te - o[6]))
 		W_TX_DROP[$name]=$((td - o[7]))
 	done <<<"$net1"
 
 	# --- Processes ----------------------------------------------------------
 	W_PID_CPU=() W_PID_IO_BPS=()
-	local t1 i1
-	for pid in "${pids[@]}"; do
+	local t1 i1 el
+	for pid in "${!MX_T0[@]}"; do
 		[[ -d "/proc/$pid" ]] || continue
-		t1=$(mx_pid_ticks "$pid")
-		i1=$(mx_pid_io "$pid")
+		r_ticks "$pid"
+		t1=$REPLY
+		r_io "$pid"
+		i1=$REPLY
 		# percent of ONE core: ticks / CLK_TCK / elapsed * 100
-		W_PID_CPU[$pid]=$(awk -v d="$((t1 - ${t0[$pid]:-0}))" -v hz="$QZ_CLK_TCK" -v e="$W_ELAPSED" \
-			'BEGIN { if (d < 0) d = 0; printf "%.1f\n", d / hz / e * 100 }')
-		W_PID_IO_BPS[$pid]=$(fcalc 0 "$((i1 - ${io0[$pid]:-0}))" / "$W_ELAPSED")
+		t1=$((t1 - MX_T0[$pid]))
+		((t1 >= 0)) || t1=0
+		r_calc 3 "$up1" - "${MX_UP0[$pid]}"
+		el=$REPLY
+		fcmp "$el" ">" 0 || el=$W_ELAPSED
+		r_calc 3 "$el" "*" "$QZ_CLK_TCK"
+		r_calc 1 "$((t1 * 100))" / "$REPLY"
+		W_PID_CPU[$pid]=$REPLY
+		r_calc 0 "$((i1 - ${MX_IO0[$pid]:-0}))" / "$el"
+		W_PID_IO_BPS[$pid]=$REPLY
 	done
 
 	# --- TCP ----------------------------------------------------------------
 	W_TCP_OUTSEGS=$((out1 - out0))
 	W_TCP_RETRANS=$((ret1 - ret0))
-	W_TCP_RETRANS_PCT=$(fpct "$W_TCP_RETRANS" "$W_TCP_OUTSEGS")
+	r_pct "$W_TCP_RETRANS" "$W_TCP_OUTSEGS"
+	W_TCP_RETRANS_PCT=$REPLY
 	W_LISTEN_OVF=$((ovf1 - ovf0))
 	W_LISTEN_DROPS=$((drp1 - drp0))
 

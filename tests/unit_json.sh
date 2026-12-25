@@ -348,7 +348,7 @@ run_doc() { # NAME KIND SETUP -> $T/doc, RC, MS
 	yes_ "$1: valid" valid "$2" "$T/doc"
 	eq "$1: nothing on stderr" "$(cat "$T/err")" ""
 }
-FAST='audit_collect() { _tm_window 0; sleep "$1"; _tm_window 1; for s in hardware role kernel nic dns xui backhaul score; do _tm_on_section $s; done; }'
+FAST='audit_collect() { _tm_window 0; sleep "$1"; _tm_window 1; for s in hardware role kernel nic dns xui backhaul disk score; do _tm_on_section $s; done; }'
 is_root() { return 0; }
 run_doc "complete" status "$FAST"
 eq "complete: rc 0" "$RC $(j "$T/doc" '[d["complete"], d["errors"], d["source"], d["window_s"]]')" "0 [True, [], 'live', 1]"
@@ -412,6 +412,13 @@ chmod +x "$T/bin/ss"
 live_cmd "hung ss" 3 "$T/bin:$PATH" --status --json
 eq "hung ss: named" "$(j "$T/doc" '[d["complete"], "sockets" in [e["section"] for e in d["errors"]]]')" "[False, True]"
 no_ "hung ss: nothing left running" pgrep -f 'sleep 62$'
+# systemd or nft that never answers costs its own section, not the others
+mkdir "$T/bin2"
+printf '#!/bin/sh\nexec sleep 63\n' | tee "$T/bin2/systemctl" >"$T/bin2/nft"
+chmod +x "$T/bin2/systemctl" "$T/bin2/nft"
+run_doc "hung systemctl and nft" status "PATH=$T/bin2:\$PATH; has_systemd() { return 0; }; AUDIT_JSON=1"
+eq "hung systemctl and nft: named, everything else is there" "$RC $(j "$T/doc" '[sorted({e["section"] for e in d["errors"]} - {"permissions", "dns", "dns_stale"}), d["host"]["vcpus"] is not None, d["state"]["tcp"]["established"] is not None, d["health"]["score"] is not None]')" "3 [['role', 'tunnels'], True, True, True]"
+no_ "hung systemctl: nothing left running" pgrep -f 'sleep 63$'
 # interrupted: the collector goes with it
 PATH=$T/bin:$PATH "$REPO/qzop" --status --json >/dev/null 2>&1 &
 p=$!

@@ -424,7 +424,7 @@
         "queues": {"description": "one entry per qdisc; an mq root counts its children again", "type": "array", "maxItems": 64, "items": {"type": "object",
           "required": ["queue", "kind", "handle", "flow_limit", "limit", "backlog_packets", "live_delta", "boot_cumulative"],
           "properties": {
-            "queue": {"description": "TX queue number; null for a root qdisc", "type": ["integer", "null"]},
+            "queue": {"description": "TX queue number; null for the root qdisc: on a single-queue NIC that is the only entry", "type": ["integer", "null"]},
             "kind": {"type": ["string", "null"]},
             "handle": {"description": "changes when the qdisc is created again: its counters restart", "type": ["string", "null"]},
             "flow_limit": {"description": "fq only", "type": ["integer", "null"]},

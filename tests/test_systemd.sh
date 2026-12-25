@@ -32,7 +32,8 @@
 #            killed, stays after --confirm, and is undone on a failure
 #   json     --status/--audit --json and /run/qzop/status.json against the
 #            published schema with two live tunnels: exact values per unit, 5 s
-#            also on half a CPU and with a hung dnsmasq, no token and no name
+#            also on half a CPU and with a hung dnsmasq, complete with 10,000
+#            connections on two CPUs that other processes keep busy, no token and no name
 #            of a failed login, never a torn file, nothing restarted
 # shellcheck disable=SC2016  # small bash -c scripts expand their own variables
 set -euo pipefail
@@ -1080,7 +1081,28 @@ PY
 	must "restarts counted for B, not for A" [ "$(jd "$T/j" '[a["boot_cumulative"]["restarts"], b["boot_cumulative"]["restarts"]]')" == "[0, $((i + 1))]" ]
 	must "a new PID for B" [ "$(jd "$T/j" 'b["state"]["main_pid"]')" == "$(prop backhaulqb MainPID)" ]
 
-	# (3) half a CPU; a dnsmasq that does not answer
+	# (3) a busy server: 10,000 connections, and three processes on each of the
+	# two CPUs qzop may use that want all of it. v2.0.0's first build needed more
+	# than the 4.5 s here, as on net01, NET01 and CLY927522.
+	bash -c 'exec -a xray-linux-amd64 python3 -I "$0" 10000' "$HERE/fixtures/hold_sockets.py" >"$T/held" &
+	local -a busy=("$!")
+	was=$(both)
+	for _ in $(seq 100); do [[ -s "$T/held" ]] || sleep 0.1; done
+	must "busy: $(cat "$T/held")" grep -q '^ready 10000$' "$T/held"
+	for i in 0 1 0 1 0 1; do
+		taskset -c "$i" bash -c 'while :; do :; done' &
+		busy+=("$!")
+	done
+	for i in status audit; do
+		jrun "busy --$i" "$i" taskset -c 0,1 "$QZ" --role iran "--$i" --json
+		must "busy --$i: complete ($(jd "$T/j" '[d["duration_ms"], d["errors"]]'))" [ "$JRC" == 0 ]
+		must "busy --$i: both tunnels, and the connections of xray" [ "$(jd "$T/j" '[len(t), d["state"]["xray"]["established"]]')" == "[2, 10000]" ]
+	done
+	kill "${busy[@]}" 2>/dev/null || true
+	wait "${busy[@]}" 2>/dev/null || true
+	must "busy: neither tunnel restarted" untouched "$was"
+
+	# (4) half a CPU; a dnsmasq that does not answer
 	# (--collect: a partial document is exit code 3, and systemd would keep the
 	# transient unit as "failed", with qzop in its description)
 	jrun "on half a CPU" status systemd-run --quiet --collect --wait --pipe -p CPUQuota=50% "$QZ" --status --json
@@ -1091,7 +1113,7 @@ PY
 	kill -CONT "$p"
 	must "dnsmasq hangs: said so, and the tunnels are there all the same" [ "$(jd "$T/j" '[d["state"]["dns"]["cache_answers"], d["state"]["dns"]["upstream_answers"], len(t)]')" == "[False, True, 2]" ]
 
-	# (4) the guardian's file
+	# (5) the guardian's file
 	was=$(both)
 	"$QZ" --role iran --guardian --yes >"$T/out" 2>&1 || bad "guardian: rc $?"
 	systemctl start qzop-guardian.service || bad "tick"
@@ -1118,7 +1140,7 @@ PY
 	must "neither tunnel restarted by any of it" untouched "$was"
 	must "no collector left behind" bash -c '! pgrep -f "^[^ ]*bash [^ ]*qzop .*--json" >/dev/null'
 
-	# (5) a minimal image: no rsyslog, no btmp (CLY927522)
+	# (6) a minimal image: no rsyslog, no btmp (CLY927522)
 	DEBIAN_FRONTEND=noninteractive apt-get -y -qq purge rsyslog >/dev/null 2>&1 || true
 	rm -f /var/log/btmp /var/log/syslog /var/log/kern.log
 	"$QZ" --tune-disk --yes --no-swap --no-apt-clean >"$T/out" 2>&1 || bad "tune-disk: rc $?"

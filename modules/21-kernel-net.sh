@@ -224,6 +224,7 @@ _kz_net_t0() {
 KZ_ABORT_SKIP=0 # 1 = lib/telemetry.sh asks itself, next to everything else
 _kz_abort_log() {
 	((KZ_ABORT_SKIP)) && return 0
+	local rc=0
 	local re='too many orphaned sockets|out of memory -- consider tuning tcp_mem'
 	{
 		if have journalctl && has_systemd; then
@@ -231,7 +232,11 @@ _kz_abort_log() {
 		else
 			run_to 10 dmesg 2>/dev/null
 		fi
-	} | kz_tcp_abort_log || echo "0 0"
+	} | {
+		kz_tcp_abort_log || echo "0 0"
+	} || rc=${PIPESTATUS[0]}
+	# stopped half-way: what it counted is not the answer
+	((rc != 124 && rc != 137)) || return 124
 }
 
 # UDP sockets that dropped datagrams for want of buffer room, most first:

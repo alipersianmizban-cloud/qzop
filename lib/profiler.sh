@@ -50,7 +50,16 @@ declare -ga BH_IDS=() TUN_IFACES=()
 declare -gA PRE_DNS=() PRE_PMTU=()
 declare -gA BH=()                 # BH[id/field]
 EFFECTIVE_CPUS=1
-SS_ESTAB_P=""                     # cached `ss -tnpH state established`
+# One pass over the socket table (ss_scan_start / ss_scan_load)
+SS_STATE=""                       # "" | running | ok | failed | timed out
+SS_FD=""
+declare -gA SS_ESTAB=()           # pid -> established TCP connections
+declare -ga SS_UDP_TOP=()         # "DROPS PROCESS RCVBUF PORT", most drops first
+SS_RTT="0 0 0" SS_P53="" SS_P53_ANON=0
+# Slow commands started early by _pre_start: name -> file descriptor
+declare -gA PRE_FD=()
+AUDIT_DISK_LATE=0                 # 1 = audit_collect runs section_disk at the end
+AUDIT_CUT=""                      # what had to be given up: "systemctl", "logs", ...
 
 # ---------------------------------------------------------------------------
 # Metric / finding recorders
@@ -152,15 +161,129 @@ size_to_bytes() {
 	}'
 }
 
-# Count ESTABLISHED TCP sockets owned by a pid (uses cached ss output).
+# _pre_start NAME COMMAND...: run it in the background now; _pre_read hands its
+# output over later. Slow reads that do not need each other wait side by side.
+_pre_start() {
+	local n=$1 fd
+	shift
+	exec {fd}< <("$@" 2>/dev/null)
+	PRE_FD[$n]=$fd
+}
+_pre_read() { # NAME -> REPLY; rc 1 = was not started
+	local fd=${PRE_FD[$1]:-}
+	REPLY=""
+	[[ -n "$fd" ]] || return 1
+	IFS= read -r -d '' -u "$fd" REPLY || true
+	exec {fd}<&-
+	unset "PRE_FD[$1]"
+}
+_pre_drop() { # close what nobody read (a tunnel that went away, --quick, ...)
+	local n fd
+	for n in "${!PRE_FD[@]}"; do
+		fd=${PRE_FD[$n]}
+		exec {fd}<&-
+	done
+	PRE_FD=()
+}
+_cut() { [[ " $AUDIT_CUT " == *" $1 "* ]] || AUDIT_CUT+=" $1"; } # NAME: timed out
+_timed() { # SECONDS COMMAND...: its output, then a last line "!cut" when it was stopped
+	local rc=0
+	run_to "$@" || rc=$?
+	((rc != 124 && rc != 137)) || printf '!cut\n'
+}
+
+# Everything qzop wants to know about sockets, from ONE `ss`: connections per
+# process, RTT, who listens on port 53, UDP sockets that lose datagrams. With
+# -p every ss walks the file descriptors of every process, which takes long
+# where they hold thousands of sockets.
+_ss_scan() {
+	{ run_to 20 ss -HOtupnim state established state listening state unconnected 2>/dev/null || echo "!rc $?"; } | awk '
+		$1 == "!rc" { rc = $2; next }
+		$1 == "udp" {
+			i = index($0, "users:(("); who = "?"
+			if (i) { s = substr($0, i + 9); who = substr(s, 1, index(s, "\"") - 1) }
+			if ($2 != "ESTAB" && $5 ~ /:53$/) { if (i) owners(substr($0, i), 0); else anon = 1 }
+			if (match($0, /skmem:\([^)]*\)/)) {
+				n = split(substr($0, RSTART + 7, RLENGTH - 8), a, ","); d = 0; rb = "?"
+				for (i = 1; i <= n; i++) {
+					if (a[i] ~ /^d[0-9]+$/) d = substr(a[i], 2) + 0
+					if (a[i] ~ /^rb[0-9]+$/) rb = substr(a[i], 3)
+				}
+				if (d > 0) { n = split($5, q, ":"); top(d, who " " rb " " q[n]) }
+			}
+			next
+		}
+		$1 == "tcp" && $2 == "ESTAB" {
+			i = index($0, "users:((")
+			if (i) owners(substr($0, i), 1)
+			# a sample of 5000 is enough
+			if (nr < 5000 && match($0, /[ \t]rtt:[0-9.]+/)) r[++nr] = substr($0, RSTART + 5, RLENGTH - 5) + 0
+			next
+		}
+		$1 == "tcp" && $5 ~ /:53$/ { i = index($0, "users:(("); if (i) owners(substr($0, i), 0) }
+		# est: one connection for each pid that holds it; else a name on port 53
+		function owners(s, est,   k, p, last) {
+			while (match(s, /"[^"]*",pid=[0-9]+/)) {
+				k = substr(s, RSTART + 1, RLENGTH - 1); s = substr(s, RSTART + RLENGTH)
+				p = index(k, "\",pid=")
+				if (!est) { k = substr(k, 1, p - 1); if (!(k in seen)) { seen[k] = 1; names = names (names == "" ? "" : " ") k } }
+				else { k = substr(k, p + 6); if (k != last) E[k]++; last = k }
+			}
+		}
+		function top(d, what,   i) { # the five largest, sorted
+			for (i = nt; i >= 1 && td[i] < d; i--) if (i < 5) { td[i + 1] = td[i]; tw[i + 1] = tw[i] }
+			if (i < 5) { td[i + 1] = d; tw[i + 1] = what; if (nt < 5) nt++ }
+		}
+		END {
+			if (rc) { print "X", rc; exit }
+			for (k in E) print "E", k, E[k]
+			for (g = int(nr / 2); g > 0; g = int(g / 2)) for (i = g + 1; i <= nr; i++) {
+				t = r[i]
+				for (j = i - g; j >= 1 && r[j] > t; j -= g) r[j + g] = r[j]
+				r[j + g] = t
+			}
+			i = int(nr * 0.5); j = int(nr * 0.9)
+			if (nr) print "R", nr, r[i < 1 ? 1 : i], r[j < 1 ? 1 : j]
+			if (names != "") print "L", names
+			if (anon) print "A", 1
+			for (i = 1; i <= nt; i++) print "U", td[i], tw[i]
+			print "!ok"
+		}'
+}
+ss_scan_start() {
+	SS_STATE="" SS_ESTAB=() SS_UDP_TOP=() SS_RTT="0 0 0" SS_P53="" SS_P53_ANON=0
+	have ss || return 0
+	_pre_start ss _ss_scan
+	SS_STATE=running
+}
+ss_scan_load() { # waits for the scan; rc 1 = there is none
+	local k v rest l
+	[[ "$SS_STATE" != "" ]] || ss_scan_start
+	if [[ "$SS_STATE" == running ]]; then
+		SS_STATE=failed
+		_pre_read ss || true
+		while IFS= read -r l; do
+			read -r k v rest <<<"$l"
+			case "$k" in
+			E) SS_ESTAB[$v]=$rest ;;
+			R) SS_RTT="$v $rest" ;;
+			L) SS_P53="$v${rest:+ $rest}" ;;
+			A) SS_P53_ANON=1 ;;
+			U) SS_UDP_TOP+=("$v $rest") ;;
+			X) ((v != 124 && v != 137)) || SS_STATE="timed out" ;;
+			'!ok') SS_STATE=ok ;;
+			esac
+		done <<<"$REPLY"
+	fi
+	[[ "$SS_STATE" == ok ]]
+}
+# Count ESTABLISHED TCP sockets owned by a pid.
 pid_estab() {
-	local pid=$1 n
-	[[ -n "$SS_ESTAB_P" ]] || {
-		echo "?"
-		return 0
-	}
-	n=$(grep -c "pid=${pid}," <<<"$SS_ESTAB_P" || true)
-	echo "${n:-0}"
+	r_estab "$1"
+	echo "$REPLY"
+}
+r_estab() { # PID -> REPLY; "?" = not known
+	if ss_scan_load; then REPLY=${SS_ESTAB[$1]:-0}; else REPLY="?"; fi
 }
 
 # QZOP_SYS_NET: test hook (a fake /sys/class/net tree in unit tests)
@@ -169,22 +292,25 @@ iface_exists() { [[ -n "${1:-}" && -e "$QZOP_SYS_NET/$1" ]]; }
 
 # Kernel link type -> label
 iface_kind() {
-	local i=$1 t
-	t=$(read_first_line "$QZOP_SYS_NET/$i/type" 2>/dev/null || echo "")
-	if [[ -e "$QZOP_SYS_NET/$i/tun_flags" ]]; then
-		echo "tun"
-		return
+	r_kind "$1"
+	echo "$REPLY"
+}
+r_kind() { # INTERFACE -> REPLY
+	if [[ -e "$QZOP_SYS_NET/$1/tun_flags" ]]; then
+		REPLY=tun
+		return 0
 	fi
-	case "$t" in
-	1) [[ -d "$QZOP_SYS_NET/$i/bridge" ]] && echo "bridge" || echo "ether" ;;
-	768) echo "ipip" ;;
-	769) echo "ip6tnl" ;;
-	776) echo "sit" ;;
-	778) echo "gre" ;;
-	823) echo "ip6gre" ;;
-	65534) echo "none" ;;
-	772) echo "loopback" ;;
-	*) echo "type$t" ;;
+	r_line "$QZOP_SYS_NET/$1/type"
+	case "$REPLY" in
+	1) if [[ -d "$QZOP_SYS_NET/$1/bridge" ]]; then REPLY=bridge; else REPLY=ether; fi ;;
+	768) REPLY=ipip ;;
+	769) REPLY=ip6tnl ;;
+	776) REPLY=sit ;;
+	778) REPLY=gre ;;
+	823) REPLY=ip6gre ;;
+	65534) REPLY=none ;;
+	772) REPLY=loopback ;;
+	*) REPLY=type$REPLY ;;
 	esac
 }
 
@@ -204,17 +330,87 @@ encap_overhead() {
 # PHASE A: silent discovery
 # ---------------------------------------------------------------------------
 discover_processes() {
+	local pid
 	mx_proc_scan
-	mapfile -t XRAY_PIDS < <(mx_find_pids '^xray')
-	mapfile -t XUI_PIDS < <(mx_find_pids '^x-ui$')
-	mapfile -t BH_PIDS < <(mx_find_pids '^[Bb]ackhaul')
-	mapfile -t KSOFT_PIDS < <(mx_find_pids '^ksoftirqd/')
-	mapfile -t RELAY_PIDS < <(mx_find_pids '^(gost|realm|haproxy|socat|rtun.*|frps|frpc|iptables-relay)$')
-
-	if have ss && ((${#XRAY_PIDS[@]} + ${#BH_PIDS[@]} > 0)); then
-		SS_ESTAB_P=$(run_to 20 ss -tnpH state established 2>/dev/null || true)
-	fi
+	XRAY_PIDS=() XUI_PIDS=() BH_PIDS=() KSOFT_PIDS=() RELAY_PIDS=()
+	for pid in "${!PROC_NAME[@]}"; do
+		case "${PROC_NAME[$pid]}" in
+		xray*) XRAY_PIDS+=("$pid") ;;
+		x-ui) XUI_PIDS+=("$pid") ;;
+		[Bb]ackhaul*) BH_PIDS+=("$pid") ;;
+		ksoftirqd/*) KSOFT_PIDS+=("$pid") ;;
+		gost | realm | haproxy | socat | rtun* | frps | frpc | iptables-relay) RELAY_PIDS+=("$pid") ;;
+		esac
+	done
 	return 0
+}
+
+# What the discovery and the first sections read from other programs, started
+# together: none of it needs the other.
+discover_start() {
+	ss_scan_start
+	_discover_units_start
+	_discover_xui_start
+	if have ip; then
+		_pre_start route ip -o route show default
+		_pre_start links ip -o link show
+	fi
+	local nic d
+	nic=""
+	while read -r nic d _; do [[ "$d" == 00000000 ]] && break; done 2>/dev/null </proc/net/route || nic=""
+	if [[ -n "$nic" ]] && have ethtool; then
+		_pre_start "eth-g/$nic" run_to 5 ethtool -g "$nic"
+		_pre_start "eth-k/$nic" run_to 5 ethtool -k "$nic"
+	fi
+	_pre_start dnat _dnat_rules
+	_pre_start virt _virt
+	! has_systemd || _pre_start resolvers run_to 5 systemctl is-active systemd-resolved dnsmasq
+}
+# ethtool's answer, asked for once per run: _eth -g|-k INTERFACE -> REPLY
+declare -gA ETH_TEXT=()
+_eth() {
+	if [[ -z "${ETH_TEXT[$1/$2]+x}" ]]; then
+		_pre_read "eth$1/$2" || REPLY=$(run_to 5 ethtool "$1" "$2" 2>/dev/null || true)
+		ETH_TEXT["$1/$2"]=$REPLY
+	fi
+	REPLY=${ETH_TEXT[$1/$2]}
+}
+_virt() { # "virtualization container"
+	have systemd-detect-virt || return 0
+	printf '%s %s\n' "$(systemd-detect-virt || true)" "$(systemd-detect-virt -c || true)"
+}
+_discover_units_start() {
+	if has_systemd; then
+		_pre_start unit_files _timed 10 systemctl list-unit-files 'backhaul*' --no-legend --no-pager
+		_pre_start units _timed 10 systemctl list-units 'backhaul*' --all --no-legend --no-pager --plain
+	fi
+	_pre_start unit_grep grep -lisE -- '^[[:space:]]*ExecStart=.*backhaul' /etc/systemd/system/*.service \
+		/lib/systemd/system/*.service /usr/lib/systemd/system/*.service
+}
+_discover_xui_start() {
+	if has_systemd; then
+		_pre_start xui_unit _timed 5 systemctl show x-ui.service --no-pager -p LoadState -p ActiveState -p UnitFileState -p LimitNOFILE
+	fi
+	[[ ! -r "$XUI_HOME/bin/config.json" ]] || _pre_start xray_config xray_config_summary "$XUI_HOME/bin/config.json"
+	[[ ! -f "$XUI_DB" ]] || _pre_start xui_db xui_db_summary "$XUI_DB"
+	return 0
+}
+# How many port-forward rules there are.
+# The rule set without the contents of its sets (-t): address lists there can
+# hold tens of thousands of entries.
+_dnat_rules() {
+	local r rc=0
+	if have nft; then
+		r=$(run_to 10 nft -t list ruleset 2>/dev/null) || rc=$?
+		if ((rc == 124 || rc == 137)); then
+			echo '!cut'
+			return 0
+		fi
+		((rc == 0)) || r=$(run_to 10 nft list ruleset 2>/dev/null || true)
+		grep -cE '\bdnat\b' <<<"$r" || true
+	elif [[ -s /proc/net/ip_tables_names ]] && have iptables-save; then
+		run_to 10 iptables-save -t nat 2>/dev/null | grep -c -- '-j DNAT' || true
+	fi
 }
 
 # --- Backhaul ----------------------------------------------------------------
@@ -276,23 +472,25 @@ bh_register() {
 
 discover_backhaul() {
 	local -a units=()
-	local u f line pid unit
+	local u f pid unit
+	[[ -n "${PRE_FD[unit_grep]:-}" ]] || _discover_units_start
 
 	# (a) unit files and loaded units named backhaul*
 	if has_systemd; then
-		while read -r u _; do
-			[[ "$u" == *.service ]] && units+=("$u")
-		done < <(run_to 10 systemctl list-unit-files 'backhaul*' --no-legend --no-pager 2>/dev/null || true)
-		while read -r u _; do
-			[[ "$u" == *.service ]] && units+=("$u")
-		done < <(run_to 10 systemctl list-units 'backhaul*' --all --no-legend --no-pager --plain 2>/dev/null || true)
+		for f in unit_files units; do
+			_pre_read "$f" || true
+			while read -r u _; do
+				[[ "$u" != '!cut' ]] || _cut systemctl
+				[[ "$u" == *.service ]] && units+=("$u")
+			done <<<"$REPLY"
+		done
 	fi
 	# (b) any unit file on disk whose ExecStart runs a backhaul binary
 	#     (one grep for all of them: there are hundreds)
+	_pre_read unit_grep || true
 	while IFS= read -r f; do
-		[[ -f "$f" ]] && units+=("${f##*/}")
-	done < <(grep -lisE -- '^[[:space:]]*ExecStart=.*backhaul' /etc/systemd/system/*.service \
-		/lib/systemd/system/*.service /usr/lib/systemd/system/*.service 2>/dev/null || true)
+		[[ -n "$f" && -f "$f" ]] && units+=("${f##*/}")
+	done <<<"$REPLY"
 	# (c) running processes -> owning unit (cgroup)
 	local -A pid_unit=()
 	for pid in "${BH_PIDS[@]}"; do
@@ -307,8 +505,9 @@ discover_backhaul() {
 		[[ -n "${seen[$u]:-}" ]] && continue
 		seen[$u]=1
 		bh_register "$u"
-		bh_inspect_unit "$u"
 	done
+	bh_unit_props "${BH_IDS[@]}"
+	for u in "${BH_IDS[@]}"; do bh_inspect_unit "$u"; done
 
 	# (d) attach every running process to exactly one tunnel entry:
 	#     1. its cgroup unit (if that unit reports no MainPID, e.g. wrapper)
@@ -383,7 +582,8 @@ bh_settle_owners() {
 				keep+="$i "
 			fi
 		done
-		BH["$id/ifaces"]=$(trim "$keep")
+		r_trim "$keep"
+		BH["$id/ifaces"]=$REPLY
 		if [[ -z "$bestid" && -z "${BH[$id/pid]:-}" && -n "${BH[$id/config]:-}" ]]; then
 			for o in "${BH_IDS[@]}"; do
 				[[ "$o" != "$id" && -n "${BH[$o/pid]:-}" && "${BH[$o/config]:-}" == "${BH[$id/config]}" ]] || continue
@@ -396,36 +596,63 @@ bh_settle_owners() {
 	return 0
 }
 
-bh_inspect_unit() {
-	local u=$1 k v line argv="" wd="" frag=""
-	BH["$u/unit"]=$u
-	if has_systemd; then
-		while IFS='=' read -r k v; do
-			case "$k" in
-			LoadState) BH["$u/load"]=$v ;;
-			ActiveState) BH["$u/active"]=$v ;;
-			SubState) BH["$u/sub"]=$v ;;
-			UnitFileState) BH["$u/enabled"]=$v ;;
-			MainPID) BH["$u/pid"]=$v ;;
-			NRestarts) BH["$u/restarts"]=$v ;;
-			ActiveEnterTimestampMonotonic) BH["$u/active_us"]=$v ;;
-			WorkingDirectory) wd=$v ;;
-			FragmentPath) frag=$v ;;
-			LimitNOFILE) BH["$u/limit_nofile"]=$v ;;
-			ExecStart)
-				[[ "$v" =~ argv\[\]=([^\;]*) ]] && argv=$(trim "${BASH_REMATCH[1]}")
-				;;
-			esac
-		done < <(run_to 10 systemctl show "$u" --no-pager \
+# The systemd properties of every unit with one call -> BH[UNIT/...]. An answer
+# belongs to the unit it names, never to a position in the list: systemctl
+# leaves out what it does not accept (a template: backhaul@.service).
+bh_unit_props() { # UNIT...
+	local u
+	local -A got=()
+	has_systemd && (($#)) || return 0
+	_bh_show "$@"
+	(($# > 1)) || return 0
+	for u; do
+		[[ -n "${got[$u]:-}" || "$AUDIT_CUT" == *systemctl* ]] || _bh_show "$u"
+	done
+}
+_bh_show() { # UNIT... -> BH, got[] of bh_unit_props
+	local k v
+	local -A b=()
+	[[ "$AUDIT_CUT" != *systemctl* ]] || return 0 # it does not answer: do not ask again
+	while IFS='=' read -r k v; do
+		case "$k" in
+		"") _bh_show_one "$@" ;; # an empty line ends a unit
+		'!cut') _cut systemctl ;;
+		*) b[$k]=$v ;;
+		esac
+	done < <(
+		_timed 10 systemctl show "$@" --no-pager -p Id -p Names \
 			-p LoadState -p ActiveState -p SubState -p UnitFileState -p MainPID \
-			-p NRestarts -p ActiveEnterTimestampMonotonic -p WorkingDirectory -p FragmentPath -p LimitNOFILE -p ExecStart 2>/dev/null || true)
-	fi
+			-p NRestarts -p ActiveEnterTimestampMonotonic -p WorkingDirectory -p FragmentPath -p LimitNOFILE -p ExecStart 2>/dev/null
+		echo
+	)
+}
+_bh_show_one() { # UNIT...: b[] -> BH of the units it names (an alias has two names)
+	local u n
+	for u; do
+		[[ " ${b[Id]:-} ${b[Names]:-} " == *" $u "* ]] || continue
+		got[$u]=1
+		for n in LoadState:load ActiveState:active SubState:sub UnitFileState:enabled MainPID:pid NRestarts:restarts \
+			ActiveEnterTimestampMonotonic:active_us WorkingDirectory:wd FragmentPath:fragment LimitNOFILE:limit_nofile; do
+			[[ -z "${b[${n%:*}]+x}" ]] || BH["$u/${n#*:}"]=${b[${n%:*}]}
+		done
+		if [[ "${b[ExecStart]:-}" =~ argv\[\]=([^\;]*) ]]; then
+			r_trim "${BASH_REMATCH[1]}"
+			BH["$u/argv"]=$REPLY
+		fi
+	done
+	b=()
+}
+bh_inspect_unit() {
+	local u=$1 line argv wd frag
+	argv=${BH[$1/argv]:-} wd=${BH[$1/wd]:-} frag=${BH[$1/fragment]:-}
+	BH["$u/unit"]=$u
 	# Fallback: parse the unit file text (no systemd, e.g. containers/chroots).
 	if [[ -z "$argv" ]]; then
 		for frag in "${frag:-}" "/etc/systemd/system/$u" "/lib/systemd/system/$u" "/usr/lib/systemd/system/$u"; do
 			[[ -n "$frag" && -f "$frag" ]] || continue
 			while IFS= read -r line; do
-				line=$(trim "$line")
+				r_trim "$line"
+				line=$REPLY
 				case "$line" in
 				ExecStart=*) argv=${line#ExecStart=} && argv=${argv#[-@+!:]} ;;
 				WorkingDirectory=*) wd=${line#WorkingDirectory=} && wd=${wd#-} ;;
@@ -567,14 +794,6 @@ bh_normalize() {
 }
 
 # Interfaces that can carry a tunnel (never the underlay ethernet/bridge/lo)
-# ss_proc_names < `ss -p` lines -> the owning process names, unquoted, each
-# once, in order of appearance ("systemd-resolve dnsmasq"). One socket can
-# list several owners: users:(("nginx",pid=1,fd=6),("nginx",pid=2,fd=6)).
-ss_proc_names() {
-	{ grep -oE '\("[^"]+",pid=' || true; } | sed -E 's/^\("//; s/",pid=$//' |
-		awk '!seen[$0]++' | tr '\n' ' ' | sed 's/ $//'
-}
-
 bh_tunnel_kind() {
 	case "$(iface_kind "$1")" in
 	tun | none | gre | ipip | sit | ip6gre | ip6tnl) return 0 ;;
@@ -609,7 +828,8 @@ bh_resolve_ifaces() {
 			[[ -n "$base" ]] && ifs="$base "
 		fi
 	fi
-	BH["$id/ifaces"]=$(trim "$ifs")
+	r_trim "$ifs"
+	BH["$id/ifaces"]=$REPLY
 }
 
 # --- 3x-ui / xray --------------------------------------------------------------
@@ -723,15 +943,24 @@ PY
 discover_xui() {
 	local k v installed=no
 	[[ -d "$XUI_HOME" || -f "$XUI_DB" ]] && installed=yes
-	if has_systemd && run_to 5 systemctl cat x-ui.service >/dev/null 2>&1; then installed=yes; fi
+	local -A xu=()
+	if has_systemd; then
+		[[ -n "${PRE_FD[xui_unit]:-}" ]] || _discover_xui_start
+		_pre_read xui_unit || true
+		while IFS='=' read -r k v; do
+			[[ "$k" != '!cut' ]] || _cut systemctl
+			[[ -z "$k" ]] || xu[$k]=$v
+		done <<<"$REPLY"
+		[[ "${xu[LoadState]:-not-found}" == not-found ]] || installed=yes
+	fi
 	((${#XUI_PIDS[@]} + ${#XRAY_PIDS[@]} > 0)) && installed=yes
 	m_set xui/installed "$installed"
 	[[ "$installed" == yes ]] || return 0
 
 	if has_systemd; then
-		m_set xui/service_active "$(run_to 5 systemctl is-active x-ui 2>/dev/null || true)"
-		m_set xui/service_enabled "$(run_to 5 systemctl is-enabled x-ui 2>/dev/null || true)"
-		m_set xui/limit_nofile "$(run_to 5 systemctl show x-ui -p LimitNOFILE --value 2>/dev/null || true)"
+		m_set xui/service_active "${xu[ActiveState]:-}"
+		m_set xui/service_enabled "${xu[UnitFileState]:-${xu[LoadState]:-}}"
+		m_set xui/limit_nofile "${xu[LimitNOFILE]:-}"
 	else
 		# No systemd (container/chroot): judge by the panel process only.
 		m_set xui/service_active "$( ((${#XUI_PIDS[@]})) && echo running || echo "unknown (no systemd)")"
@@ -750,16 +979,19 @@ discover_xui() {
 	fi
 	m_set xui/config_path "${XRAY_CONFIG:-none}"
 	if [[ -n "$XRAY_CONFIG" ]]; then
+		[[ "$XRAY_CONFIG" == "$XUI_HOME/bin/config.json" ]] && _pre_read xray_config ||
+			REPLY=$(xray_config_summary "$XRAY_CONFIG" || true)
 		while IFS='=' read -r k v; do
 			[[ -n "$k" ]] && m_set "xray/$k" "$v"
-		done < <(xray_config_summary "$XRAY_CONFIG" || true)
+		done <<<"$REPLY"
 	fi
 	if [[ -f "$XUI_DB" ]]; then
 		m_set xui/db_path "$XUI_DB"
 		m_set xui/db_bytes "$(stat -c %s "$XUI_DB" 2>/dev/null || echo 0)"
+		_pre_read xui_db || REPLY=$(xui_db_summary "$XUI_DB")
 		while IFS='=' read -r k v; do
 			[[ -n "$k" ]] && m_set "xui/$k" "$v"
-		done < <(xui_db_summary "$XUI_DB")
+		done <<<"$REPLY"
 	fi
 	return 0
 }
@@ -770,11 +1002,10 @@ discover_xui() {
 section_hardware() {
 	rpt_section 1 "Hardware & Virtualization"
 	local kernel arch virt="unknown" container="" cpus quota la1 la5 la15 _
-	kernel=$(uname -r)
-	arch=$(uname -m)
+	read -r kernel arch < <(uname -rm)
 	if have systemd-detect-virt; then
-		virt=$(systemd-detect-virt 2>/dev/null || true)
-		container=$(systemd-detect-virt -c 2>/dev/null || true)
+		_pre_read virt || REPLY=$(_virt)
+		read -r virt container <<<"$REPLY"
 		[[ "$container" == "none" ]] && container=""
 	fi
 	if [[ -z "$virt" || "$virt" == "unknown" ]]; then
@@ -788,10 +1019,13 @@ section_hardware() {
 	quota=$(mx_cpu_quota)
 	EFFECTIVE_CPUS=$cpus
 	if [[ -n "$quota" ]] && fcmp "$quota" "<" "$cpus"; then EFFECTIVE_CPUS=$quota; fi
-	local model
-	model=$(awk -F': ' '/^model name/ {print $2; exit}' /proc/cpuinfo 2>/dev/null || true)
+	local model="" l
+	while IFS= read -r l; do
+		[[ "$l" == "model name"* ]] && model=${l#*: } && break
+	done 2>/dev/null </proc/cpuinfo || true
 
-	m_set system/hostname "$(hostname 2>/dev/null || cat /proc/sys/kernel/hostname)"
+	r_line /proc/sys/kernel/hostname
+	m_set system/hostname "$REPLY"
 	m_set system/distro "$QZOP_OS_PRETTY"
 	m_set system/kernel "$kernel"
 	m_set system/arch "$arch"
@@ -801,9 +1035,11 @@ section_hardware() {
 	m_set cpu/vcpus "$cpus"
 	m_set cpu/cgroup_quota "${quota:-none}"
 	m_set cpu/effective "$EFFECTIVE_CPUS"
-	m_set system/uptime_s "$(fround "$(mx_uptime)")"
+	r_uptime
+	r_round "$REPLY"
+	m_set system/uptime_s "$REPLY"
 
-	rpt_kv "Distro" "$QZOP_OS_PRETTY" "$(os_is_supported && echo OK || echo WARN)"
+	! _text || rpt_kv "Distro" "$QZOP_OS_PRETTY" "$(os_is_supported && echo OK || echo WARN)"
 	rpt_kv "Kernel" "$kernel ($arch)"
 	rpt_kv "Virtualization" "$virt${container:+ (container: $container)}" \
 		"$([[ "$virt" =~ ^(lxc|openvz|lxc-libvirt)$ || -n "$container" ]] && echo WARN || echo INFO)"
@@ -815,9 +1051,12 @@ section_hardware() {
 	# --- Load ------------------------------------------------------------
 	read -r la1 la5 la15 _ </proc/loadavg
 	local r1 r5 r15 st="OK"
-	r1=$(fcalc 2 "$la1" / "$EFFECTIVE_CPUS")
-	r5=$(fcalc 2 "$la5" / "$EFFECTIVE_CPUS")
-	r15=$(fcalc 2 "$la15" / "$EFFECTIVE_CPUS")
+	r_calc 2 "$la1" / "$EFFECTIVE_CPUS"
+	r1=$REPLY
+	r_calc 2 "$la5" / "$EFFECTIVE_CPUS"
+	r5=$REPLY
+	r_calc 2 "$la15" / "$EFFECTIVE_CPUS"
+	r15=$REPLY
 	m_set cpu/load1 "$la1"
 	m_set cpu/load5 "$la5"
 	m_set cpu/load15 "$la15"
@@ -898,7 +1137,8 @@ section_hardware() {
 	rpt_kv "NET_RX distribution" "$W_NETRX_TOTAL softirqs, busiest $W_NETRX_MAXCPU = ${W_NETRX_MAXSHARE}%" "$st"
 
 	section_memory
-	section_disk
+	# the disk is read last where the order does not show
+	((AUDIT_DISK_LATE)) || section_disk
 }
 
 section_memory() {
@@ -912,10 +1152,14 @@ section_memory() {
 		esac
 	done </proc/meminfo
 	local used=$((total - avail)) sused=$((stotal - sfree)) apct spct st=OK
-	apct=$(fpct "$avail" "$total")
-	spct=$(fpct "$sused" "$stotal")
-	oom=$(awk '$1 == "oom_kill" {print $2}' /proc/vmstat 2>/dev/null || true)
-	swappiness=$(sysctl_get vm.swappiness || echo "?")
+	r_pct "$avail" "$total"
+	apct=$REPLY
+	r_pct "$sused" "$stotal"
+	spct=$REPLY
+	oom=""
+	while read -r k v; do [[ "$k" == oom_kill ]] && oom=$v; done 2>/dev/null </proc/vmstat || true
+	r_sysctl vm.swappiness "?"
+	swappiness=$REPLY
 
 	m_set mem/total_kb "$total"
 	m_set mem/used_kb "$used"
@@ -935,7 +1179,7 @@ section_memory() {
 		st=WARN
 		finding compute 5 WARN "Low available memory: ${apct}%" "Review per-process RSS; plan swap/zram - Phase 5" "5"
 	fi
-	rpt_kv "RAM" "total $(human_bytes $((total * 1024))), used $(human_bytes $((used * 1024))), available $(human_bytes $((avail * 1024))) (${apct}%)" "$st"
+	! _text || rpt_kv "RAM" "total $(human_bytes $((total * 1024))), used $(human_bytes $((used * 1024))), available $(human_bytes $((avail * 1024))) (${apct}%)" "$st"
 
 	st=OK
 	if ((stotal == 0)); then
@@ -951,7 +1195,7 @@ section_memory() {
 			st=WARN
 			finding compute 3 WARN "Swap ${spct}% used" "Active swapping adds latency; check memory pressure - Phase 5" "5"
 		fi
-		rpt_kv "Swap" "total $(human_bytes $((stotal * 1024))), used $(human_bytes $((sused * 1024))) (${spct}%), swappiness $swappiness" "$st"
+		! _text || rpt_kv "Swap" "total $(human_bytes $((stotal * 1024))), used $(human_bytes $((sused * 1024))) (${spct}%), swappiness $swappiness" "$st"
 	fi
 	st=OK
 	if is_uint "${oom:-}" && ((oom > 0)); then
@@ -961,15 +1205,24 @@ section_memory() {
 	rpt_kv "OOM kills since boot" "${oom:-unknown}" "$st"
 }
 
+_df_root() { df -B1 --output=size,avail,pcent,ipcent / 2>/dev/null || true; }
+_log_sizes() { _timed 15 du -xab --max-depth=1 /var/log 2>/dev/null; } # one walk
+late_start() { # the disk and the socket totals
+	_pre_start df _df_root
+	! have ss || _pre_start ss_totals _timed 5 ss -s
+	! have journalctl || _pre_start journal _timed 10 journalctl --disk-usage
+	_pre_start logs _log_sizes
+}
 section_disk() {
 	rpt_sub "Disk"
 	local line pct=0 size=0 avail=0 ipct=0 st=OK
-	line=$(df -P -B1 / 2>/dev/null | awk 'NR==2 {print $2, $4, $5}' || true)
-	read -r size avail pct <<<"$line"
+	_pre_read df || REPLY=$(_df_root)
+	line=${REPLY##*$'\n'}
+	[[ -n "$line" ]] || line=${REPLY#*$'\n'}
+	read -r size avail pct ipct <<<"${line%%$'\n'*}"
 	pct=${pct%\%}
 	is_uint "$pct" || pct=0
-	line=$(df -P -i / 2>/dev/null | awk 'NR==2 {print $5}' || true)
-	ipct=${line%\%}
+	ipct=${ipct%\%}
 	is_uint "$ipct" || ipct=0
 	m_set disk/root_size_bytes "${size:-0}"
 	m_set disk/root_avail_bytes "${avail:-0}"
@@ -982,7 +1235,7 @@ section_disk() {
 		st=WARN
 		finding disk 5 WARN "Root filesystem ${pct}% full" "Cap journald and rotate logs - qzop --tune-disk" "4"
 	fi
-	rpt_kv "/ usage" "${pct}% of $(human_bytes "${size:-0}") ($(human_bytes "${avail:-0}") free)" "$st"
+	! _text || rpt_kv "/ usage" "${pct}% of $(human_bytes "${size:-0}") ($(human_bytes "${avail:-0}") free)" "$st"
 	st=OK
 	if ((ipct >= 90)); then
 		st=CRIT
@@ -996,7 +1249,9 @@ section_disk() {
 	# journald
 	local jbytes=0 jraw=""
 	if have journalctl; then
-		jraw=$(run_to 10 journalctl --disk-usage 2>/dev/null | grep -oE '[0-9.]+[BKMGT]' | head -n1 || true)
+		_pre_read journal || REPLY=$(_timed 10 journalctl --disk-usage 2>/dev/null)
+		[[ "$REPLY" != *'!cut'* ]] || _cut logs
+		[[ "$REPLY" =~ ([0-9.]+[BKMGT]) ]] && jraw=${BASH_REMATCH[1]}
 		[[ -n "$jraw" ]] && jbytes=$(size_to_bytes "$jraw")
 	fi
 	if [[ -z "$jraw" && -d /var/log/journal ]]; then
@@ -1004,27 +1259,35 @@ section_disk() {
 	fi
 	jbytes=${jbytes:-0}
 	m_set disk/journald_bytes "$jbytes"
-	local jmax=""
-	jmax=$(grep -hE '^[[:space:]]*SystemMaxUse=' /etc/systemd/journald.conf /etc/systemd/journald.conf.d/*.conf 2>/dev/null | tail -n1 | cut -d= -f2 || true)
+	local jmax="" f
+	for f in /etc/systemd/journald.conf /etc/systemd/journald.conf.d/*.conf; do
+		[[ -r "$f" ]] || continue
+		while IFS= read -r line || [[ -n "$line" ]]; do
+			[[ "$line" =~ ^[[:space:]]*SystemMaxUse=([^=]*) ]] && jmax=${BASH_REMATCH[1]}
+		done <"$f"
+	done
 	m_set disk/journald_system_max_use "${jmax:-default}"
 	st=OK
 	if ((jbytes > 1073741824)) || { ((size > 0)) && ((jbytes * 10 > size)); }; then
 		st=WARN
 		finding disk 3 WARN "journald uses $(human_bytes "$jbytes")" "Set SystemMaxUse (e.g. 200M) - qzop --tune-disk" "4"
 	fi
-	rpt_kv "journald" "$(human_bytes "$jbytes") (SystemMaxUse=${jmax:-default})" "$st"
+	! _text || rpt_kv "journald" "$(human_bytes "$jbytes") (SystemMaxUse=${jmax:-default})" "$st"
 
 	# /var/log top consumers
 	local total_log=0 entry b p shown=""
-	total_log=$(run_to 15 du -sxb /var/log 2>/dev/null | awk '{print $1}' || true)
-	total_log=${total_log:-0}
+	local logs
+	_pre_read logs || REPLY=$(_log_sizes)
+	logs=$REPLY
+	[[ "$logs" != *'!cut'* ]] || _cut logs
+	[[ $'\n'"$logs" =~ $'\n'([0-9]+)$'\t/var/log'($'\n'|$) ]] && total_log=${BASH_REMATCH[1]}
 	m_set disk/var_log_bytes "$total_log"
 	st=OK
 	if ((total_log > 2147483648)); then
 		st=WARN
 		finding disk 2 WARN "/var/log holds $(human_bytes "$total_log")" "Tighten logrotate for xray/backhaul logs - qzop --tune-disk" "4"
 	fi
-	rpt_kv "/var/log total" "$(human_bytes "$total_log")" "$st"
+	! _text || rpt_kv "/var/log total" "$(human_bytes "$total_log")" "$st"
 	local i=0
 	while read -r b p; do
 		[[ -n "$p" ]] || continue
@@ -1033,7 +1296,7 @@ section_disk() {
 		m_set "disk/var_log_top/$i/bytes" "$b"
 		printf -v entry '%10s  %s' "$(human_bytes "$b")" "$p"
 		shown+="$entry"$'\n'
-	done < <(run_to 15 du -xsb /var/log/* 2>/dev/null | sort -rn | head -n 5 || true)
+	done < <(sort -rn <<<"$logs" | awk -F'\t' '$2 ~ "^/var/log/" && n++ < 5')
 	if [[ -n "$shown" ]] && _text; then
 		while IFS= read -r entry; do [[ -n "$entry" ]] && rpt_line "$entry"; done <<<"$shown"
 	fi
@@ -1049,7 +1312,8 @@ section_role() {
 	local -a signals=()
 	sig() { # side points text
 		if [[ "$1" == iran ]]; then iran=$((iran + $2)); else kharej=$((kharej + $2)); fi
-		signals+=("$(printf '%-7s +%d  %s' "$1" "$2" "$3")")
+		printf -v REPLY '%-7s +%d  %s' "$1" "$2" "$3"
+		signals+=("$REPLY")
 	}
 
 	local srv=0 cli=0
@@ -1062,31 +1326,28 @@ section_role() {
 	((srv > 0)) && sig iran 4 "backhaul in SERVER mode x$srv (accepts the reverse tunnel, exposes user ports)"
 	((cli > 0)) && sig kharej 4 "backhaul in CLIENT mode x$cli (dials out to the relay)"
 
-	if [[ "$(m_get xui/installed)" == yes ]]; then
+	if [[ "${M[xui/installed]-}" == yes ]]; then
 		sig kharej 2 "3x-ui / xray panel installed"
 		local pin pout dk
-		pin=$(m_get xray/proxy_inbounds)
-		pout=$(m_get xray/proxy_outbounds)
-		dk=$(m_get xray/dokodemo_inbounds)
+		pin=${M[xray/proxy_inbounds]-}
+		pout=${M[xray/proxy_outbounds]-}
+		dk=${M[xray/dokodemo_inbounds]-}
 		is_uint "$pin" && ((pin > 0)) && [[ "${pout:-0}" == "0" ]] && sig kharej 2 "xray terminates proxy inbounds and exits via freedom"
 		is_uint "$pout" && ((pout > 0)) && sig iran 3 "xray chains to $pout remote proxy outbound(s) (relay pattern)"
 		is_uint "$dk" && ((dk > 0)) && sig iran 2 "xray has $dk dokodemo-door/tunnel forwarding inbound(s)"
 	fi
 
 	# Kernel-level forwarding (read-only rule listing)
-	local dnat=0 rules=""
-	if have nft; then
-		rules=$(run_to 10 nft list ruleset 2>/dev/null || true)
-		dnat=$(grep -cE '\bdnat\b' <<<"$rules" || true)
-	elif [[ -s /proc/net/ip_tables_names ]] && have iptables-save; then
-		rules=$(run_to 10 iptables-save -t nat 2>/dev/null || true)
-		dnat=$(grep -c -- '-j DNAT' <<<"$rules" || true)
-	fi
-	dnat=${dnat:-0}
+	local dnat
+	_pre_read dnat || REPLY=$(_dnat_rules)
+	dnat=${REPLY%%$'\n'*}
+	[[ "$dnat" != '!cut' ]] || _cut nft
+	is_uint "$dnat" || dnat=0
 	m_set role/dnat_rules "$dnat"
 	((dnat > 0)) && sig iran 3 "$dnat DNAT/port-forward rule(s) in netfilter"
 	local fwd
-	fwd=$(sysctl_get net.ipv4.ip_forward || echo 0)
+	r_sysctl net.ipv4.ip_forward 0
+	fwd=$REPLY
 	m_set role/ip_forward "$fwd"
 	[[ "$fwd" == 1 ]] && sig iran 1 "net.ipv4.ip_forward=1"
 
@@ -1155,19 +1416,32 @@ section_role() {
 section_kernel() {
 	rpt_section 3 "Kernel & Socket Baseline"
 	local cc avail_cc qdisc ssai twr fin mtup rmax wmax rmem wmem st
-	cc=$(sysctl_get net.ipv4.tcp_congestion_control || echo "?")
-	avail_cc=$(sysctl_get net.ipv4.tcp_available_congestion_control || echo "?")
-	qdisc=$(sysctl_get net.core.default_qdisc || echo "?")
-	ssai=$(sysctl_get net.ipv4.tcp_slow_start_after_idle || echo "?")
-	twr=$(sysctl_get net.ipv4.tcp_tw_reuse || echo "?")
-	fin=$(sysctl_get net.ipv4.tcp_fin_timeout || echo "?")
-	mtup=$(sysctl_get net.ipv4.tcp_mtu_probing || echo "?")
-	rmax=$(sysctl_get net.core.rmem_max || echo 0)
-	wmax=$(sysctl_get net.core.wmem_max || echo 0)
-	rmem=$(sysctl_get net.ipv4.tcp_rmem || echo "?")
-	wmem=$(sysctl_get net.ipv4.tcp_wmem || echo "?")
-	local bbr_avail=no
-	if [[ " $avail_cc " == *" bbr "* ]] || compgen -G "/lib/modules/$(uname -r)/kernel/net/ipv4/tcp_bbr.ko*" >/dev/null; then
+	r_sysctl net.ipv4.tcp_congestion_control "?"
+	cc=$REPLY
+	r_sysctl net.ipv4.tcp_available_congestion_control "?"
+	avail_cc=$REPLY
+	r_sysctl net.core.default_qdisc "?"
+	qdisc=$REPLY
+	r_sysctl net.ipv4.tcp_slow_start_after_idle "?"
+	ssai=$REPLY
+	r_sysctl net.ipv4.tcp_tw_reuse "?"
+	twr=$REPLY
+	r_sysctl net.ipv4.tcp_fin_timeout "?"
+	fin=$REPLY
+	r_sysctl net.ipv4.tcp_mtu_probing "?"
+	mtup=$REPLY
+	r_sysctl net.core.rmem_max 0
+	rmax=$REPLY
+	r_sysctl net.core.wmem_max 0
+	wmax=$REPLY
+	r_sysctl net.ipv4.tcp_rmem "?"
+	rmem=$REPLY
+	r_sysctl net.ipv4.tcp_wmem "?"
+	wmem=$REPLY
+	local bbr_avail=no rel
+	r_line /proc/sys/kernel/osrelease
+	rel=$REPLY
+	if [[ " $avail_cc " == *" bbr "* ]] || compgen -G "/lib/modules/$rel/kernel/net/ipv4/tcp_bbr.ko*" >/dev/null; then
 		bbr_avail=yes
 	fi
 
@@ -1183,10 +1457,14 @@ section_kernel() {
 	m_set kernel/wmem_max "$wmax"
 	m_set kernel/tcp_rmem "$rmem"
 	m_set kernel/tcp_wmem "$wmem"
-	m_set kernel/somaxconn "$(sysctl_get net.core.somaxconn || echo '?')"
-	m_set kernel/tcp_max_syn_backlog "$(sysctl_get net.ipv4.tcp_max_syn_backlog || echo '?')"
-	m_set kernel/netdev_max_backlog "$(sysctl_get net.core.netdev_max_backlog || echo '?')"
-	m_set kernel/ip_local_port_range "$(sysctl_get net.ipv4.ip_local_port_range || echo '?')"
+	r_sysctl net.core.somaxconn '?'
+	m_set kernel/somaxconn "$REPLY"
+	r_sysctl net.ipv4.tcp_max_syn_backlog '?'
+	m_set kernel/tcp_max_syn_backlog "$REPLY"
+	r_sysctl net.core.netdev_max_backlog '?'
+	m_set kernel/netdev_max_backlog "$REPLY"
+	r_sysctl net.ipv4.ip_local_port_range '?'
+	m_set kernel/ip_local_port_range "$REPLY"
 
 	st=OK
 	if [[ "$cc" != bbr* ]]; then
@@ -1221,10 +1499,10 @@ section_kernel() {
 			"Enable PLPMTUD (1) to survive ICMP-filtered paths (PMTU black holes) - Phase 2" "2"
 	fi
 	rpt_kv "tcp_mtu_probing" "$mtup" "$st"
-	rpt_kv "rmem_max / wmem_max" "$(human_bytes "$rmax") / $(human_bytes "$wmax")"
+	! _text || rpt_kv "rmem_max / wmem_max" "$(human_bytes "$rmax") / $(human_bytes "$wmax")"
 	rpt_kv "tcp_rmem" "$rmem"
 	rpt_kv "tcp_wmem" "$wmem"
-	rpt_kv "somaxconn / syn_backlog" "$(m_get kernel/somaxconn) / $(m_get kernel/tcp_max_syn_backlog)"
+	rpt_kv "somaxconn / syn_backlog" "${M[kernel/somaxconn]-} / ${M[kernel/tcp_max_syn_backlog]-}"
 	m_set kernel/softnet_drop_window "$W_SOFTNET_DROP"
 	m_set kernel/softnet_squeeze_window "$W_SOFTNET_SQUEEZE"
 	st=OK
@@ -1233,7 +1511,7 @@ section_kernel() {
 		finding kernel 3 WARN "Per-CPU backlog dropped $W_SOFTNET_DROP packet(s) in ${W_ELAPSED}s" \
 			"netdev_max_backlog too small for the packet rate - Phase 2" "2"
 	fi
-	rpt_kv "netdev_max_backlog" "$(m_get kernel/netdev_max_backlog)  (window: backlog drops $W_SOFTNET_DROP, budget squeezes $W_SOFTNET_SQUEEZE)" "$st"
+	rpt_kv "netdev_max_backlog" "${M[kernel/netdev_max_backlog]-}  (window: backlog drops $W_SOFTNET_DROP, budget squeezes $W_SOFTNET_SQUEEZE)" "$st"
 
 	section_rtt_bdp "$rmem"
 	section_conntrack
@@ -1243,44 +1521,41 @@ section_kernel() {
 
 # RTT distribution of live sockets -> evidence for buffer sizing (BDP).
 section_rtt_bdp() {
-	local rmem=$1 stats p50 p90 n rmem_max_v
-	have ss || return 0
-	# a sample of 5000 sockets, taken by awk reading to the end: `head` would
-	# close the pipe early and SIGPIPE ss/grep on a busy relay (pipefail)
-	stats=$(run_to 15 ss -tniH state established 2>/dev/null | grep -oE '\brtt:[0-9.]+' | cut -d: -f2 | awk 'NR <= 5000' | sort -n |
-		awk '{ a[NR] = $1 } END { if (NR == 0) { print "0 0 0"; exit }
-			i50 = int(NR * 0.5); if (i50 < 1) i50 = 1
-			i90 = int(NR * 0.9); if (i90 < 1) i90 = 1
-			print NR, a[i50], a[i90] }' || echo "0 0 0")
-	read -r n p50 p90 <<<"$stats"
+	local rmem=$1 p50 p90 n rmem_max_v
+	ss_scan_load || return 0
+	read -r n p50 p90 <<<"$SS_RTT"
 	m_set kernel/rtt_samples "${n:-0}"
 	[[ "${n:-0}" != 0 ]] || return 0
 	m_set kernel/rtt_p50_ms "$p50"
 	m_set kernel/rtt_p90_ms "$p90"
 	# BDP at 100 Mbit/s for the p90 RTT: bytes = 12.5e6 B/s * rtt(s)
 	local bdp100
-	bdp100=$(fcalc 0 12500 "*" "$p90")
+	r_calc 0 12500 "*" "$p90"
+	bdp100=$REPLY
 	m_set kernel/bdp_100mbit_p90_bytes "$bdp100"
-	rmem_max_v=$(awk '{print $3}' <<<"$rmem")
+	read -r _ _ rmem_max_v _ <<<"$rmem"
 	local st=OK
 	if is_uint "$rmem_max_v" && fcmp "$rmem_max_v" "<" "$bdp100"; then
 		st=WARN
 		finding kernel 2 WARN "tcp_rmem max $(human_bytes "$rmem_max_v") < BDP $(human_bytes "$bdp100") (100 Mbit/s @ p90 RTT ${p90}ms)" \
 			"Single flows are window-limited on long paths; size buffers from measured RTT - Phase 2" "2"
 	fi
-	rpt_kv "Socket RTT (n=$n)" "p50 ${p50} ms, p90 ${p90} ms  $QZ_ARROW BDP@100Mbit $(human_bytes "$bdp100")" "$st"
+	! _text || rpt_kv "Socket RTT (n=$n)" "p50 ${p50} ms, p90 ${p90} ms  $QZ_ARROW BDP@100Mbit $(human_bytes "$bdp100")" "$st"
 }
 
 section_conntrack() {
 	local cnt mx pct st=OK
-	cnt=$(read_first_line /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null || true)
-	mx=$(read_first_line /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null || true)
+	r_line /proc/sys/net/netfilter/nf_conntrack_count
+	cnt=$REPLY
+	r_line /proc/sys/net/netfilter/nf_conntrack_max
+	mx=$REPLY
 	if [[ -z "$cnt" || -z "$mx" ]]; then
 		m_set kernel/conntrack "not-loaded"
 		rpt_kv "nf_conntrack" "module not loaded (no stateful NAT/firewall)" INFO
 		return 0
 	fi
-	pct=$(fpct "$cnt" "$mx")
+	r_pct "$cnt" "$mx"
+	pct=$REPLY
 	m_set kernel/conntrack_count "$cnt"
 	m_set kernel/conntrack_max "$mx"
 	m_set kernel/conntrack_pct "$pct"
@@ -1327,7 +1602,11 @@ section_conntrack() {
 section_sockets() {
 	local estab="?" closed="?" orphan="?" tw="?" line st=OK
 	if have ss; then
-		line=$(ss -s 2>/dev/null | grep -E '^TCP:' | head -n1 || true)
+		_pre_read ss_totals || REPLY=$(run_to 5 ss -s 2>/dev/null || true)
+		[[ "$REPLY" != *'!cut'* ]] || _cut totals
+		line=$'\n'$REPLY
+		line=${line#*$'\n'TCP:}
+		line=${line%%$'\n'*}
 		[[ "$line" =~ estab[[:space:]]+([0-9]+) ]] && estab=${BASH_REMATCH[1]}
 		[[ "$line" =~ closed[[:space:]]+([0-9]+) ]] && closed=${BASH_REMATCH[1]}
 		[[ "$line" =~ orphaned[[:space:]]+([0-9]+) ]] && orphan=${BASH_REMATCH[1]}
@@ -1335,7 +1614,7 @@ section_sockets() {
 	fi
 	# sockstat: authoritative orphan/tw counts + TCP memory in pages
 	local sk_inuse=0 sk_orphan=0 sk_tw=0 sk_mem=0
-	line=$(grep -E '^TCP:' /proc/net/sockstat 2>/dev/null || true)
+	while IFS= read -r line; do [[ "$line" == TCP:* ]] && break; done 2>/dev/null </proc/net/sockstat || line=""
 	[[ "$line" =~ inuse[[:space:]]+([0-9]+) ]] && sk_inuse=${BASH_REMATCH[1]}
 	[[ "$line" =~ orphan[[:space:]]+([0-9]+) ]] && sk_orphan=${BASH_REMATCH[1]}
 	[[ "$line" =~ tw[[:space:]]+([0-9]+) ]] && sk_tw=${BASH_REMATCH[1]}
@@ -1351,10 +1630,13 @@ section_sockets() {
 	rpt_kv "ss -s (TCP)" "ESTAB $estab, TIME_WAIT $tw, ORPHANED $orphan, closed $closed"
 
 	local twmax omax tcpmem pressure
-	twmax=$(sysctl_get net.ipv4.tcp_max_tw_buckets || echo 0)
-	omax=$(sysctl_get net.ipv4.tcp_max_orphans || echo 0)
-	tcpmem=$(sysctl_get net.ipv4.tcp_mem || echo "0 0 0")
-	pressure=$(awk '{print $2}' <<<"$tcpmem")
+	r_sysctl net.ipv4.tcp_max_tw_buckets 0
+	twmax=$REPLY
+	r_sysctl net.ipv4.tcp_max_orphans 0
+	omax=$REPLY
+	r_sysctl net.ipv4.tcp_mem "0 0 0"
+	tcpmem=$REPLY
+	read -r _ pressure _ <<<"$tcpmem"
 	if is_uint "$tw" && is_uint "$twmax" && ((twmax > 0)) && ((tw * 100 / twmax > 80)); then
 		st=WARN
 		finding kernel 2 WARN "TIME_WAIT $tw is >80% of tcp_max_tw_buckets ($twmax)" "Short-lived connection churn: tune tw buckets/port range - Phase 2" "2"
@@ -1383,10 +1665,14 @@ section_sockets() {
 
 	# Accept-queue overflows & retransmissions (window = now, boot = history)
 	local ovf_boot rt_boot out_boot rt_boot_pct
-	ovf_boot=$(mx_snmp_get /proc/net/netstat TcpExt ListenOverflows)
-	rt_boot=$(mx_snmp_get /proc/net/snmp Tcp RetransSegs)
-	out_boot=$(mx_snmp_get /proc/net/snmp Tcp OutSegs)
-	rt_boot_pct=$(fpct "$rt_boot" "$out_boot")
+	r_snmp /proc/net/netstat TcpExt ListenOverflows
+	ovf_boot=$REPLY
+	r_snmp /proc/net/snmp Tcp RetransSegs
+	rt_boot=$REPLY
+	r_snmp /proc/net/snmp Tcp OutSegs
+	out_boot=$REPLY
+	r_pct "$rt_boot" "$out_boot"
+	rt_boot_pct=$REPLY
 	m_set sockets/listen_overflows_boot "$ovf_boot"
 	m_set sockets/listen_overflows_window "$W_LISTEN_OVF"
 	m_set sockets/retrans_pct_boot "$rt_boot_pct"
@@ -1416,10 +1702,11 @@ section_sockets() {
 
 section_fds() {
 	local fnr alloc fmax nropen sh_ulimit st=OK
-	fnr=$(sysctl_get fs.file-nr || echo "0 0 0")
-	alloc=$(awk '{print $1}' <<<"$fnr")
-	fmax=$(awk '{print $3}' <<<"$fnr")
-	nropen=$(sysctl_get fs.nr_open || echo "?")
+	r_sysctl fs.file-nr "0 0 0"
+	fnr=$REPLY
+	read -r alloc _ fmax _ <<<"$fnr"
+	r_sysctl fs.nr_open "?"
+	nropen=$REPLY
 	sh_ulimit=$(ulimit -n)
 	m_set fds/allocated "$alloc"
 	m_set fds/file_max "$fmax"
@@ -1470,21 +1757,26 @@ section_nic() {
 	local -A qd=()
 	local line name q
 	if have ip; then
-		DEFAULT_NIC=$(ip -o route show default 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}' || true)
+		_pre_read route || REPLY=$(ip -o route show default 2>/dev/null || true)
+		DEFAULT_NIC=""
+		[[ "$REPLY" =~ [[:space:]]dev[[:space:]]+([^[:space:]]+) ]] && DEFAULT_NIC=${BASH_REMATCH[1]}
 		[[ -n "$DEFAULT_NIC" ]] || DEFAULT_NIC=$(ip -o -6 route show default 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}' || true)
+		_pre_read links || REPLY=$(ip -o link show 2>/dev/null || true)
+		local links=$REPLY
 		while IFS= read -r line; do
 			[[ "$line" =~ ^[0-9]+:\ ([^:@ ]+)[@:] ]] || continue
 			name=${BASH_REMATCH[1]}
 			q="-"
 			[[ "$line" =~ qdisc\ ([^ ]+) ]] && q=${BASH_REMATCH[1]}
 			qd[$name]=$q
-		done < <(ip -o link show 2>/dev/null || true)
+		done <<<"$links"
 	else
 		DEFAULT_NIC=$(awk '$2 == "00000000" {print $1; exit}' /proc/net/route 2>/dev/null || true)
 	fi
 	m_set nic/default "${DEFAULT_NIC:-none}"
 	if iface_exists "$DEFAULT_NIC"; then
-		DEFAULT_MTU=$(read_first_line "/sys/class/net/$DEFAULT_NIC/mtu" || echo 1500)
+		r_line "/sys/class/net/$DEFAULT_NIC/mtu" 1500
+		DEFAULT_MTU=$REPLY
 	fi
 
 	# Select interfaces: default NIC + every tunnel-ish interface.
@@ -1494,7 +1786,8 @@ section_nic() {
 	for i in /sys/class/net/*; do
 		i=${i##*/}
 		[[ "$i" == "lo" || "$i" == "$DEFAULT_NIC" ]] && continue
-		kind=$(iface_kind "$i")
+		r_kind "$i"
+		kind=$REPLY
 		case "$kind" in
 		tun | gre | ipip | sit | ip6gre | ip6tnl | none) sel+=("$i") ;;
 		*) [[ "$i" =~ (backhaul|bh|tun|gre|rtun|wg|ipx) ]] && sel+=("$i") ;;
@@ -1509,15 +1802,23 @@ section_nic() {
 	local mtu qlen state rxd txd rxe txe rxdt txdt rxp txp st
 	for i in "${sel[@]}"; do
 		iface_exists "$i" || continue
-		kind=$(iface_kind "$i")
+		r_kind "$i"
+		kind=$REPLY
 		[[ "$i" != "$DEFAULT_NIC" ]] && TUN_IFACES+=("$i")
-		mtu=$(read_first_line "/sys/class/net/$i/mtu" || echo "?")
-		qlen=$(read_first_line "/sys/class/net/$i/tx_queue_len" || echo "?")
-		state=$(read_first_line "/sys/class/net/$i/operstate" || echo "?")
-		rxdt=$(read_first_line "/sys/class/net/$i/statistics/rx_dropped" || echo 0)
-		txdt=$(read_first_line "/sys/class/net/$i/statistics/tx_dropped" || echo 0)
-		rxp=$(read_first_line "/sys/class/net/$i/statistics/rx_packets" || echo 0)
-		txp=$(read_first_line "/sys/class/net/$i/statistics/tx_packets" || echo 0)
+		r_line "/sys/class/net/$i/mtu" "?"
+		mtu=$REPLY
+		r_line "/sys/class/net/$i/tx_queue_len" "?"
+		qlen=$REPLY
+		r_line "/sys/class/net/$i/operstate" "?"
+		state=$REPLY
+		r_line "/sys/class/net/$i/statistics/rx_dropped" 0
+		rxdt=$REPLY
+		r_line "/sys/class/net/$i/statistics/tx_dropped" 0
+		txdt=$REPLY
+		r_line "/sys/class/net/$i/statistics/rx_packets" 0
+		rxp=$REPLY
+		r_line "/sys/class/net/$i/statistics/tx_packets" 0
+		txp=$REPLY
 		rxd=${W_RX_DROP[$i]:-0} txd=${W_TX_DROP[$i]:-0}
 		rxe=${W_RX_ERR[$i]:-0} txe=${W_TX_ERR[$i]:-0}
 		local k="nic/if/$i"
@@ -1536,8 +1837,10 @@ section_nic() {
 		m_set "$k/tx_drop_total" "$txdt"
 		m_set "$k/rx_err_window" "$rxe"
 		m_set "$k/tx_err_window" "$txe"
-		m_set "$k/rx_err_total" "$(read_first_line "/sys/class/net/$i/statistics/rx_errors" || echo 0)"
-		m_set "$k/tx_err_total" "$(read_first_line "/sys/class/net/$i/statistics/tx_errors" || echo 0)"
+		r_line "/sys/class/net/$i/statistics/rx_errors" 0
+		m_set "$k/rx_err_total" "$REPLY"
+		r_line "/sys/class/net/$i/statistics/tx_errors" 0
+		m_set "$k/tx_err_total" "$REPLY"
 		if _text; then
 			printf '  %-14s %-7s %6s %6s %-10s %-5s %11s %11s %8s %8s\n' "$i" "$kind" "$mtu" "$qlen" \
 				"${qd[$i]:-?}" "$state" "$(human_rate "${W_RX_BPS[$i]:-0}")" "$(human_rate "${W_TX_BPS[$i]:-0}")" \
@@ -1547,9 +1850,11 @@ section_nic() {
 		# Drops in the window relative to packets in the window.
 		local wp wd=$((rxd + txd)) dpct
 		# packets attempted in the window = delivered + dropped
-		wp=$(fcalc 0 "$((${W_RX_PPS[$i]:-0} + ${W_TX_PPS[$i]:-0}))" "*" "$W_ELAPSED")
+		r_calc 0 "$((${W_RX_PPS[$i]:-0} + ${W_TX_PPS[$i]:-0}))" "*" "$W_ELAPSED"
+		wp=$REPLY
 		if ((wd > 0)); then
-			dpct=$(fpct "$wd" "$((wp + wd))")
+			r_pct "$wd" "$((wp + wd))"
+			dpct=$REPLY
 			if [[ "$kind" == tun ]] && ((txd > 0)); then
 				# TUN TX = kernel -> tunnel process: its queue overflowed.
 				finding tunnels 3 WARN "$i TUN queue overflow: $txd packet(s) dropped in ${W_ELAPSED}s (${dpct}%)" \
@@ -1590,10 +1895,15 @@ section_nic_driver() {
 	rpt_sub "Default NIC: $nic"
 	drv=$(readlink "/sys/class/net/$nic/device/driver" 2>/dev/null || true)
 	drv=${drv##*/}
-	rxq=$(find "/sys/class/net/$nic/queues" -maxdepth 1 -name 'rx-*' 2>/dev/null | wc -l)
-	txq=$(find "/sys/class/net/$nic/queues" -maxdepth 1 -name 'tx-*' 2>/dev/null | wc -l)
-	rps=$(read_first_line "/sys/class/net/$nic/queues/rx-0/rps_cpus" 2>/dev/null || echo "?")
-	speed=$(read_first_line "/sys/class/net/$nic/speed" 2>/dev/null || echo "?")
+	local -a qs
+	qs=("/sys/class/net/$nic/queues"/rx-*)
+	[[ ! -e "${qs[0]}" ]] || rxq=${#qs[@]}
+	qs=("/sys/class/net/$nic/queues"/tx-*)
+	[[ ! -e "${qs[0]}" ]] || txq=${#qs[@]}
+	r_line "/sys/class/net/$nic/queues/rx-0/rps_cpus" "?"
+	rps=$REPLY
+	r_line "/sys/class/net/$nic/speed" "?"
+	speed=$REPLY
 	if [[ "$speed" =~ ^[0-9]+$ ]]; then speed="$speed Mbit/s"; else speed="not reported (virtual NIC)"; fi
 	m_set nic/driver "${drv:-unknown}"
 	m_set nic/rx_queues "$rxq"
@@ -1601,7 +1911,7 @@ section_nic_driver() {
 	m_set nic/rps_cpus_rx0 "$rps"
 	m_set nic/speed_mbit "$speed"
 	st=OK
-	if [[ "$drv" == e1000* && "$(m_get system/virtualization)" == vmware ]]; then
+	if [[ "$drv" == e1000* && "${M[system/virtualization]-}" == vmware ]]; then
 		st=WARN
 		finding tunnels 2 WARN "Emulated $drv NIC on VMware" "Ask provider for vmxnet3 (paravirtual, multiqueue)" "provider"
 	fi
@@ -1615,10 +1925,17 @@ section_nic_driver() {
 
 	if have ethtool; then
 		local ring cur_rx="" max_rx="" offl
-		ring=$(run_to 5 ethtool -g "$nic" 2>/dev/null || true)
+		_eth -g "$nic"
+		ring=$REPLY
 		if [[ -n "$ring" ]]; then
-			max_rx=$(awk '/^Pre-set maximums/ {s = 1} /^Current hardware/ {s = 2} /^RX:/ { if (s == 1) m = $2; if (s == 2) c = $2 } END { print m }' <<<"$ring")
-			cur_rx=$(awk '/^Pre-set maximums/ {s = 1} /^Current hardware/ {s = 2} /^RX:/ { if (s == 1) m = $2; if (s == 2) c = $2 } END { print c }' <<<"$ring")
+			local s=0 k v
+			while read -r k v _; do
+				case "$k" in
+				Pre-set) s=1 ;;
+				Current) s=2 ;;
+				RX:) if ((s == 1)); then max_rx=$v; elif ((s == 2)); then cur_rx=$v; fi ;;
+				esac
+			done <<<"$ring"
 			m_set nic/ring_rx_current "${cur_rx:-?}"
 			m_set nic/ring_rx_max "${max_rx:-?}"
 			st=OK
@@ -1637,15 +1954,16 @@ section_nic_driver() {
 			((${r_oob:-0} + ${r_af:-0} + ${r_full:-0} > 0)) && st=INFO
 			rpt_kv "vmxnet3 since boot" "no RX buffer ${r_oob:-0}, RX allocation failed ${r_af:-0}, TX ring full ${r_full:-0} (opt-in: qzop --nic-ring --dry-run)" "$st"
 		fi
-		offl=$(run_to 5 ethtool -k "$nic" 2>/dev/null |
-			awk -F': ' '/^(generic-receive-offload|generic-segmentation-offload|tcp-segmentation-offload|rx-checksumming|tx-checksumming):/ {
+		_eth -k "$nic"
+		offl=$(awk -F': ' '/^(generic-receive-offload|generic-segmentation-offload|tcp-segmentation-offload|rx-checksumming|tx-checksumming):/ {
 				split($2, a, " "); n = $1
 				sub("generic-receive-offload", "gro", n); sub("generic-segmentation-offload", "gso", n)
 				sub("tcp-segmentation-offload", "tso", n); sub("rx-checksumming", "rxcsum", n); sub("tx-checksumming", "txcsum", n)
-				printf "%s=%s ", n, a[1] }' || true)
+				printf "%s=%s ", n, a[1] }' <<<"$REPLY" || true)
 		if [[ -n "$offl" ]]; then
-			m_set nic/offloads "$(trim "$offl")"
-			rpt_kv "Offloads" "$(trim "$offl")"
+			r_trim "$offl"
+			m_set nic/offloads "$REPLY"
+			! _text || rpt_kv "Offloads" "$(trim "$offl")"
 		fi
 	else
 		rpt_kv "ethtool" "not installed (ring/offload checks skipped)" SKIP
@@ -1703,7 +2021,7 @@ section_pmtu() {
 		res=$(pmtu_probe "$t")
 		m_set "nic/pmtu/$t" "$res"
 		if [[ "$res" == unknown ]]; then
-			rpt_kv "PMTU $QZ_ARROW $t" "unknown$(have ping || echo ' (ping not installed)')" SKIP
+			! _text || rpt_kv "PMTU $QZ_ARROW $t" "unknown$(have ping || echo ' (ping not installed)')" SKIP
 		elif [[ "$res" == blocked ]]; then
 			rpt_kv "PMTU $QZ_ARROW $t" "ICMP filtered (cannot measure; PLPMTUD advised)" INFO
 		elif is_uint "$res" && ((res < DEFAULT_MTU)); then
@@ -1790,40 +2108,47 @@ dns_bench() {
 
 section_dns() {
 	rpt_section 5 "DNS Baseline"
-	local rc=/etc/resolv.conf target="" ns="" opts="" line st
+	local rc=/etc/resolv.conf target="" ns="" opts="" line st s
 	[[ -L "$rc" ]] && target=$(readlink "$rc" 2>/dev/null || true)
 	local -a servers=()
 	while IFS= read -r line; do
 		case "$line" in
-		nameserver*) servers+=("$(awk '{print $2}' <<<"$line")") ;;
+		nameserver*)
+			read -r _ s _ <<<"$line"
+			servers+=("$s")
+			;;
 		options*) opts+="${line#options} " ;;
 		esac
 	done 2>/dev/null <"$rc" || true
 	ns="${servers[*]:-none}"
 	m_set dns/resolv_conf_symlink "${target:-no}"
 	m_set dns/nameservers "$ns"
-	m_set dns/options "$(trim "$opts")"
+	r_trim "$opts"
+	m_set dns/options "$REPLY"
 	if [[ -n "$target" ]]; then
 		rpt_kv "/etc/resolv.conf" "symlink $QZ_ARROW $target"
 	else
 		rpt_kv "/etc/resolv.conf" "regular file"
 	fi
-	rpt_kv "nameservers" "$ns" "$( ((${#servers[@]})) && echo OK || echo CRIT)"
+	! _text || rpt_kv "nameservers" "$ns" "$( ((${#servers[@]})) && echo OK || echo CRIT)"
 	[[ -n "$(trim "$opts")" ]] && rpt_kv "options" "$(trim "$opts")"
 
 	# Port 53 listener
 	local listener="none" users=""
 	if have ss; then
-		users=$(ss -H -lntup 'sport = :53' 2>/dev/null | ss_proc_names || true)
+		ss_scan_load || true
+		users=$SS_P53
 		[[ -n "$users" ]] && listener=$users
-		if [[ -z "$users" ]] && ss -H -lnu 'sport = :53' 2>/dev/null | grep -q .; then listener="unknown process"; fi
+		[[ -z "$users" ]] && ((SS_P53_ANON)) && listener="unknown process"
 	fi
 	m_set dns/port53_listener "$listener"
 	rpt_kv "Port 53 listener" "$listener"
 	if has_systemd; then
-		m_set dns/systemd_resolved "$(run_to 5 systemctl is-active systemd-resolved 2>/dev/null || true)"
-		m_set dns/dnsmasq "$(run_to 5 systemctl is-active dnsmasq 2>/dev/null || true)"
-		rpt_kv "systemd-resolved / dnsmasq" "$(m_get dns/systemd_resolved) / $(m_get dns/dnsmasq)"
+		_pre_read resolvers || REPLY=$(run_to 5 systemctl is-active systemd-resolved dnsmasq 2>/dev/null || true)
+		m_set dns/systemd_resolved "${REPLY%%$'\n'*}"
+		REPLY=${REPLY#*$'\n'}
+		m_set dns/dnsmasq "${REPLY%%$'\n'*}"
+		rpt_kv "systemd-resolved / dnsmasq" "${M[dns/systemd_resolved]-} / ${M[dns/dnsmasq]-}"
 	fi
 
 	if ((AUDIT_QUICK)); then
@@ -1835,7 +2160,7 @@ section_dns() {
 		return 0
 	fi
 	rpt_sub "Resolver latency ($QZOP_DNS_TEST_DOMAIN, 3 queries, median/min ms)"
-	local sys=${servers[0]:-} s med mn fails best_pub="" best_ms=99999
+	local sys=${servers[0]:-} med mn fails best_pub="" best_ms=99999
 	local -a probe=()
 	[[ -n "$sys" ]] && probe+=("$sys")
 	for s in 1.1.1.1 1.0.0.1 8.8.8.8 9.9.9.9; do [[ "$s" != "$sys" ]] && probe+=("$s"); done
@@ -1879,7 +2204,7 @@ section_dns() {
 	if [[ "$sys_med" != fail && -n "$best_pub" ]] && ((sys_med - best_ms > 50 && sys_med > 2 * best_ms)); then
 		finding dns 2 INFO "$best_pub answers in ${best_ms} ms vs system ${sys_med} ms" "Use measured-fastest upstreams - Phase 3" "3"
 	fi
-	if [[ "$listener" == none && "$(m_get xui/installed)" == yes ]]; then
+	if [[ "$listener" == none && "${M[xui/installed]-}" == yes ]]; then
 		case "$sys" in
 		127.* | ::1) : ;;
 		*) finding dns 2 WARN "No local DNS cache on an xray host" "xray resolves per connection: local dnsmasq cache - Phase 3" "3" ;;
@@ -1894,72 +2219,74 @@ section_dns() {
 section_xui() {
 	rpt_section 6 "3x-ui / xray & Backhaul Deep Scan"
 	rpt_sub "3x-ui (Sanaei) / xray"
-	if [[ "$(m_get xui/installed)" != yes ]]; then
+	if [[ "${M[xui/installed]-}" != yes ]]; then
 		rpt_kv "3x-ui" "not installed" INFO
 		return 0
 	fi
 	local act st=OK
-	act=$(m_get xui/service_active)
+	act=${M[xui/service_active]-}
 	if [[ "$act" == unknown* ]]; then
 		st=INFO
 	elif [[ "$act" != active && "$act" != running ]]; then
 		st=CRIT
 		finding tunnels 6 CRIT "x-ui service is '$act'" "Check 'journalctl -u x-ui -n 100'" "audit"
 	fi
-	rpt_kv "x-ui service" "$act (enabled: $(m_get xui/service_enabled))" "$st"
-	rpt_kv "x-ui LimitNOFILE" "$(m_get xui/limit_nofile)" "$([[ "$(m_get xui/limit_nofile)" =~ ^[0-9]+$ ]] && (($(m_get xui/limit_nofile) < 65536)) && echo WARN)"
-	if [[ -n "$(m_get xui/db_path)" ]]; then
-		rpt_kv "x-ui.db" "$(m_get xui/db_path) ($(human_bytes "$(m_get xui/db_bytes)"))"
+	rpt_kv "x-ui service" "$act (enabled: ${M[xui/service_enabled]-})" "$st"
+	! _text || rpt_kv "x-ui LimitNOFILE" "${M[xui/limit_nofile]-}" "$([[ "${M[xui/limit_nofile]-}" =~ ^[0-9]+$ ]] && ((${M[xui/limit_nofile]-} < 65536)) && echo WARN)"
+	if [[ -n "${M[xui/db_path]-}" ]]; then
+		! _text || rpt_kv "x-ui.db" "${M[xui/db_path]-} ($(human_bytes "${M[xui/db_bytes]-}"))"
 		local dbi
-		dbi=$(m_get xui/db_inbounds)
-		[[ -n "$dbi" ]] && rpt_kv "DB inbounds / clients" "$dbi total, $(m_get xui/db_inbounds_enabled) enabled / $(m_get xui/db_clients) client rows"
+		dbi=${M[xui/db_inbounds]-}
+		[[ -n "$dbi" ]] && rpt_kv "DB inbounds / clients" "$dbi total, ${M[xui/db_inbounds_enabled]-} enabled / ${M[xui/db_clients]-} client rows"
 	fi
 
 	local pid c rss io estab
 	if ((${#XRAY_PIDS[@]} == 0)); then
 		[[ "$act" == active ]] && finding tunnels 6 CRIT "x-ui is active but no xray process runs" "xray crashed or failed to start: check panel logs" "audit"
-		rpt_kv "xray process" "not running" "$([[ "$act" == active ]] && echo CRIT || echo WARN)"
+		! _text || rpt_kv "xray process" "not running" "$([[ "$act" == active ]] && echo CRIT || echo WARN)"
 	fi
 	for pid in "${XRAY_PIDS[@]}"; do
 		c=${W_PID_CPU[$pid]:-0}
-		rss=$(mx_pid_rss_kb "$pid")
+		r_rss "$pid"
+		rss=$REPLY
 		io=${W_PID_IO_BPS[$pid]:-0}
-		estab=$(pid_estab "$pid")
+		r_estab "$pid"
+		estab=$REPLY
 		m_set "xray/proc/$pid/cpu_pct" "$c"
 		m_set "xray/proc/$pid/rss_kb" "$rss"
 		m_set "xray/proc/$pid/io_bps" "$io"
 		m_set "xray/proc/$pid/estab" "$estab"
-		rpt_kv "xray pid $pid" "CPU ${c}%  RSS $(human_bytes $((rss * 1024)))  I/O $(human_rate "$io")  ESTAB $estab"
+		! _text || rpt_kv "xray pid $pid" "CPU ${c}%  RSS $(human_bytes $((rss * 1024)))  I/O $(human_rate "$io")  ESTAB $estab"
 	done
 
-	rpt_kv "Config" "$(m_get xui/config_path)"
+	rpt_kv "Config" "${M[xui/config_path]-}"
 	[[ -n "$XRAY_CONFIG" ]] || return 0
 	local dns fs ll acc
-	dns=$(m_get xray/dns)
-	fs=$(m_get xray/freedom_strategy)
-	ll=$(m_get xray/loglevel)
-	acc=$(m_get xray/access_log)
+	dns=${M[xray/dns]-}
+	fs=${M[xray/freedom_strategy]-}
+	ll=${M[xray/loglevel]-}
+	acc=${M[xray/access_log]-}
 	# how xray resolves: freedom AsIs + no dns block = the OS resolver, which
 	# is the right setup once that is the local dnsmasq cache
 	local first cin=0 jj js jd srv
-	first=$(m_get dns/nameservers)
+	first=${M[dns/nameservers]-}
 	first=${first%% *}
-	[[ "$first" == 127.0.0.1 && ("$(m_get dns/port53_listener)" == *dnsmasq* || "$(m_get dns/dnsmasq)" == active) ]] && cin=1
+	[[ "$first" == 127.0.0.1 && ("${M[dns/port53_listener]-}" == *dnsmasq* || "${M[dns/dnsmasq]-}" == active) ]] && cin=1
 	srv=none
-	[[ "$dns" == yes ]] && srv=$(m_get xray/dns_servers)
+	[[ "$dns" == yes ]] && srv=${M[xray/dns_servers]-}
 	jj=$(qz_xray_dns_judge "${srv:-none}" "${fs:-AsIs}" "$cin")
 	IFS=$'\t' read -r js jd <<<"$jj"
 	m_set xray/resolver "$js"
-	rpt_kv "xray dns block" "${dns:-?}${dns:+ $(m_get xray/dns_servers)}" "$([[ "$srv" == none ]] && echo OK || echo "$js")"
+	! _text || rpt_kv "xray dns block" "${dns:-?}${dns:+ ${M[xray/dns_servers]-}}" "$([[ "$srv" == none ]] && echo OK || echo "$js")"
 	rpt_kv "freedom domainStrategy" "${fs:-?} ($jd)" "$js"
 	if [[ "$js" == WARN ]]; then
 		finding dns 3 WARN "xray resolves with its own DNS client (dns block ${srv:-none}, freedom ${fs:-AsIs})" \
 			"Remove the dns block / set freedom AsIs so xray dials through /etc/resolv.conf -> local dnsmasq cache - Phase 3" "3"
 	fi
-	rpt_kv "routing domainStrategy" "$(m_get xray/routing_strategy)"
-	rpt_kv "Inbounds" "$(m_get xray/inbounds) ($(m_get xray/inbound_protocols))"
-	rpt_kv "Outbounds" "$(m_get xray/outbound_protocols)"
-	rpt_kv "policy connIdle/handshake" "$(m_get xray/conn_idle)s / $(m_get xray/handshake)s"
+	rpt_kv "routing domainStrategy" "${M[xray/routing_strategy]-}"
+	rpt_kv "Inbounds" "${M[xray/inbounds]-} (${M[xray/inbound_protocols]-})"
+	rpt_kv "Outbounds" "${M[xray/outbound_protocols]-}"
+	rpt_kv "policy connIdle/handshake" "${M[xray/conn_idle]-}s / ${M[xray/handshake]-}s"
 	st=OK
 	if [[ "$ll" == debug || "$ll" == info ]]; then
 		st=WARN
@@ -1973,7 +2300,7 @@ section_xui() {
 		if ((asz > 524288000)); then
 			finding disk 2 WARN "xray access log is $(human_bytes "$asz")" "Rotate/disable access log - qzop --tune-disk" "4"
 		fi
-		rpt_kv "access log size" "$(human_bytes "$asz")"
+		! _text || rpt_kv "access log size" "$(human_bytes "$asz")"
 	fi
 	return 0
 }
@@ -2008,8 +2335,10 @@ section_backhaul() {
 		if [[ -n "$pid" && -d "/proc/$pid" ]]; then
 			cpu=${W_PID_CPU[$pid]:-0}
 			io=${W_PID_IO_BPS[$pid]:-0}
-			estab=$(pid_estab "$pid")
-			rss=$(mx_pid_rss_kb "$pid")
+			r_estab "$pid"
+			estab=$REPLY
+			r_rss "$pid"
+			rss=$REPLY
 		fi
 		rate=0
 		local txdrop=0 txbytes=0
@@ -2017,7 +2346,8 @@ section_backhaul() {
 			rate=$((rate + ${W_RX_BPS[$i]:-0} + ${W_TX_BPS[$i]:-0}))
 			# On a TUN, "TX" = kernel -> tunnel process. Drops with no bytes
 			# delivered mean the process stopped reading its queue.
-			[[ "$(iface_kind "$i")" == tun ]] && txdrop=$((txdrop + ${W_TX_DROP[$i]:-0})) && txbytes=$((txbytes + ${W_TX_BPS[$i]:-0}))
+			r_kind "$i"
+			[[ "$REPLY" == tun ]] && txdrop=$((txdrop + ${W_TX_DROP[$i]:-0})) && txbytes=$((txbytes + ${W_TX_BPS[$i]:-0}))
 		done
 
 		# --- Verdict -------------------------------------------------------
@@ -2030,7 +2360,8 @@ section_backhaul() {
 			finding tunnels 4 CRIT "Backhaul $id is restart-looping (NRestarts=$rst)" "Peer unreachable or bad config: each restart drops every user on it" "audit"
 		elif [[ "$act" == active || "$act" == running ]]; then
 			local io_i
-			io_i=$(fround "$io")
+			r_round "$io"
+			io_i=$REPLY
 			if ((txdrop > 0 && txbytes == 0)); then
 				verdict="STALLED" st=CRIT
 				finding tunnels 6 CRIT "Backhaul $id is STALLED: kernel queued traffic for ${ifs// /,} but the process read nothing ($txdrop drops in ${W_ELAPSED}s)" \
@@ -2057,7 +2388,7 @@ section_backhaul() {
 			st=CRIT
 			finding tunnels 3 CRIT "Backhaul $id config missing: $cfg" "Unit will fail on next restart" "audit"
 		}
-		if [[ -n "$cfg" && -z "${cfg_reported[$cfg]:-}" && "$(wc -w <<<"${cfg_users[$cfg]}")" -gt 1 ]]; then
+		if [[ -n "$cfg" && -z "${cfg_reported[$cfg]:-}" && "${cfg_users[$cfg]}" == *" "*" "* ]]; then
 			cfg_reported[$cfg]=1
 			finding tunnels 2 WARN "Config $cfg shared by:${cfg_users[$cfg]}" "Two tunnels on one config fight for the same ports/token" "audit"
 		fi
@@ -2100,8 +2431,8 @@ section_backhaul() {
 			rpt_kv "  mode / transport" "$mode / $tr${mtu:+, mtu $mtu}${dst:+, dst_ip $dst}"
 			[[ -n "${BH[$id/cfg/remote_addr]:-}" ]] && rpt_kv "  remote_addr" "${BH[$id/cfg/remote_addr]}"
 			[[ -n "${BH[$id/cfg/bind_addr]:-}" ]] && rpt_kv "  bind_addr" "${BH[$id/cfg/bind_addr]}${BH[$id/cfg/ports_count]:+, ${BH[$id/cfg/ports_count]} forwarded port rule(s)}"
-			rpt_kv "  live (${W_ELAPSED}s)" "CPU ${cpu}%, RSS $(human_bytes $((rss * 1024))), ESTAB $estab, proc I/O $(human_rate "$io")"
-			rpt_kv "  interfaces" "${ifs:-none}${ifs:+ $QZ_ARROW $(human_rate "$rate")}"
+			! _text || rpt_kv "  live (${W_ELAPSED}s)" "CPU ${cpu}%, RSS $(human_bytes $((rss * 1024))), ESTAB $estab, proc I/O $(human_rate "$io")"
+			! _text || rpt_kv "  interfaces" "${ifs:-none}${ifs:+ $QZ_ARROW $(human_rate "$rate")}"
 		fi
 	done
 	return 0
@@ -2208,6 +2539,26 @@ EOF
 # DNS/PMTU probes), results in M[] / FINDINGS[] / BH[] / TUN_IFACES.
 AUDIT_FULL=0        # 1 = the network probes AUDIT_QUICK / AUDIT_PMTU ask for, too
 AUDIT_ON_SECTION="" # called with the name of every section that is finished
+# The measurement window, with the discovery inside it: both take a while, and
+# neither needs the other. The tunnel processes are known by name before it
+# opens; one that only systemd knows (a wrapper) is measured from where it is found.
+audit_window() { # SECONDS
+	AUDIT_CUT="" ETH_TEXT=()
+	MX_WINDOW_WORK=_audit_discover
+	mx_window_sample "$1" "${XRAY_PIDS[@]}" "${KSOFT_PIDS[@]}" "${BH_PIDS[@]}"
+	MX_WINDOW_WORK=""
+}
+_audit_discover() {
+	local id
+	discover_start
+	late_start
+	discover_xui
+	discover_backhaul
+	for id in "${BH_IDS[@]}"; do
+		[[ -z "${BH[$id/pid]:-}" ]] || mx_window_add "${BH[$id/pid]}"
+	done
+	[[ -z "$MX_WINDOW_HOOK" ]] || "$MX_WINDOW_HOOK" found
+}
 audit_collect() {
 	local window=${1:-$AUDIT_WINDOW}
 	local saved_silent=$AUDIT_SILENT s
@@ -2220,19 +2571,15 @@ audit_collect() {
 	_qz_init_glyphs
 	detect_os
 	discover_processes
-	discover_xui
-	discover_backhaul
-	local -a sample_pids=("${XRAY_PIDS[@]}" "${KSOFT_PIDS[@]}")
-	local id
-	for id in "${BH_IDS[@]}"; do
-		[[ -n "${BH[$id/pid]:-}" ]] && sample_pids+=("${BH[$id/pid]}")
-	done
 	log_info "collecting live evidence (${window}s measurement window) ..."
-	mx_window_sample "$window" "${sample_pids[@]}"
-	for s in hardware role kernel nic pmtu dns xui backhaul score; do
+	audit_window "$window"
+	AUDIT_DISK_LATE=1
+	for s in hardware role kernel nic pmtu dns xui backhaul disk score; do
 		"section_$s"
 		[[ -z "$AUDIT_ON_SECTION" ]] || "$AUDIT_ON_SECTION" "$s"
 	done
+	AUDIT_DISK_LATE=0
+	_pre_drop
 	AUDIT_SILENT=$saved_silent
 	QZ_AUDIT_DONE=1
 	return 0
@@ -2289,16 +2636,8 @@ audit_main() {
 
 	detect_os
 	discover_processes
-	discover_xui
-	discover_backhaul
-
-	local -a sample_pids=("${XRAY_PIDS[@]}" "${KSOFT_PIDS[@]}")
-	local id
-	for id in "${BH_IDS[@]}"; do
-		[[ -n "${BH[$id/pid]:-}" ]] && sample_pids+=("${BH[$id/pid]}")
-	done
 	log_info "sampling live counters for ${AUDIT_WINDOW}s ..."
-	mx_window_sample "$AUDIT_WINDOW" "${sample_pids[@]}"
+	audit_window "$AUDIT_WINDOW"
 
 	if _text; then
 		local hn
@@ -2316,6 +2655,7 @@ audit_main() {
 	section_xui
 	section_backhaul
 	section_score
+	_pre_drop
 	QZ_AUDIT_DONE=1
 	printf '\n%sAudit complete. Nothing was modified. Machine-readable: qzop --audit --json%s\n' "$C_DIM" "$C_RESET"
 	return 0
@@ -2332,14 +2672,14 @@ bh_tally() {
 	local id v
 	BH_N_LIVE=0 BH_N_IDLE=0 BH_N_BURN=0 BH_N_DOWN=0 BH_N_LEFT=0 BH_N_OFF=0
 	for id in "${BH_IDS[@]}"; do
-		v=$(m_get "backhaul/$id/verdict")
+		v=${M[backhaul/$id/verdict]-}
 		if [[ "${BH[$id/enabled]:-}" =~ ^(disabled|masked) && -z "${BH[$id/pid]:-}" ]]; then
 			BH_N_OFF=$((BH_N_OFF + 1))
 			BH["$id/class"]=disabled
 			continue
 		fi
 		if [[ "$v" == CRASH-LOOP && "${BH[$id/active]:-}" == active && "${BH[$id/sub]:-}" == running ]]; then
-			v=$(m_get "backhaul/$id/iface_bps")
+			v=${M[backhaul/$id/iface_bps]-}
 			if is_uint "${v%%.*}" && ((${v%%.*} > 0)); then v=LIVE; else v=IDLE; fi
 		fi
 		case "$v" in
