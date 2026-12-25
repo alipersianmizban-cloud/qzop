@@ -97,7 +97,8 @@ yes_ "kernel: a queue about to become fq is" _kz_keep_differs "$KZ_F_SYSCTL" "$s
 C=$R$DZ_F_CONF
 mkdir -p "$(dirname "$C")"
 ROLE=kharej-exit
-m_get() { if [[ "$1" == role/detected ]]; then echo "$ROLE"; fi; }
+CONF=high
+m_get() { case "$1" in role/detected) echo "$ROLE" ;; role/confidence) echo "$CONF" ;; esac; }
 dns_conf() { printf '# Evidence: x; RAM tier -> cache-size 10000; %s\n' "$1" >"$C" && printf 'server=%s\n' "${@:2}" >>"$C"; }
 DZ_IRAN=0 DZ_PICKS=()
 no_ "dns: no file: measure" _dz_keep_saved
@@ -110,6 +111,17 @@ dns_conf "Iran network rules applied" 94.140.14.14
 DZ_IRAN=0 ROLE=unknown
 yes_ "dns: Iran relay with its tunnels down" _dz_keep_saved
 eq "dns: still in Iran" "$DZ_IRAN" 1
+ROLE=kharej-exit
+no_ "dns: but not on what is clearly an exit by now: measured again" _dz_keep_saved
+ROLE=iran-relay CONF=low DZ_ROLE=iran-relay
+no_ "dns: ip_forward=1 alone does not make a relay" _dz_role_iran
+dns_conf "role iran-relay" 1.1.1.1
+DZ_IRAN=0
+_dz_keep_saved
+eq "dns: no Iran rules from a low guess" "$DZ_IRAN" 0
+CONF=high
+_dz_keep_saved
+eq "dns: a relay with its tunnel" "$DZ_IRAN" 1
 dns_conf "role x" 1.1.1.1
 echo '# qzop-xui: managed UseIP AsIs' >>"$C"
 _dz_reset
@@ -215,6 +227,13 @@ for s in kernel dns tunnels disk guardian hosts; do
 	cv -- --yes
 	eq "$s: the next run repairs only that" "$RC $(find "$H" -type f | wc -l) $(grep -c converged < <(sed -n '/STEP /,/^$/p' "$T/out"))" "0 6 1"
 done
+# the first snapshot of a host is its baseline; later ones are not
+reset
+cv QZOP_TEST_FAIL_STEP=dns -- --yes
+cv -- --yes
+eq "baseline: the first run's snapshot" "$(bk_resolve baseline)/$(cut -d: -f1 <<<"$(bk_meta "$(bk_list_ids | tail -n1)" REASON)")" "$(snap_id)/converge"
+(qz_subshell_init; QZOP_ASSUME_YES=1 rollback_main baseline) >"$T/out" 2>&1 || bad=1
+eq "rollback baseline: also what the second run added" "${bad:-0} $(ls "$H")" "0 "
 # all of it goes back with the one snapshot
 reset
 echo before >"$H/other"

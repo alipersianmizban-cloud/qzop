@@ -655,15 +655,16 @@ bk_resolve() {
 		die "no snapshot matches '$spec'"
 		;;
 	baseline)
-		# the oldest surviving --apply baseline: the host before qzop changed
-		# it, with every module's files (an --audit --baseline may lack some)
+		# the oldest surviving --apply baseline, or that of the first --converge:
+		# the host before qzop changed it, with every module's files (an
+		# --audit --baseline may lack some)
 		for id in "${ids[@]}"; do
-			if [[ "$(bk_meta "$id" REASON 2>/dev/null || true)" == baseline:apply ]]; then
+			if [[ "$(bk_meta "$id" REASON 2>/dev/null || true)" == baseline:@(apply|converge) ]]; then
 				printf '%s\n' "$id"
 				return 0
 			fi
 		done
-		die "no baseline snapshot (qzop --apply records one)"
+		die "no baseline snapshot: qzop --apply records one, --converge on a host without snapshots (see qzop --list-backups for the others)"
 		;;
 	esac
 	for id in "${ids[@]}"; do
@@ -1398,7 +1399,7 @@ Usage: qzop --rollback [latest|undo|baseline|SNAPSHOT_ID|PREFIX] [--dry-run] [--
 
   latest        newest snapshot that is not a pre-rollback safety snapshot (default)
   undo          newest pre-rollback snapshot (reverts the last rollback)
-  baseline      oldest --apply baseline: everything qzop tuned, undone
+  baseline      oldest --apply / first --converge baseline: everything qzop tuned, undone
   --dry-run     show the plan only, change nothing
   --diff        with --dry-run: show unified diffs of text files
   --yes         do not ask for confirmation

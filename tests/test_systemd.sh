@@ -1324,9 +1324,7 @@ t_upgrade() {
 		mkdir -p "$T/$tag"
 		rgit archive "$tag" | tar -x -C "$T/$tag"
 		"$T/$tag/install.sh" --local "$T/$tag" --no-deps >"$T/out" 2>&1 || bad "$tag: install rc $?"
-		"$BIN" --tune-kernel --yes >"$T/out" 2>&1 || bad "$tag: kernel rc $?"
-		"$BIN" --tune-dns --yes >"$T/out" 2>&1 || bad "$tag: dns rc $?"
-		"$BIN" --tune-disk --yes --no-swap --no-apt-clean >"$T/out" 2>&1 || bad "$tag: disk rc $?"
+		"$BIN" --apply --yes --skip backhaul,guardian >"$T/out" 2>&1 || bad "$tag: apply rc $?"
 		if [[ "$tag" == v1.0.4 ]]; then
 			# net02: the tunnels' step was never run, no guardian either
 			nft delete table inet qzop_mss 2>/dev/null || true

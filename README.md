@@ -91,7 +91,8 @@ sudo qzop --converge               # do it (--yes: do not ask)
   nft or qdisc change.
 - **One snapshot, then step by step**: apply, live verify, check that sshd still
   listens where it did. A step that fails is undone alone and the others go on:
-  exit code **4**. `qzop --rollback <id>` undoes the whole run.
+  exit code **4**. `qzop --rollback <id>` undoes the whole run. On a new host this
+  first snapshot is the baseline that `--uninstall --purge` goes back to.
 - **Never**: a tunnel or rtun restart, an MTU, `x-ui.db`, sshd, or an opt-in
   (`--fast-boot`, `--lock-sysctl`, `--udp-rcvbuf`, `--rps-tun`, `--max-orphans`,
   `--nic-ring`, `--force-xui-dns`). Opt-ins somebody enabled stay as they are.

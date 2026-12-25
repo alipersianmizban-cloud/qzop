@@ -1327,6 +1327,11 @@ _dz_benchmark() {
 	return 0
 }
 
+# rc 0 = the role says Iran. A "low" guess does not count: a new Kharej server
+# with nothing but ip_forward=1 scores that too, before its tunnels exist. A
+# bare server that really is in Iran shows in the poisoning probe.
+_dz_role_iran() { [[ "$DZ_ROLE" == iran-relay && "$(m_get role/confidence)" != low ]]; }
+
 # Converge mode: the upstreams an earlier run measured and saved stay, without
 # asking anybody. rc 1 = there are none, or one of them filters (v1.0.2 chose
 # 94.140.14.14 / 9.9.9.9) on a host outside Iran: measure.
@@ -1338,7 +1343,13 @@ _dz_keep_saved() {
 	DZ_ROLE=$(m_get role/detected)
 	# what was found out about the network then (a relay with its tunnels down
 	# is still in Iran)
-	if [[ "$DZ_ROLE" == iran-relay ]] || grep -qE '^# Evidence: .*Iran network rules|^use-stale-cache=[1-9]' "$f"; then DZ_IRAN=1; fi
+	if _dz_role_iran; then
+		DZ_IRAN=1
+	elif grep -qE '^# Evidence: .*Iran network rules|^use-stale-cache=[1-9]' "$f"; then
+		# ... unless it has turned out to be an exit since: measure again
+		[[ "$DZ_ROLE" != kharej-exit || "$(m_get role/confidence)" == low ]] || return 1
+		DZ_IRAN=1
+	fi
 	read -r -a cur <<<"$(_dz_our_upstreams)"
 	((${#cur[@]})) || return 1
 	if ((!DZ_IRAN)); then
@@ -1355,7 +1366,7 @@ _dz_keep_saved() {
 _dz_plan_upstreams() {
 	local tag a b c
 	DZ_ROLE=$(m_get role/detected)
-	[[ "$DZ_ROLE" == iran-relay ]] && DZ_IRAN=1
+	if _dz_role_iran; then DZ_IRAN=1; fi
 	while IFS=$'\t' read -r tag a b c; do
 		case "$tag" in
 		verdict)

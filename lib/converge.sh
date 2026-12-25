@@ -619,7 +619,14 @@ converge_main() {
 		bk_collect_roots
 		awk -F'\t' '$1 == "root" { printf "%s\t%s\t%s\n", $2, $3, $4 }' "$CV_TMP/scope"
 	} >"$roots"
-	backup_create "converge:$QZOP_VERSION" "$roots" "$CV_TMP/scope" >/dev/null
+	if [[ -z "$(bk_list_ids)" ]]; then
+		# The host before qzop ever changed it: a baseline, for --rollback
+		# baseline and --uninstall --purge. No scope, and all modules' files.
+		for step in "${CV_STEPS[@]}"; do _cv_step_roots "$step"; done >>"$roots"
+		backup_create baseline:converge "$roots" >/dev/null
+	else
+		backup_create "converge:$QZOP_VERSION" "$roots" "$CV_TMP/scope" >/dev/null
+	fi
 	snap=$QZOP_LAST_SNAPSHOT
 
 	# --- step by step ----------------------------------------------------------
