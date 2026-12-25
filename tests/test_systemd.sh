@@ -1081,7 +1081,10 @@ PY
 	must "a new PID for B" [ "$(jd "$T/j" 'b["state"]["main_pid"]')" == "$(prop backhaulqb MainPID)" ]
 
 	# (3) half a CPU; a dnsmasq that does not answer
-	jrun "on half a CPU" status systemd-run --quiet --wait --pipe -p CPUQuota=50% "$QZ" --status --json
+	# (--collect: a partial document is exit code 3, and systemd would keep the
+	# transient unit as "failed", with qzop in its description)
+	jrun "on half a CPU" status systemd-run --quiet --collect --wait --pipe -p CPUQuota=50% "$QZ" --status --json
+	printf '     missing on half a CPU: %s\n' "$(jd "$T/j" '[e["section"] for e in d["errors"]]')"
 	p=$(prop dnsmasq MainPID)
 	kill -STOP "$p"
 	jrun "dnsmasq hangs" status "$QZ" --status --json
@@ -1126,7 +1129,8 @@ PY
 
 	"$QZ" --guardian --remove --yes >"$T/out" 2>&1 || bad "guardian --remove: rc $?"
 	must "without a guardian no file is left to grow old" [ ! -e "$SJ" ]
-	must "no failed qzop unit" bash -c '! systemctl --failed --no-legend | grep -q qzop'
+	i=$(systemctl --failed --no-legend --plain | grep qzop || true)
+	must "no failed qzop unit${i:+: $i}" [ -z "$i" ]
 }
 
 (($#)) || set -- dnsboot xui tunnels outage drift lock bootfix fq logs stale nicring json
