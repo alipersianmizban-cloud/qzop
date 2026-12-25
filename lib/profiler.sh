@@ -601,15 +601,15 @@ bh_settle_owners() {
 # leaves out what it does not accept (a template: backhaul@.service).
 bh_unit_props() { # UNIT...
 	local u
-	local -A got=()
+	local -A bh_seen=()
 	has_systemd && (($#)) || return 0
 	_bh_show "$@"
 	(($# > 1)) || return 0
 	for u; do
-		[[ -n "${got[$u]:-}" || "$AUDIT_CUT" == *systemctl* ]] || _bh_show "$u"
+		[[ -n "${bh_seen[$u]:-}" || "$AUDIT_CUT" == *systemctl* ]] || _bh_show "$u"
 	done
 }
-_bh_show() { # UNIT... -> BH, got[] of bh_unit_props
+_bh_show() { # UNIT... -> BH, bh_seen[] of bh_unit_props
 	local k v
 	local -A b=()
 	[[ "$AUDIT_CUT" != *systemctl* ]] || return 0 # it does not answer: do not ask again
@@ -630,7 +630,7 @@ _bh_show_one() { # UNIT...: b[] -> BH of the units it names (an alias has two na
 	local u n
 	for u; do
 		[[ " ${b[Id]:-} ${b[Names]:-} " == *" $u "* ]] || continue
-		got[$u]=1
+		bh_seen[$u]=1
 		for n in LoadState:load ActiveState:active SubState:sub UnitFileState:enabled MainPID:pid NRestarts:restarts \
 			ActiveEnterTimestampMonotonic:active_us WorkingDirectory:wd FragmentPath:fragment LimitNOFILE:limit_nofile; do
 			[[ -z "${b[${n%:*}]+x}" ]] || BH["$u/${n#*:}"]=${b[${n%:*}]}
