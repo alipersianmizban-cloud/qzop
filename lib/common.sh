@@ -22,7 +22,7 @@ _QZOP_COMMON_LOADED=1
 # ---------------------------------------------------------------------------
 # Constants & tunables (all overridable through the environment)
 # ---------------------------------------------------------------------------
-QZOP_VERSION="1.1.0"
+QZOP_VERSION="1.2.0"
 QZOP_PHASE="5"
 : "${QZOP_CONFIG:=/etc/qzop/qzop.conf}"
 : "${QZOP_HOME:=/opt/qzop}"
@@ -119,11 +119,11 @@ qz_enable_file_log() {
 # ---------------------------------------------------------------------------
 # Never `source`d: only KEY=VALUE lines for whitelisted keys are accepted, and
 # a variable already set in the environment always wins over the file.
-_QZ_CONFIG_KEYS=" QZOP_ROLE QZOP_BACKUP_KEEP QZOP_BASELINE_KEEP QZOP_GUARD_KEEP QZOP_REASSERT_HOOK QZOP_REASSERT_SECS QZOP_GUARD_FAST QZOP_GUARD_OVERWRITE QZOP_DNS_TEST_DOMAIN QZOP_LIVE_BPS QZOP_IDLE_BURN_CPU QZOP_REPO QZOP_UPDATE_REF QZOP_TXQUEUELEN QZOP_GUARD_INTERVAL QZOP_GUARD_RATE QZOP_GUARD_BREAKER QZOP_GUARD_BACKOFF QZOP_GUARD_BACKOFF_MAX QZOP_GUARD_FREEZE QZOP_GUARD_DISK_PCT QZOP_GUARD_DISK_CLEAR QZOP_GUARD_DNS_BENCH QZOP_GUARD_DNS_VERIFY QZOP_GUARD_PMTU QZOP_GUARD_CONFIRM QZOP_GUARD_CHECKS QZOP_LOCK_WAIT "
+_QZ_CONFIG_KEYS=" QZOP_ROLE QZOP_BACKUP_KEEP QZOP_BASELINE_KEEP QZOP_GUARD_KEEP QZOP_REASSERT_HOOK QZOP_REASSERT_SECS QZOP_GUARD_FAST QZOP_GUARD_OVERWRITE QZOP_DNS_TEST_DOMAIN QZOP_DNS_STALE QZOP_FQ_NICS QZOP_LIVE_BPS QZOP_IDLE_BURN_CPU QZOP_REPO QZOP_UPDATE_REF QZOP_TXQUEUELEN QZOP_GUARD_INTERVAL QZOP_GUARD_RATE QZOP_GUARD_BREAKER QZOP_GUARD_BACKOFF QZOP_GUARD_BACKOFF_MAX QZOP_GUARD_FREEZE QZOP_GUARD_DISK_PCT QZOP_GUARD_DISK_CLEAR QZOP_GUARD_DNS_BENCH QZOP_GUARD_DNS_VERIFY QZOP_GUARD_PMTU QZOP_GUARD_CONFIRM QZOP_GUARD_CHECKS QZOP_LOCK_WAIT QZOP_SYSLOG_CAP "
 
 # keys used in shell arithmetic: anything but digits is refused (`1.5` would
 # abort a run under set -e, a name would silently evaluate to 0)
-_QZ_CONFIG_INTS=" QZOP_BACKUP_KEEP QZOP_BASELINE_KEEP QZOP_GUARD_KEEP QZOP_REASSERT_HOOK QZOP_REASSERT_SECS QZOP_GUARD_FAST QZOP_GUARD_OVERWRITE QZOP_LIVE_BPS QZOP_TXQUEUELEN QZOP_GUARD_INTERVAL QZOP_GUARD_RATE QZOP_GUARD_BREAKER QZOP_GUARD_BACKOFF QZOP_GUARD_BACKOFF_MAX QZOP_GUARD_FREEZE QZOP_GUARD_DISK_PCT QZOP_GUARD_DISK_CLEAR QZOP_GUARD_DNS_BENCH QZOP_GUARD_DNS_VERIFY QZOP_GUARD_PMTU QZOP_GUARD_CONFIRM QZOP_LOCK_WAIT "
+_QZ_CONFIG_INTS=" QZOP_BACKUP_KEEP QZOP_BASELINE_KEEP QZOP_GUARD_KEEP QZOP_REASSERT_HOOK QZOP_REASSERT_SECS QZOP_GUARD_FAST QZOP_GUARD_OVERWRITE QZOP_LIVE_BPS QZOP_TXQUEUELEN QZOP_GUARD_INTERVAL QZOP_GUARD_RATE QZOP_GUARD_BREAKER QZOP_GUARD_BACKOFF QZOP_GUARD_BACKOFF_MAX QZOP_GUARD_FREEZE QZOP_GUARD_DISK_PCT QZOP_GUARD_DISK_CLEAR QZOP_GUARD_DNS_BENCH QZOP_GUARD_DNS_VERIFY QZOP_GUARD_PMTU QZOP_GUARD_CONFIRM QZOP_LOCK_WAIT QZOP_SYSLOG_CAP QZOP_DNS_STALE "
 
 qz_load_config() {
 	local f=${1:-$QZOP_CONFIG} line key val
@@ -305,7 +305,6 @@ sysctl_get() {
 # kernel); the keys that had been overwritten are logged as the evidence.
 # rc 0 always: locked keys (LXC) are noted, never fatal.
 # ---------------------------------------------------------------------------
-: "${QZOP_SYSCTL_BIN:=sysctl}"
 : "${QZOP_PROC_SYS:=/proc/sys}"
 qz_sysctl_file() { printf '%s/etc/sysctl.d/99-qzop-net.conf\n' "${QZOP_KZ_ROOT:-}"; }
 
@@ -349,39 +348,25 @@ qz_sysctl_meets() {
 	esac
 }
 
-# qz_sysctl_drift FILE -> "key(live->want) ..." for keys whose live value differs
-qz_sysctl_drift() {
-	local f=$1 line key want cur out=""
-	local -a _qz_w=()
-	while IFS= read -r line || [[ -n "$line" ]]; do
-		line=${line%%#*}
-		[[ "$line" == *=* ]] || continue
-		key=${line%%=*} want=${line#*=}
-		key=${key//[[:space:]]/} key=${key#-}
-		read -r -a _qz_w <<<"$want"
-		want="${_qz_w[*]}"
-		[[ -n "$key" && -n "$want" ]] || continue
-		cur=$(read_first_line "$QZOP_PROC_SYS/${key//.//}" 2>/dev/null) || continue
-		read -r -a _qz_w <<<"$cur"
-		cur="${_qz_w[*]}"
-		qz_sysctl_meets "$key" "$cur" "$want" || out+="${out:+ }$key(${cur// /,}->${want// /,})"
-	done <"$f"
-	printf '%s\n' "$out"
-}
-
-qz_sysctl_reassert() { # WHO
-	local who=$1 f drift
+# qz_sysctl_reassert WHO: after WHO (re)started, write back exactly the keys it
+# changed (lib/reassert.sh), nothing else: a `sysctl -p` of the whole file
+# would also cut ip_local_reserved_ports back to qzop's own list and drop the
+# reservations another program made since.
+qz_sysctl_reassert() {
+	local who=$1 f
+	# shellcheck disable=SC2034  # read by ra_load
+	local QZOP_RA_ROOT=${QZOP_KZ_ROOT:-}
 	f=$(qz_sysctl_file)
 	[[ -f "$f" ]] || return 0
-	drift=$(qz_sysctl_drift "$f")
-	if [[ -n "$drift" ]]; then
-		log_warn "$who changed kernel settings qzop measured: $drift"
+	ra_load || return 0
+	RA_FIXED=() RA_LEFT=() RA_BAD=() RA_DRY=0 RA_RESERVED=1
+	ra_pass_sysctl
+	RA_RESERVED=0
+	if ((${#RA_FIXED[@]})); then
+		log_warn "$who changed kernel settings qzop measured: ${RA_FIXED[*]}"
+		log_ok "put back and read back: ${#RA_FIXED[@]} key(s), nothing else rewritten"
 	fi
-	if run_to 15 "$QZOP_SYSCTL_BIN" -q -e -p "$f" >/dev/null 2>&1; then
-		if [[ -n "$drift" ]]; then log_ok "sysctl -p ${f#"${QZOP_KZ_ROOT:-}"}: qzop values back after $who started"; fi
-	else
-		log_warn "sysctl -p ${f#"${QZOP_KZ_ROOT:-}"}: some keys were refused (read-only/LXC); the rest re-applied"
-	fi
+	((${#RA_LEFT[@]} == 0)) || log_warn "$who changed settings the kernel does not let us put back (read-only/LXC): ${RA_LEFT[*]}"
 	return 0
 }
 

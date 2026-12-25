@@ -7,7 +7,9 @@
 #
 #   * the keys of /etc/sysctl.d/99-qzop-net.conf whose live value drifted
 #   * txqueuelen (never lowered) and the root qdisc of the interfaces it is
-#     told to look at
+#     told to look at; on a NIC with a saved fq flow_limit (v1.2.0) that too
+#   * the RPS mask of a tunnel that was opted in with --rps-tun, by exact unit
+#     and exact interface
 #
 # Two callers share it:
 #
@@ -33,13 +35,16 @@ RA_TEMPLATE=qzop-reassert@.service
 RA_UNIT_DIR=/etc/systemd/system
 RA_F_TXQ=/etc/udev/rules.d/99-qzop-txq.rules
 RA_F_TUNNELS=/etc/qzop/99-qzop-tunnels.tsv
+RA_F_RPSTUN=/etc/qzop/99-qzop-rpstun.tsv
 : "${QZOP_REASSERT_SECS:=30}"      # how long a hook watches one start
 : "${QZOP_REASSERT_HOOK:=1}"       # 0 = do not install the per-unit hook
 : "${QZOP_RA_ROOT:=${QZOP_KZ_ROOT:-}}" # test hook: fake root for files
 : "${QZOP_RA_SYSNET:=/sys/class/net}"
 
 # Runtime state that another actor may legitimately set: a reservation list is
-# a superset question, not an equality one. Left to the full transaction.
+# a superset question, not an equality one. Only ever added to (never cut back
+# to our list), and only right after qzop itself restarted something
+# (RA_RESERVED=1, qz_sysctl_reassert); otherwise left to the full transaction.
 RA_COMPLEX=" net.ipv4.ip_local_reserved_ports "
 
 # ---------------------------------------------------------------------------
@@ -90,23 +95,30 @@ ra_unit_has_hook() {
 # ---------------------------------------------------------------------------
 # Saved state
 # ---------------------------------------------------------------------------
-declare -gA RA_WANT=() RA_TXQ=() RA_BAD=()
+declare -gA RA_WANT=() RA_TXQ=() RA_BAD=() RA_FQ=()
 # shellcheck disable=SC2034  # RA_QDISC: read by the guardian
 declare -ga RA_KEYS=() RA_QDISC=() RA_FIXED=() RA_LEFT=()
-RA_TXQ_ANY="" RA_DRY=0
+RA_TXQ_ANY="" RA_DRY=0 RA_RESERVED=0
 
 # Re-read on every pass (a page of text, no fork): a --tune-kernel or a
 # rollback that ran meanwhile is followed, never fought.
 ra_load() { # rc 1 = kernel not managed by qzop
 	local f line key want e
 	local -a w=()
-	RA_WANT=() RA_TXQ=() RA_KEYS=() RA_QDISC=() RA_TXQ_ANY=""
+	RA_WANT=() RA_TXQ=() RA_KEYS=() RA_QDISC=() RA_FQ=() RA_TXQ_ANY=""
 	f=$QZOP_RA_ROOT/etc/sysctl.d/99-qzop-net.conf
 	{ : <"$f"; } 2>/dev/null || return 1
 	while IFS= read -r line || [[ -n "$line" ]]; do
 		if [[ "$line" == "# qzop-qdisc:"* ]]; then
 			# shellcheck disable=SC2034
 			read -r -a RA_QDISC <<<"${line#*:}"
+			continue
+		fi
+		if [[ "$line" == "# qzop-fq:"* ]]; then
+			read -r -a w <<<"${line#*:}"
+			for e in "${w[@]}"; do
+				[[ "$e" =~ ^([A-Za-z0-9_.@-]+)=([0-9]+)$ ]] && RA_FQ[${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}
+			done
 			continue
 		fi
 		line=${line%%#*}
@@ -156,8 +168,12 @@ _ra_note() { # WHAT LIVE WANT OK(0/1)
 ra_pass_sysctl() {
 	local k p live want
 	for k in "${RA_KEYS[@]}"; do
-		[[ "$RA_COMPLEX" == *" $k "* || -n "${RA_BAD[$k]:-}" ]] && continue
+		[[ -n "${RA_BAD[$k]:-}" ]] && continue
 		want=${RA_WANT[$k]}
+		if [[ "$RA_COMPLEX" == *" $k "* ]]; then
+			((RA_RESERVED)) && _ra_reserved "$k" "$want"
+			continue
+		fi
 		p=$QZOP_PROC_SYS/${k//.//}
 		_ra_read "$p" || continue # not in this kernel now (module unloaded)
 		live=$RA_V
@@ -177,6 +193,29 @@ ra_pass_sysctl() {
 		fi
 	done
 	return 0
+}
+
+# _ra_reserved KEY WANT: ports of ours that are missing from the reservation
+# list are added to whatever is there; everybody else's entries stay
+_ra_reserved() {
+	local k=$1 p=$QZOP_PROC_SYS/${1//.//} live all
+	declare -F kz_ports_within >/dev/null && declare -F kz_ports_canon >/dev/null || return 0
+	[[ -e "$p" ]] || return 0
+	_ra_read "$p" || true # an empty list reads as "no line"
+	live=$RA_V
+	kz_ports_within "$2" "$live" && return 0
+	all=$(kz_ports_canon "$live" "$2")
+	if ((RA_DRY)); then
+		_ra_note "$k" "${live:-none}" "$all" 1
+		return 0
+	fi
+	{ printf '%s\n' "$all" >"$p"; } 2>/dev/null || true
+	if _ra_read "$p" && kz_ports_within "$all" "$RA_V"; then
+		_ra_note "$k" "${live:-none}" "$all" 1
+	else
+		RA_BAD[$k]=1
+		_ra_note "$k" "${live:-none}" "$all" 0
+	fi
 }
 
 # ra_pass_txq IFACE [WANT]: only ever raised, like the udev rule's target
@@ -225,6 +264,162 @@ ra_pass_qdisc() {
 		_ra_note "$i:qdisc" "$q" fq 0
 		;;
 	esac
+}
+
+# ---------------------------------------------------------------------------
+# fq parameters (v1.2.0). net.core.default_qdisc can only name a kind, so a
+# NIC whose queues are created again (boot, driver reset) comes back with
+# plain fq: flow_limit 100. The saved target is the "# qzop-fq:" line.
+# ---------------------------------------------------------------------------
+# ra_fq_parse < tc qdisc show dev X
+#   -> one line per fq: "QUEUE<TAB>PARENT<TAB>flow_limit=N limit=N ..."
+# QUEUE:  root, or the TX queue as tc numbers it (hexadecimal, from 1)
+# PARENT: what tc needs to address it: root, "1:a", or "-" below the mq the
+#         kernel attached on its own (handle 0:), which cannot be addressed
+ra_fq_parse() {
+	awk '
+		$1 != "qdisc" { next }
+		{
+			par = ""; at = 0
+			for (i = 4; i <= NF; i++) {
+				if ($i == "root") { par = "root"; at = i; break }
+				if ($i == "parent") { par = $(i + 1); at = i + 1; break }
+			}
+			if (par == "") next
+			if ($2 == "mq" && par == "root") mqh = $3
+			if ($2 != "fq") next
+			q = par; a = par
+			if (par != "root") {
+				q = par; sub(/^[^:]*:/, "", q)
+				if (substr(par, 1, 1) == ":" || mqh == "" || mqh == "0:") a = "-"
+			}
+			v["flow_limit"] = v["limit"] = v["buckets"] = v["orphan_mask"] = v["quantum"] = v["initial_quantum"] = v["maxrate"] = ""
+			for (i = at + 1; i < NF; i++) if ($i in v) {
+				x = $(i + 1)
+				if ($i ~ /limit$/) sub(/p$/, "", x)
+				if ($i ~ /quantum$/) sub(/b$/, "", x)
+				if ($i == "maxrate" ? x ~ /^[0-9.]+[A-Za-z]*$/ : x ~ /^[0-9]+$/) v[$i] = x
+			}
+			out = "flow_limit=" v["flow_limit"] " limit=" v["limit"]
+			n = split("buckets orphan_mask quantum initial_quantum maxrate", o, " ")
+			for (i = 1; i <= n; i++) if (v[o[i]] != "") out = out " " o[i] "=" v[o[i]]
+			printf "%s\t%s\t%s\n", q, a, out
+		}'
+}
+ra_fq_nodes() { run_to 5 tc qdisc show dev "$1" 2>/dev/null | ra_fq_parse || true; }
+
+# ra_fq_min < ra_fq_nodes output -> the smallest flow_limit ("" = no fq here)
+ra_fq_min() {
+	awk -F'\t' '{ split($3, a, " "); sub(/^flow_limit=/, "", a[1]); if (m == "" || a[1] + 0 < m + 0) m = a[1] } END { print m }'
+}
+
+# ra_fq_set IFACE FLOW_LIMIT: every fq of IFACE that is below it. "replace"
+# without a handle changes an fq that has one in place: nothing queued is
+# lost. The ones the kernel attached itself (handle 0:) are exchanged once.
+ra_fq_set() {
+	local i=$1 want=$2 q par params fl
+	if ra_fq_nodes "$i" | awk -F'\t' '$2 == "-" { f = 1 } END { exit !f }'; then
+		run_to 5 tc qdisc replace dev "$i" root handle 1: mq 2>/dev/null || return 1
+	fi
+	while IFS=$'\t' read -r q par params; do
+		fl=${params%% *}
+		fl=${fl#flow_limit=}
+		is_uint "$fl" && ((fl >= want)) && continue
+		if [[ "$q" == root ]]; then
+			run_to 5 tc qdisc replace dev "$i" root fq flow_limit "$want" 2>/dev/null || return 1
+		else
+			run_to 5 tc qdisc replace dev "$i" parent "$par" fq flow_limit "$want" 2>/dev/null || return 1
+		fi
+	done < <(ra_fq_nodes "$i")
+	return 0
+}
+
+# ra_pass_fq IFACE: back to the saved flow_limit. A larger live one is kept;
+# a queue that is not fq (any more) is ra_pass_qdisc's question, asked first.
+ra_pass_fq() {
+	local i=$1 want=${RA_FQ[$1]:-} live now
+	is_uint "$want" && [[ -z "${RA_BAD[fq/$i]:-}" ]] || return 0
+	have tc && [[ -e "$QZOP_RA_SYSNET/$i" ]] || return 0
+	live=$(ra_fq_nodes "$i" | ra_fq_min)
+	is_uint "$live" && ((live < want)) || return 0
+	if ((RA_DRY)); then
+		_ra_note "$i:fq_flow_limit" "$live" "$want" 1
+		return 0
+	fi
+	ra_fq_set "$i" "$want" || true
+	now=$(ra_fq_nodes "$i" | ra_fq_min)
+	if is_uint "$now" && ((now >= want)); then
+		_ra_note "$i:fq_flow_limit" "$live" "$want" 1
+	else
+		RA_BAD[fq/$i]=1
+		_ra_note "$i:fq_flow_limit" "$live" "$want" 0
+	fi
+}
+
+# ---------------------------------------------------------------------------
+# RPS on one tunnel's TUN (opt-in, --tune-kernel --rps-tun UNIT). The file has
+# one line per opted-in tunnel: "unit<TAB>interface<TAB>mask".
+# ---------------------------------------------------------------------------
+# ra_rpstun_mask UNIT IFACE -> the saved mask of exactly this pair
+ra_rpstun_mask() {
+	awk -F'\t' -v u="$1" -v i="$2" '$1 == u && $2 == i && $3 ~ /^[0-9a-f,]+$/ { m = $3 } END { if (m != "") print m }' \
+		"$QZOP_RA_ROOT$RA_F_RPSTUN" 2>/dev/null || true
+}
+
+_ra_mask_norm() { # MASK -> RA_V: lower case, no commas, no leading zeros
+	RA_V=${1,,}
+	RA_V=${RA_V//,/}
+	RA_V=${RA_V#"${RA_V%%[!0]*}"}
+	RA_V=${RA_V:-0}
+}
+
+# ra_rps_live IFACE -> its RX queues' masks, normalised, unique
+ra_rps_live() {
+	local q
+	for q in "$QZOP_RA_SYSNET/$1"/queues/rx-*/rps_cpus; do
+		_ra_read "$q" || continue
+		_ra_mask_norm "$RA_V"
+		printf '%s\n' "$RA_V"
+	done | sort -u | tr '\n' ' ' | sed 's/ $//'
+}
+
+ra_pass_rpstun() { # IFACE MASK
+	local i=$1 want live now q
+	_ra_mask_norm "$2"
+	want=$RA_V
+	[[ -z "${RA_BAD[rps/$i]:-}" ]] || return 0
+	live=$(ra_rps_live "$i")
+	[[ -n "$live" && "$live" != "$want" ]] || return 0
+	if ((RA_DRY)); then
+		_ra_note "$i:rps_cpus" "$live" "$want" 1
+		return 0
+	fi
+	for q in "$QZOP_RA_SYSNET/$i"/queues/rx-*/rps_cpus; do
+		{ printf '%s\n' "$2" >"$q"; } 2>/dev/null || true
+	done
+	now=$(ra_rps_live "$i")
+	if [[ "$now" == "$want" ]]; then
+		_ra_note "$i:rps_cpus" "$live" "$want" 1
+	else
+		RA_BAD[rps/$i]=1
+		_ra_note "$i:rps_cpus" "$live" "$want" 0
+	fi
+}
+
+# ra_pass_rpstun_all: the guardian's view of that file. An interface name is
+# not proof: the mask is written only while the unit it was saved for holds
+# the device open right now.
+ra_pass_rpstun_all() {
+	local u i m own
+	[[ -r "$QZOP_RA_ROOT$RA_F_RPSTUN" ]] || return 0
+	while IFS=$'\t' read -r u i m; do
+		[[ "$u" == *.service && -n "$i" && "$m" =~ ^[0-9a-f,]+$ && -e "$QZOP_RA_SYSNET/$i" ]] || continue
+		_ra_mask_norm "$m"
+		[[ "$(ra_rps_live "$i")" == "$RA_V" ]] && continue
+		own=" $(ra_own_ifaces "$u" | tr '\n' ' ') "
+		[[ "$own" == *" $i "* ]] && ra_pass_rpstun "$i" "$m"
+	done <"$QZOP_RA_ROOT$RA_F_RPSTUN"
+	return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -311,7 +506,7 @@ reassert_main() {
 	[[ "$unit" == *.service ]] || unit+=.service
 	require_root --reassert
 	is_uint "$secs" && ((secs >= 1 && secs <= 300)) || secs=30
-	local n=0 heals=0 i t0=$SECONDS took
+	local n=0 heals=0 i m t0=$SECONDS took
 	local -a own=()
 	while :; do
 		# no saved state: not tuned, or a rollback just removed it
@@ -328,7 +523,17 @@ reassert_main() {
 				[[ -n "$i" ]] || continue
 				ra_pass_txq "$i" "${RA_TXQ[$i]:-$RA_TXQ_ANY}"
 				if ((n % 4 == 0)); then ra_pass_qdisc "$i"; fi
+				m=$(ra_rpstun_mask "$unit" "$i")
+				[[ -z "$m" ]] || ra_pass_rpstun "$i" "$m"
 			done
+			# the NIC's saved fq flow_limit, one value for the whole host like the
+			# sysctls: a tunnel's start is often the first thing after a boot.
+			# Never a TUN: that would be some tunnel's own device.
+			if ((n % 16 == 0)); then
+				for i in "${!RA_FQ[@]}"; do
+					[[ -e "$QZOP_RA_SYSNET/$i/tun_flags" ]] || ra_pass_fq "$i"
+				done
+			fi
 			qz_kstate_unlock
 		fi
 		if ((${#RA_FIXED[@]})); then

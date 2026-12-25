@@ -672,6 +672,42 @@ eq "v1.0.2 conf, admin already cleaned up: nothing to do" "$DZ_XUI" released
 QZOP_DZ_ROOT="" DZ_NO_XFB=0 XUI_DB=$DB
 
 # --- v1.0.3: how xray resolves (status / audit / verify) ----------------------
+# --- v1.2.0: stale cache, cache growth on evidence, answered without waiting ---
+eq "stats: no stale line without a stale cache" "$(dz_stat stale "$(dz_parse_stats <<<"$new")")" ""
+stl='time 1797312685
+cache size 10000, 640/5200 cache insertions re-used unexpired cache entries.
+queries forwarded 600, queries answered locally 400
+queries answered from stale cache 520
+server 9.9.9.9#53: queries sent 600, retried 0, failed 0, nxdomain replies 0, avg. latency 90ms'
+st=$(dz_parse_stats <<<"$stl")
+eq "stats: stale answers" "$(dz_stat stale "$st")/$(dz_stat reused "$st")" 520/640
+eq "without waiting: cached + stale" "$(dz_nowait 400 600 520)" "92.0 40.0 52.0"
+eq "without waiting: no stale cache = the hit ratio" "$(dz_nowait 400 600)" "40.0 40.0 0.0"
+no_ "without waiting: nothing asked yet" dz_nowait 0 0
+eq "live: stale answers do not count as waiting" "$(dz_live_judge 400 600 480 720 520 630 | cut -f2,3)" $'+200 q / 5 s, 95% without waiting\tcached +80, stale +110, waited for an upstream +10'
+eq "cache: small Iran relay, evictions, RAM: grows" "$(dz_cache_grow 10000 "" 640 5200 400000 1 2.91)" 25000
+eq "cache: no evictions: stays" "$(dz_cache_grow 10000 10000 0 5200 400000 1 2.91)" 10000
+eq "cache: a handful of evictions: stays" "$(dz_cache_grow 10000 10000 150 90000 400000 1 2.91)" 10000
+eq "cache: not enough RAM: stays" "$(dz_cache_grow 10000 10000 640 5200 90000 1 2.91)" 10000
+eq "cache: a kharej exit is not concerned" "$(dz_cache_grow 10000 10000 640 5200 400000 0 2.91)" 10000
+eq "cache: a grown one is kept when the evictions are gone" "$(dz_cache_grow 10000 25000 0 5200 90000 1 2.91)" 25000
+eq "cache: never above what a tier gives" "$(dz_cache_grow 10000 99999 0 0 90000 1 2.91)" 10000
+yes_ "stale cache: 2.91" dz_ver_ge 2.91 2 90
+no_ "stale cache: 2.89 had bugs" dz_ver_ge 2.89 2 90
+no_ "stale cache: unknown version" dz_ver_ge "" 2 90
+stale_plan() { # IRAN VERSION TTL
+	(
+		QZOP_DZ_ROOT=$T/none DZ_IRAN=$1 DZ_VER=$2 QZOP_DNS_STALE=$3
+		qz_svc_active() { return 1; }
+		_dz_plan_cache 4000000
+		echo "$DZ_STALE"
+	)
+}
+eq "stale cache: on for an Iran relay" "$(stale_plan 1 2.91 3600)" 3600
+eq "stale cache: off on an exit" "$(stale_plan 0 2.91 3600)" 0
+eq "stale cache: QZOP_DNS_STALE=0 (dnsmasq reads 0 as: for ever)" "$(stale_plan 1 2.91 0)" 0
+yes_ "stale cache: a second definition elsewhere is a conflict" grep -q use-stale-cache <<<"$DZ_OVERRIDE_KEYS"
+
 judge_x() { qz_xray_dns_judge "$@" | cut -f1; }
 eq "xray: no dns block + AsIs + local cache = OK" "$(judge_x none AsIs 1)" OK
 yes_ "xray: OK names the OS dnsmasq cache" grep -q 'using OS dnsmasq cache (AsIs)' <<<"$(qz_xray_dns_judge none AsIs 1)"
@@ -694,6 +730,15 @@ eq "conf: neg-ttl=30" "$(grep -c '^neg-ttl=30$' <<<"$conf")" 1
 eq "conf: cache-size kept" "$(grep -c '^cache-size=25000$' <<<"$conf")" 1
 printf '%s\n' "$conf" >"$T/q.conf"
 eq "conf value reader" "$(_dz_conf_val dns-forward-max "$T/q.conf")" 4096
+no_ "conf: no stale cache by default" grep -q stale <<<"$conf"
+DZ_STALE=3600 QZOP_DZ_ROOT=$T/none
+conf=$(_dz_render_conf)
+DZ_STALE=0 QZOP_DZ_ROOT=""
+eq "conf: use-stale-cache=3600 on an Iran relay" "$(grep -c '^use-stale-cache=3600$' <<<"$conf")" 1
+if have dnsmasq; then
+	printf '%s\n' "$conf" >"$T/stale.conf"
+	yes_ "conf: dnsmasq accepts it" dnsmasq --test -C "$T/stale.conf"
+fi
 DZ_PICKS=()
 
 # --- v1.0.2: cache-hit judgement on busy nodes ------------------------------

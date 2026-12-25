@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # shellcheck shell=bash
-# shellcheck disable=SC2153  # BH_IDS, BH, TUN_IFACES, DEFAULT_NIC ... come from lib/profiler.sh
+# shellcheck disable=SC2153,SC2034  # SC2034: KZ_* options read by 21-kernel-net.sh; BH_IDS, BH, TUN_IFACES, DEFAULT_NIC ... come from lib/profiler.sh
 #
 # qzop :: modules/20-kernel.sh  -  PHASE 2
 # Adaptive Kernel, Socket, Conntrack, Limits & Persistent NIC/TUN Tuner
@@ -37,6 +37,8 @@
 #   /etc/systemd/system/<unit>.service.d/99-qzop.conf  LimitNOFILE (x-ui, backhaul*),
 #                                                and for tunnels the start hook
 #   /etc/systemd/system/qzop-reassert@.service   that hook (lib/reassert.sh)
+#   /etc/qzop/99-qzop-rpstun.tsv                 opt-in RPS on single tunnels
+# fq flow_limit, UDP buffers, orphans and RPS on a TUN: 21-kernel-net.sh
 # ---------------------------------------------------------------------------
 qz_module_register kernel 2 --tune-kernel ready "Adaptive kernel / socket / conntrack / limits / NIC+TUN tuner"
 
@@ -533,6 +535,7 @@ _kz_reset() {
 	KZ_PAM_SOFT=$KZ_SOFT_FLOOR KZ_SD_SOFT=$KZ_SOFT_FLOOR
 	KZ_RPS="off" KZ_RPS_WHY="" KZ_RPS_DEV="" KZ_RPS_MASK="" KZ_RPS_FLOW=0
 	KZ_CT=0 KZ_CT_HASH="" KZ_CT_MODULE=0 KZ_ACTIONS=0 KZ_BBR="" KZ_BBR_MOD="" KZ_FQ="" KZ_UNSUPPORTED="" KZ_LAST_ERR=""
+	_kz_net_reset
 	return 0
 }
 
@@ -584,6 +587,31 @@ _kz_saved() {
 		END { if (r != "") print r }' "$f"
 }
 
+# _kz_cur KEY DEFAULT -> where a target starts from: the value an earlier run
+# saved, else the live one. A live value that differs from a saved one is
+# drift (a Backhaul_Premium that started a second ago and wrote its own
+# profile), and "never lower what is there" must not make that the target.
+_kz_cur() {
+	local v
+	v=$(_kz_saved "$1")
+	[[ -n "$v" ]] || v=$(kz_live "$1" || echo "$2")
+	printf '%s\n' "$v"
+}
+
+# kz_usecs_floor [CONFIG_FILE] -> the smallest netdev_budget_usecs this kernel
+# takes: two timer ticks, 2 * 1000000 / HZ (2000 at HZ=1000, 8000 at 250).
+# 0 = HZ unknown; a refused write is then no error (see _kz_apply_sysctl).
+# shellcheck disable=SC2120  # the argument is for the tests
+kz_usecs_floor() {
+	local f=${1:-/boot/config-$(uname -r)} hz=""
+	if [[ -r "$f" ]]; then
+		hz=$(sed -n 's/^CONFIG_HZ=\([0-9]*\)$/\1/p' "$f" | head -n1)
+	elif [[ -r /proc/config.gz ]] && have gzip; then
+		hz=$(gzip -dc /proc/config.gz 2>/dev/null | sed -n 's/^CONFIG_HZ=\([0-9]*\)$/\1/p' | head -n1 || true)
+	fi
+	if is_uint "$hz" && ((hz > 0)); then echo $((2000000 / hz)); else echo 0; fi
+}
+
 # Keys this kernel rejected on an earlier run (same kernel release): we do not
 # retry them on every run, which keeps re-runs idempotent.
 _kz_known_unsupported() {
@@ -625,6 +653,15 @@ qzop --tune-kernel [--dry-run | --verify] [--yes] [options]
   --force-rps      enable RPS/RFS on >=2 vCPU even without a softirq bottleneck
   --port-range     widen the ephemeral port range even off a busy kharej exit
   --no-port-range  never touch ip_local_port_range / ip_local_reserved_ports
+  --no-fq-limit    leave fq's per-flow limit at the kernel's 100 packets
+
+Opt-in, needs a benchmark on your own traffic (remembered until the --no- form):
+  --udp-rcvbuf, --no-udp-rcvbuf    larger default UDP receive buffers (RAM > 2 GiB
+                   and only when datagrams were lost to full buffers)
+  --rps-tun UNIT, --no-rps-tun UNIT  spread one tunnel's receive work over idle
+                   CPUs (only when one CPU is saturated and steal is low)
+  --max-orphans, --no-max-orphans  higher tcp_max_orphans (RAM > 2 GiB, only when
+                   the kernel log says "too many orphaned sockets")
 
 Apply = lock -> evidence -> plan -> confirm -> snapshot -> apply -> verify,
 with automatic rollback when verify fails. No service is restarted.
@@ -648,6 +685,18 @@ _kz_args() {
 		--force-rps) KZ_RPS_FORCE=1 ;;
 		--port-range) KZ_PORTS_FORCE=1 ;;
 		--no-port-range) KZ_PORTS_FORCE=-1 ;;
+		--no-fq-limit) KZ_FQ_OPT=-1 ;;
+		--udp-rcvbuf) KZ_UDP_OPT=1 ;;
+		--no-udp-rcvbuf) KZ_UDP_OPT=-1 ;;
+		--max-orphans) KZ_ORPH_OPT=1 ;;
+		--no-max-orphans) KZ_ORPH_OPT=-1 ;;
+		--rps-tun | --no-rps-tun)
+			local u=${2:-}
+			[[ "$u" =~ ^[A-Za-z0-9:_.@-]+$ && "$u" != -* ]] || die "$1 needs the exact name of one tunnel service" 2
+			[[ "$u" == *.service ]] || u+=.service
+			if [[ "$1" == --rps-tun ]]; then KZ_RPST_ADD+=("$u"); else KZ_RPST_DEL+=("$u"); fi
+			shift
+			;;
 		-h | --help)
 			kernel_usage
 			exit 0
@@ -833,22 +882,22 @@ _kz_plan_cc() {
 _kz_plan_tcp() {
 	local v
 	_kz_want net.ipv4.tcp_slow_start_after_idle 0 "keep cwnd across idle gaps (bursty proxied flows)"
-	v=$(kz_live net.ipv4.tcp_mtu_probing || echo 0)
+	v=$(_kz_cur net.ipv4.tcp_mtu_probing 0)
 	is_uint "$v" && ((v >= 1)) || v=1
 	_kz_want net.ipv4.tcp_mtu_probing "$v" "recover from PMTU black holes on encapsulated paths"
-	v=$(kz_live net.ipv4.tcp_fastopen || echo 0)
+	v=$(_kz_cur net.ipv4.tcp_fastopen 0)
 	is_uint "$v" || v=0
 	_kz_want net.ipv4.tcp_fastopen "$((v | 3))" "TFO client+server (bitmask, existing bits kept)"
 	_kz_want net.ipv4.tcp_tw_reuse 1 "reuse TIME_WAIT for outbound (relay/exit) connections; tw=$(m_get sockets/tcp_timewait)"
-	v=$(kz_live net.ipv4.tcp_fin_timeout || echo 60)
+	v=$(_kz_cur net.ipv4.tcp_fin_timeout 60)
 	is_uint "$v" && ((v <= 15)) || v=15
 	_kz_want net.ipv4.tcp_fin_timeout "$v" "free FIN_WAIT2 sockets faster"
-	v=$(kz_live net.core.somaxconn || echo 0)
+	v=$(_kz_cur net.core.somaxconn 0)
 	_kz_want net.core.somaxconn "$(kz_max "$v" 65535)" "accept-queue headroom; listen overflows (window/boot): $(m_get sockets/listen_overflows_window)/$(m_get sockets/listen_overflows_boot)"
-	v=$(kz_live net.ipv4.tcp_max_syn_backlog || echo 0)
+	v=$(_kz_cur net.ipv4.tcp_max_syn_backlog 0)
 	_kz_want net.ipv4.tcp_max_syn_backlog "$(kz_max "$v" "$( ((KZ_TIER == 1)) && echo 8192 || echo 65535)")" "SYN queue for connection bursts (RAM tier ${KZ_TIER_LABEL[KZ_TIER]})"
 	if [[ "$KZ_BBR" != none || "$(kz_live net.ipv4.tcp_congestion_control || true)" == bbr ]]; then
-		v=$(kz_live net.ipv4.tcp_notsent_lowat || echo 4294967295)
+		v=$(_kz_cur net.ipv4.tcp_notsent_lowat 4294967295)
 		# only replace the kernel's "unlimited" default; an admin value is kept
 		if ! is_uint "$v" || ((v >= 4294967295)); then v=$KZ_NOTSENT_LOWAT; fi
 		_kz_want net.ipv4.tcp_notsent_lowat "$v" "BBR pairing: cap unsent data per socket at $(human_bytes "$v") (less bufferbloat, lower RAM per idle-reader socket)"
@@ -1069,12 +1118,12 @@ _kz_plan_buffers() {
 
 	local k
 	for k in net.core.rmem_max net.core.wmem_max; do
-		cur=$(kz_live "$k" || echo 0)
+		cur=$(_kz_cur "$k" 0)
 		_kz_want "$k" "$(kz_cap_or_keep "$cur" "$buf" "$cap")" "$why"
 	done
 	local -a r
 	for k in net.ipv4.tcp_rmem net.ipv4.tcp_wmem; do
-		cur=$(kz_live "$k" || echo "4096 131072 6291456")
+		cur=$(_kz_cur "$k" "4096 131072 6291456")
 		read -r -a r <<<"$cur"
 		local dflt=131072
 		[[ "$k" == *wmem ]] && dflt=16384
@@ -1085,7 +1134,7 @@ _kz_plan_buffers() {
 		_kz_want "$k" "$(kz_max "${r[0]:-0}" 4096) $dflt $mx" "TCP autotuning ceiling = core.*mem_max"
 	done
 	for k in net.core.rmem_default net.core.wmem_default; do
-		cur=$(kz_live "$k" || echo 0)
+		cur=$(_kz_cur "$k" 0)
 		_kz_want "$k" "$(kz_max "$cur" "${KZ_DEF[KZ_TIER]}")" "UDP/raw socket default for tier ${KZ_TIER_LABEL[KZ_TIER]}"
 	done
 
@@ -1093,7 +1142,7 @@ _kz_plan_buffers() {
 	local page want curmem maxp
 	page=$(getconf PAGESIZE 2>/dev/null || echo 4096)
 	want=$(kz_tcp_mem "$KZ_MEM_KB" "$KZ_TIER" "$page")
-	curmem=$(kz_live net.ipv4.tcp_mem || echo "0 0 0")
+	curmem=$(_kz_cur net.ipv4.tcp_mem "0 0 0")
 	maxp=$((KZ_MEM_KB * 1024 / page / 4)) # 25% of RAM: anything above is an OOM risk
 	read -r -a r <<<"$curmem"
 	if is_uint "${r[2]:-}" && ((r[2] > maxp)); then
@@ -1113,7 +1162,7 @@ _kz_plan_queues() {
 	sq=$(m_get kernel/softnet_squeeze_window)
 	is_uint "$drops" || drops=0
 	is_uint "$sq" || sq=0
-	cur=$(kz_live net.core.netdev_max_backlog || echo 1000)
+	cur=$(_kz_cur net.core.netdev_max_backlog 1000)
 	t=$(kz_max "$cur" "${KZ_BACKLOG[KZ_TIER]}")
 	if ((drops > 0)); then
 		local d=$((t * 2))
@@ -1139,6 +1188,7 @@ _kz_plan_queues() {
 		_kz_want net.core.netdev_budget "$t" "softirq ran out of budget: $why"
 		cur=$(kz_live net.core.netdev_budget_usecs || echo 2000)
 		if [[ -n "$saved_us" ]]; then t=$saved_us; else t=$(kz_max "$cur" 8000); fi
+		t=$(kz_max "$t" "$(kz_usecs_floor "")") # a smaller one is refused (HZ)
 		_kz_want net.core.netdev_budget_usecs "$t" "same evidence (time_squeeze)"
 	fi
 	return 0
@@ -1209,7 +1259,7 @@ _kz_plan_conntrack() {
 	KZ_CT=1
 	cnt=$(m_get kernel/conntrack_count)
 	pct=$(m_get kernel/conntrack_pct)
-	t=$(kz_conntrack_target "$KZ_MEM_KB" "$cnt" "$cur")
+	t=$(kz_conntrack_target "$KZ_MEM_KB" "$cnt" "$(_kz_cur net.netfilter.nf_conntrack_max "$cur")")
 	_kz_want net.netfilter.nf_conntrack_max "$t" "~5% of RAM at 384 B/entry, >=2x live count ($cnt, ${pct:-0}% full)" -
 	if [[ "${KZ_STATE[net.netfilter.nf_conntrack_max]}" == locked ]]; then
 		_kz_note "conntrack is host-managed here: hash size and load-time options left alone"
@@ -1220,7 +1270,8 @@ _kz_plan_conntrack() {
 	buckets=$(kz_live net.netfilter.nf_conntrack_buckets || read_first_line /sys/module/nf_conntrack/parameters/hashsize 2>/dev/null || echo 0)
 	# max/4, rounded up to the kernel's hash step (whole pages of bucket
 	# heads): the value written is the value read back
-	hb=$(kz_max "$buckets" "$(qz_ct_hash_round "$((t / 4))")")
+	hb=$(_kz_saved net.netfilter.nf_conntrack_buckets)
+	hb=$(kz_max "${hb:-$buckets}" "$(qz_ct_hash_round "$((t / 4))")")
 	if kz_writable net.netfilter.nf_conntrack_buckets; then
 		_kz_want net.netfilter.nf_conntrack_buckets "$hb" "hash buckets = max/4 rounded to the kernel's $(qz_ct_hash_quantum)-bucket step (short chains under load)" -
 	elif ((hb > buckets)) && [[ -w /sys/module/nf_conntrack/parameters/hashsize ]]; then
@@ -1240,9 +1291,9 @@ _kz_plan_conntrack() {
 
 _kz_plan_fs() {
 	local cur
-	cur=$(kz_live fs.file-max || echo 0)
+	cur=$(_kz_cur fs.file-max 0)
 	_kz_want fs.file-max "$(kz_max "$cur" 2097152)" "system-wide fd ceiling above $KZ_NOFILE per process"
-	cur=$(kz_live fs.nr_open || echo 0)
+	cur=$(_kz_cur fs.nr_open 0)
 	_kz_want fs.nr_open "$(kz_max "$cur" "$KZ_NOFILE")" "LimitNOFILE=$KZ_NOFILE must not exceed nr_open"
 	return 0
 }
@@ -1275,7 +1326,7 @@ _kz_plan_rps() {
 		KZ_RPS_BEFORE[${q##*/}]="$m/$(read_first_line "$q/rps_flow_cnt" 2>/dev/null || echo 0)"
 	done
 	local cur
-	cur=$(kz_live net.core.rps_sock_flow_entries || echo 0)
+	cur=$(_kz_cur net.core.rps_sock_flow_entries 0)
 	_kz_want net.core.rps_sock_flow_entries "$(kz_max "$cur" 32768)" "RFS: steer flows to the CPU of their reader (RPS on: $KZ_RPS_WHY)"
 	return 0
 }
@@ -1456,8 +1507,10 @@ _kz_render_sysctl() {
 		printf '# qzop-qdisc:%s\n' "$qd"
 		printf '# qzop-locked:%s\n' "$locked"
 		printf '# qzop-unsupported: %s%s\n' "$(uname -r)" "$KZ_UNSUPPORTED"
+		_kz_net_meta
 		[[ -n "${KZ_T[net.ipv4.ip_local_reserved_ports]:-}" ]] && printf '# qzop-reserved-before: %s\n' "$KZ_RES_BEFORE"
 		for k in "${KZ_KEYS[@]}"; do
+			[[ -z "${KZ_NOPERSIST[$k]:-}" ]] || continue
 			s=${KZ_STATE[$k]}
 			printf '\n# %s\n' "${KZ_WHY[$k]}"
 			case "$s" in
@@ -1545,14 +1598,15 @@ tcp_bbr"
 options nf_conntrack hashsize=$KZ_CT_HASH"
 		fi
 		if ((KZ_CT_MODULE)); then
-			_kz_set_file "$KZ_F_CTUDEV" "$(_kz_hdr "nf_conntrack is loaded after systemd-sysctl at boot: re-apply qzop's sysctls when it appears.")
-ACTION==\"add\", SUBSYSTEM==\"module\", KERNEL==\"nf_conntrack\", RUN+=\"$(kz_sysctl_bin) -q -e -p $KZ_F_SYSCTL\""
+			_kz_set_file "$KZ_F_CTUDEV" "$(_kz_hdr "nf_conntrack is loaded after systemd-sysctl at boot: its own keys (no others) are set when it appears.")
+ACTION==\"add\", SUBSYSTEM==\"module\", KERNEL==\"nf_conntrack\", RUN+=\"$(kz_sysctl_bin) -q -e -r nf_conntrack -p $KZ_F_SYSCTL\""
 		fi
 	fi
 	if ((${#KZ_TXQ[@]})); then
 		_kz_set_file "$KZ_F_TXQ" "$(_kz_render_txq)"
 	fi
 	[[ "$KZ_RPS" == on ]] && _kz_set_file "$KZ_F_RPS" "$(_kz_render_rps)"
+	((KZ_RPST_FILE)) && _kz_set_file "$RA_F_RPSTUN" "$(_kz_render_rpstun)"
 	_kz_set_file "$KZ_F_LIMITS" "$(_kz_hdr "Open-file limits for PAM sessions (shells, cron, su): soft stays low for select()-based tools," \
 		"hard allows raising it on demand. x-ui/backhaul get LimitNOFILE=$KZ_NOFILE in their own unit drop-ins.")
 *    soft nofile $KZ_PAM_SOFT
@@ -1578,7 +1632,7 @@ $(if [[ "$u" == x-ui.service ]]; then printf '[Service]\nLimitNOFILE=%s\n' "$KZ_
 
 # Significant content = non-comment lines + qzop metadata comments.
 _kz_significant() { grep -v '^[[:space:]]*$' | grep -v '^#' || true; }
-_kz_sig_meta() { grep -E '^[^#]|^# qzop-(qdisc|locked|txq|rps|unsupported|reserved-before):' | grep -v '^[[:space:]]*$' || true; }
+_kz_sig_meta() { grep -E '^[^#]|^# qzop-(qdisc|locked|txq|rps|unsupported|reserved-before|fq|optin):' | grep -v '^[[:space:]]*$' || true; }
 
 _kz_file_differs() { # PATH CONTENT
 	local f
@@ -1593,7 +1647,7 @@ _kz_file_differs() { # PATH CONTENT
 kernel_backup_roots() {
 	local p u
 	for p in "$KZ_F_SYSCTL" "$KZ_F_BBR" "$KZ_F_CTMOD" "$KZ_F_CTUDEV" "$KZ_F_TXQ" "$KZ_F_RPS" \
-		"$KZ_F_LIMITS" "$KZ_F_SYSTEMD" "$RA_UNIT_DIR/$RA_TEMPLATE"; do
+		"$KZ_F_LIMITS" "$KZ_F_SYSTEMD" "$RA_UNIT_DIR/$RA_TEMPLATE" "$RA_F_RPSTUN"; do
 		printf 'auto\t%s\t-\n' "$p"
 	done
 	for u in "${KZ_UNITS[@]}"; do
@@ -1620,12 +1674,14 @@ kernel_rollback_scope() {
 	for i in "${KZ_QDISC_IFACES[@]}"; do
 		case "${KZ_QD_BEFORE[$i]:-}" in fq | mq:fq) ;; *) printf 'netdev\tqdisc\t%s\n' "$i" ;; esac
 	done
-	[[ "$KZ_RPS" == on ]] && printf 'netdev\trps\t%s\n' "$KZ_RPS_DEV"
+	[[ "$KZ_RPS" == on ]] && printf 'netdev\trps\t%s\nnetdev\trpsflow\t%s\n' "$KZ_RPS_DEV" "$KZ_RPS_DEV"
+	_kz_net_scope
 	return 0
 }
 
 kernel_plan() {
 	_kz_args "$@"
+	_kz_net_t0
 	audit_collect "$KZ_WINDOW"
 	_kz_reset
 	_kz_evidence
@@ -1633,11 +1689,15 @@ kernel_plan() {
 	_kz_plan_tcp
 	_kz_plan_ports
 	_kz_plan_buffers
+	_kz_plan_udp
+	_kz_plan_orphans
 	_kz_plan_queues
 	_kz_plan_conntrack
 	_kz_plan_fs
 	_kz_plan_rps
 	_kz_plan_netdev
+	_kz_plan_fq
+	_kz_plan_rpstun
 	_kz_plan_limits
 	_kz_render
 
@@ -1675,6 +1735,7 @@ _kz_print_plan() {
 	printf '           softnet drops/squeezes in window: %s/%s, conntrack %s, BBR %s, role %s\n' \
 		"$(m_get kernel/softnet_drop_window)" "$(m_get kernel/softnet_squeeze_window)" \
 		"$( ((KZ_CT)) && echo "$(m_get kernel/conntrack_pct)% full" || echo off)" "$KZ_BBR" "$(m_get role/detected)"
+	for s in "${KZ_EVID[@]}"; do printf '           %s\n' "$s"; done
 
 	printf '\n  %sSysctl%s (live now -> target)\n' "$C_BOLD" "$C_RESET"
 	for k in "${KZ_KEYS[@]}"; do
@@ -1710,6 +1771,8 @@ _kz_print_plan() {
 		printf '  ~ qdisc      %-10s %s %s %s\n' "$i" "${KZ_QD_BEFORE[$i]}" "$QZ_ARROW" "$([[ ${KZ_QD_BEFORE[$i]} == mq:* ]] && echo mq:fq || echo fq)"
 		any=1 KZ_ACTIONS=$((KZ_ACTIONS + 1))
 	done
+	_kz_print_fq
+	_kz_print_rpstun
 	if [[ "$KZ_RPS" == on ]]; then
 		local q need=0
 		for q in "${!KZ_RPS_BEFORE[@]}"; do
@@ -1854,6 +1917,12 @@ _kz_apply_sysctl() {
 				[[ "$k" == net.core.default_qdisc ]] && KZ_QDISC_IFACES=()
 				log_warn "kernel rejected $k = ${KZ_T[$k]} ($KZ_LAST_ERR): keeping '$(kz_live "$k" || echo '?')'"
 				;;
+			net.core.netdev_budget_usecs)
+				# below this kernel's two-tick minimum and HZ was not readable
+				KZ_STATE[$k]=absent
+				locked=$((locked + 1))
+				log_warn "kernel rejected $k = ${KZ_T[$k]} ($KZ_LAST_ERR): keeping '$(kz_live "$k" || echo '?')', not saved"
+				;;
 			*)
 				log_error "sysctl $k = ${KZ_T[$k]}: $KZ_LAST_ERR"
 				errors=$((errors + 1))
@@ -1924,6 +1993,8 @@ _kz_apply_netdev() {
 		done
 		KZ_QDISC_IFACES=("${keep[@]}")
 	fi
+	if have tc; then _kz_apply_fq; fi
+	_kz_apply_rpstun || errors=$((errors + 1))
 	if [[ "$KZ_RPS" == on ]]; then
 		local q
 		for q in /sys/class/net/"$KZ_RPS_DEV"/queues/rx-*; do
@@ -1931,7 +2002,7 @@ _kz_apply_netdev() {
 			printf '%s\n' "$KZ_RPS_FLOW" >"$q/rps_flow_cnt" 2>/dev/null || errors=$((errors + 1))
 		done
 		if ((errors)); then
-			log_error "could not set RPS/RFS on $KZ_RPS_DEV"
+			log_error "could not set RPS/RFS (on $KZ_RPS_DEV)"
 		else
 			log_ok "RPS/RFS on $KZ_RPS_DEV: rps_cpus=$KZ_RPS_MASK rps_flow_cnt=$KZ_RPS_FLOW"
 		fi
@@ -2287,8 +2358,10 @@ kernel_verify() {
 	printf '  %s%-32s %-22s %-22s %-5s %s%s\n' "$C_DIM" SETTING BEFORE "LIVE (read back)" BOOT STATUS "$C_RESET"
 	_kz_v_sysctl
 	_kz_v_qdisc
+	_kz_v_fq
 	_kz_v_txq
 	_kz_v_rps
+	_kz_v_rpstun
 	_kz_v_udev_syntax
 	_kz_v_limits
 	_kz_v_health

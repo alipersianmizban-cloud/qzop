@@ -49,6 +49,7 @@ cmp_spec() {
 	kernel/default_qdisc) echo "info 0 0 default-qdisc" ;;
 	dns/latency_ms) echo "lo 2 0.2 dns-latency-ms" ;;
 	dns/cache_hit_pct) echo "hi 5 0 dns-cache-hit-%" ;;
+	dns/no_wait_pct) echo "hi 5 0 dns-answered-without-wait-%" ;;
 	dns/resolver) echo "info 0 0 dns-resolver" ;;
 	disk/root_used_pct) echo "lo 1 0 disk-used-%" ;;
 	disk/journald_bytes) echo "lo 8388608 0.1 journald-bytes" ;;
@@ -128,16 +129,13 @@ _cmp_dns_latency() {
 	printf '%s\n' "${v[@]}" | sort -n | awk -v ns="$ns" '{ a[NR] = $1 } END { print a[int((NR + 1) / 2)], ns }'
 }
 
-# dnsmasq answered-locally share since its start (one SIGUSR1 dump)
-_cmp_cache_hit() {
-	declare -F _dz_stats >/dev/null || return 0
+# dnsmasq since its start: "ANSWERED_WITHOUT_WAITING% CACHED% STALE%"
+_cmp_dns_nowait() {
+	declare -F _dz_stats_full >/dev/null || return 0
 	qz_svc_active dnsmasq || return 0
-	local st loc fwd
-	st=$(_dz_stats 2>/dev/null || true)
-	loc=$(dz_stat local "$st")
-	fwd=$(dz_stat forwarded "$st")
-	is_uint "$loc" && is_uint "$fwd" && ((loc + fwd > 0)) || return 0
-	awk -v l="$loc" -v f="$fwd" 'BEGIN { printf "%.1f\n", l * 100 / (l + f) }'
+	local st
+	st=$(_dz_stats_full 2>/dev/null || true)
+	dz_nowait "$(dz_stat local "$st")" "$(dz_stat forwarded "$st")" "$(dz_stat stale "$st")" || true
 }
 
 # qz_metrics_collect -> "key<TAB>value" lines for the compare set
@@ -161,8 +159,14 @@ qz_metrics_collect() {
 	local lat="" ns=""
 	read -r lat ns <<<"$(_cmp_dns_latency 2>/dev/null || true)"
 	[[ -n "$lat" ]] && printf '%s\t%s\n%s\t%s\n' dns/latency_ms "$lat" dns/resolver "$ns"
-	v=$(_cmp_cache_hit)
-	[[ -n "$v" ]] && printf '%s\t%s\n' dns/cache_hit_pct "$v"
+	local nw hit stale
+	read -r nw hit stale <<<"$(_cmp_dns_nowait)" || true
+	if [[ -n "${nw:-}" ]]; then
+		printf '%s\t%s\n' dns/no_wait_pct "$nw"
+		# with a stale cache an expired name is no "hit" though nobody waited:
+		# the plain hit ratio would show a drop that is none
+		fcmp "$stale" ">" 0 || printf '%s\t%s\n' dns/cache_hit_pct "$hit"
+	fi
 	for id in "${BH_IDS[@]}"; do
 		u=${BH[$id/unit]:-$id}
 		[[ "$u" == *.service ]] || continue
@@ -207,6 +211,11 @@ cmp_table() {
 		[[ -n "${base[$key]+x}" ]] || order+=("$key")
 		base[$key]=$b
 	done <"$1"
+	# a baseline of qzop <= 1.1.0: without a stale cache the two are the same
+	if [[ -n "${base[dns/cache_hit_pct]:-}" && -z "${base[dns/no_wait_pct]:-}" ]]; then
+		base[dns/no_wait_pct]=${base[dns/cache_hit_pct]}
+		order+=(dns/no_wait_pct)
+	fi
 	while IFS=$'\t' read -r key n; do
 		[[ -n "$key" && "$key" != \#* ]] || continue
 		[[ -n "${base[$key]+x}" || -n "${now[$key]+x}" ]] || order+=("$key")

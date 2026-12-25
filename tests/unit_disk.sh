@@ -162,6 +162,80 @@ if have logrotate; then
 	eq "logrotate -d accepts the rendered stanzas" "$rc/$(grep -c '^error:' <<<"$out" || true)" "0/0"
 fi
 
+# --- v1.2.0: size caps for btmp, syslog and kern.log -------------------------
+cat >"$T/lr2" <<'EOF'
+/var/log/btmp {
+    missingok
+    monthly
+    create 0660 root utmp
+    rotate 1
+}
+/var/log/syslog
+/var/log/mail.log
+{
+	rotate 4
+	weekly
+	minsize 1M
+}
+/var/log/kern.log {
+	maxsize 30M
+	weekly
+}
+EOF
+no_ "sized: the distribution's btmp stanza has no limit" dk_lr_sized /var/log/btmp <"$T/lr2"
+no_ "sized: minsize is no limit" dk_lr_sized /var/log/syslog <"$T/lr2"
+eq "sized: the admin's own maxsize is seen" "$(dk_lr_sized /var/log/kern.log <"$T/lr2")" 30M
+eq "sized: brace on its own line, second path" "$(printf '/a\n/b\n{\n size=5M\n}\n' | dk_lr_sized /b)" 5M
+
+conf=$(dk_syslog_conf 1 1 /usr/lib/rsyslog/rsyslog-rotate "/var/log/syslog /var/log/kern.log")
+eq "caps: btmp on a small disk" "$(dk_syslog_cap /var/log/btmp <<<"$conf")" 10M
+eq "caps: syslog on a small disk" "$(dk_syslog_cap /var/log/syslog <<<"$conf")" 20M
+eq "caps: kern.log shares it" "$(dk_syslog_cap /var/log/kern.log <<<"$conf")" 20M
+big=$(dk_syslog_conf 0 1 /x "/var/log/syslog")
+eq "caps: larger disk" "$(dk_syslog_cap /var/log/btmp <<<"$big")/$(dk_syslog_cap /var/log/syslog <<<"$big")" 20M/50M
+no_ "caps: never copytruncate a syslog file" grep -q copytruncate <<<"$conf"
+no_ "caps: no btmp stanza when it is not ours" grep -q btmp <<<"$(dk_syslog_conf 1 0 /x /var/log/syslog)"
+no_ "caps: no rsyslog stanza without rsyslog" grep -q postrotate <<<"$(dk_syslog_conf 1 1 /x "")"
+if have logrotate && [[ $EUID -eq 0 ]]; then
+	mkdir -p "$T/vl"
+	chmod 0775 "$T/vl"
+	chgrp adm "$T/vl"
+	printf '#!/bin/sh\necho hup >>%s/hup\n' "$T" >"$T/rot"
+	chmod 755 "$T/rot"
+	dk_syslog_conf 1 1 "$T/rot" "/var/log/syslog /var/log/kern.log" | sed "s#/var/log/#$T/vl/#" >"$T/sl.conf"
+	head -c 11M /dev/zero >"$T/vl/btmp"
+	echo older >"$T/vl/btmp.1"
+	head -c 21M /dev/zero >"$T/vl/syslog"
+	echo small >"$T/vl/kern.log"
+	chmod 0660 "$T/vl/btmp"
+	chmod 0640 "$T/vl/syslog"
+	yes_ "rotation: runs in a group-writable log directory" logrotate -s "$T/sl.state" "$T/sl.conf"
+	eq "rotation: btmp and syslog start empty again" "$(stat -c %s "$T/vl/btmp" "$T/vl/syslog" | tr '\n' ' ')" "0 0 "
+	eq "rotation: modes kept" "$(stat -c '%a:%U:%G' "$T/vl/btmp") $(stat -c %a "$T/vl/syslog")" "660:root:utmp 640"
+	yes_ "rotation: the old btmp is compressed" test -f "$T/vl/btmp.1.gz"
+	yes_ "rotation: syslog.1 stays readable (delaycompress)" test -f "$T/vl/syslog.1"
+	eq "rotation: a small kern.log is left alone" "$(cat "$T/vl/kern.log")" small
+	eq "rotation: rsyslog told once" "$(wc -l <"$T/hup")" 1
+	logrotate -s "$T/sl.state" "$T/sl.conf"
+	no_ "rotation: nothing more on the next run" test -e "$T/vl/syslog.2.gz"
+fi
+python3 -I - "$T/btmp" <<'EOF'
+import struct, sys
+R = struct.Struct("=hxxi32s4s32s256shhiii16s20x")
+assert R.size == 384
+with open(sys.argv[1], "wb") as f:
+    for i in range(1000):
+        host = b"203.0.113.7" if i % 10 < 7 else b"198.51.100.%d" % (i % 50)
+        f.write(R.pack(6, 1, b"ssh:notty", b"", b"root" if i % 2 else b"ad\x1b[31mmin", host, 0, 0, 0, 1700000000 + i * 36, 0, b""))
+EOF
+top=$(dk_btmp_top "$T/btmp")
+eq "btmp: records and rate" "$(cut -f1,2 <<<"$top")" $'1000\t100'
+yes_ "btmp: the top source" grep -q $'\t203.0.113.7 70%' <<<"$top"
+no_ "btmp: attacker-chosen names cannot send escape codes" grep -q $'\x1b' <<<"$top"
+yes_ "btmp: one line for the plan" grep -q '^1000 failed logins on record, about 100/hour, from [0-9]* source(s): 203.0.113.7 70%' <<<"$(_dk_btmp_text "$top")"
+: >"$T/empty"
+no_ "btmp: empty file" dk_btmp_top "$T/empty"
+
 # --- v1.0.5: logrotate missing (minimal 26.04 images) ------------------------
 lr_missing() { # INSTALL_RC -> "install=N lr=N rc=N"
 	(

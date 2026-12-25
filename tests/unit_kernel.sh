@@ -54,6 +54,8 @@ source "$REPO/lib/backup.sh"
 source "$REPO/lib/modules.sh"
 # shellcheck source=modules/20-kernel.sh
 source "$REPO/modules/20-kernel.sh"
+# shellcheck source=modules/21-kernel-net.sh
+source "$REPO/modules/21-kernel-net.sh"
 qz_init_colors
 
 # --- RAM tiers / BDP buffers ------------------------------------------------
@@ -428,9 +430,16 @@ ctv=$(
 )
 eq "verify: buckets below target still FAIL (real drift)" "${ctv##*|}" 1
 printf '130560\n' >"$P/net/netfilter/nf_conntrack_buckets"
-eq "re-assert after a tunnel restart: rounding is no drift" "$(qz_sysctl_drift "$T/ctroot$KZ_F_SYSCTL")" ""
+drift() { # what the re-assert engine would write back
+	local QZOP_RA_ROOT=$1
+	ra_load
+	RA_FIXED=() RA_LEFT=() RA_BAD=() RA_DRY=1
+	ra_pass_sysctl
+	echo "${RA_FIXED[*]}"
+}
+eq "re-assert after a tunnel restart: rounding is no drift" "$(QZOP_PROC_SYS=$P drift "$T/ctroot")" ""
 printf '65536\n' >"$P/net/netfilter/nf_conntrack_buckets"
-eq "re-assert: a reset hash is drift" "$(qz_sysctl_drift "$T/ctroot$KZ_F_SYSCTL")" "net.netfilter.nf_conntrack_buckets(65536->130304)"
+eq "re-assert: a reset hash is drift" "$(QZOP_PROC_SYS=$P drift "$T/ctroot")" "net.netfilter.nf_conntrack_buckets(65536->130304)"
 rm -rf -- "$T/ctroot" "$P/net/netfilter"
 unset QZOP_PAGESIZE
 

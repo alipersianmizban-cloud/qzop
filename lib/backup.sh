@@ -19,6 +19,9 @@
 #   state/units.txt       extra units whose run state a module changes (e.g.
 #                         an idle tunnel Phase 4 disables); same treatment
 #   state/netdev.tsv      runtime NIC state: txqueuelen, root qdisc, RPS masks
+#   state/netparam.tsv    (v1.2.0) fq parameters per queue, RPS flow counts,
+#                         ring sizes; a separate file, so that an older qzop
+#                         still reads netdev.tsv and ignores this one
 #   state/metrics.tsv     live metrics measured before the change (baseline
 #                         for `qzop --audit --compare <id>`; not restored)
 #
@@ -288,8 +291,45 @@ bk_netdev_state() {
 	return 0
 }
 
+# What netdev.tsv has no room for (v1.2.0), one fact per line:
+#   fq<TAB>iface<TAB>queue(root|hex number)<TAB>"flow_limit=N limit=N ..."
+#   rpsflow<TAB>iface<TAB>rx-N<TAB>rps_flow_cnt
+#   ring<TAB>iface<TAB>rx|tx<TAB>entries            (real NICs only)
+bk_netparam_state() {
+	local d i q params n r
+	for d in /sys/class/net/*; do
+		i=${d##*/}
+		[[ "$i" == lo ]] && continue
+		if have tc; then
+			while IFS=$'\t' read -r q _ params; do
+				printf 'fq\t%s\t%s\t%s\n' "$i" "$q" "$params"
+			done < <(ra_fq_nodes "$i")
+		fi
+		for q in "$d"/queues/rx-*; do
+			n=$(read_first_line "$q/rps_flow_cnt" 2>/dev/null || true)
+			is_uint "$n" && printf 'rpsflow\t%s\t%s\t%s\n' "$i" "${q##*/}" "$n"
+		done
+		if [[ -e "$d/device" ]]; then
+			r=$(bk_ring_now "$i")
+			[[ -n "$r" ]] && printf 'ring\t%s\trx\t%s\nring\t%s\ttx\t%s\n' "$i" "${r%% *}" "$i" "${r##* }"
+		fi
+	done
+	return 0
+}
+
+# bk_ring_now IFACE -> "RX TX" entries in use now (nothing when unknown)
+bk_ring_now() {
+	have ethtool || return 0
+	run_to 5 ethtool -g "$1" 2>/dev/null | awk '
+		/^Current hardware settings/ { c = 1 }
+		c && $1 == "RX:" { rx = $2 }
+		c && $1 == "TX:" { tx = $2 }
+		END { if (rx ~ /^[0-9]+$/ && tx ~ /^[0-9]+$/) print rx, tx }' || true
+}
+
 _bk_capture_netstate() {
 	mkdir -p -- "$_bk_staging/state"
+	bk_netparam_state >"$_bk_staging/state/netparam.tsv"
 	bk_netdev_state >"$_bk_staging/state/netdev.tsv"
 	_bk_entry netdev "(runtime)" state/netdev.tsv "$(_bk_sha "$_bk_staging/state/netdev.tsv")" - - 0 - \
 		"ifaces=$(wc -l <"$_bk_staging/state/netdev.tsv")"
@@ -454,7 +494,7 @@ backup_create() {
 	_bk_write_json "$id"
 
 	# Integrity list over all stored payloads.
-	(cd -- "$_bk_staging" && { find files sysctl state/netdev.tsv -type f -print0 2>/dev/null || true; } | sort -z | xargs -0 -r sha256sum --) >"$_bk_staging/SHA256SUMS" ||
+	(cd -- "$_bk_staging" && { find files sysctl state/netdev.tsv state/netparam.tsv -type f -print0 2>/dev/null || true; } | sort -z | xargs -0 -r sha256sum --) >"$_bk_staging/SHA256SUMS" ||
 		die "failed to checksum snapshot payload"
 
 	local entries
@@ -663,7 +703,7 @@ declare -ga RB_UNIT=() # "unit|stop" "unit|start" "unit|disable" "unit|enable"
 # whatever else changed (or had drifted) while the snapshot was taken.
 #   root<TAB>kind<TAB>path<TAB>svc   the module's own backup roots
 #   sysctl<TAB>key                   runtime keys it writes
-#   netdev<TAB>txqlen|qdisc|rps<TAB>iface
+#   netdev<TAB>txqlen|qdisc|rps|fq|rpsflow|ring<TAB>iface
 # Snapshots without scope.tsv (--backup, baselines, qzop <= 1.0.4) restore
 # everything they hold, as does --rollback --full.
 RB_SCOPED=0
@@ -947,7 +987,103 @@ _rb_plan_netdev() {
 		_rb_net_in_scope qdisc "$i" && [[ "$qd" != "-" && "$nq" != "-" && "$nq" != "$qd" ]] && RB_NET+=("qdisc|$i|$qd")
 		_rb_net_in_scope rps "$i" && [[ "$rps" != "-" && "${now_rps[$i]}" != "$rps" ]] && RB_NET+=("rps|$i|$rps")
 	done <"$file"
+	_rb_plan_netparam "${file%/*}/netparam.tsv"
 	return 0
+}
+
+# fq parameters worth restoring: quantum and initial_quantum are recorded as
+# evidence only (the kernel derives them from the MTU when it creates the fq,
+# so a tunnel whose MTU changed since would never compare equal)
+_rb_fq_core() { # "k=v k=v ..." -> the same without those two
+	local w out=""
+	for w in $1; do
+		case "$w" in flow_limit=[0-9]* | limit=[0-9]* | buckets=[0-9]* | orphan_mask=[0-9]* | maxrate=[0-9]*) out+="${out:+ }$w" ;; esac
+	done
+	printf '%s\n' "$out"
+}
+
+_rb_plan_netparam() { # NETPARAM_TSV
+	local file=$1 kind i q val e cur
+	local -A now=() qback=()
+	while IFS=$'\t' read -r kind i q val; do
+		now["$kind|$i|$q"]=$val
+	done < <(bk_netparam_state)
+	if [[ ! -r "$file" ]]; then
+		# A snapshot of qzop <= 1.1.0 says nothing about these: at that time
+		# qzop had never set them. What this version set since goes back to what
+		# was there before (its own files, which the rollback is about to
+		# replace, still say what that is).
+		_rb_plan_netparam_old
+		return 0
+	fi
+	for e in "${RB_NET[@]}"; do [[ "$e" == qdisc\|* ]] && qback["${e#qdisc|}"]=1; done
+	while IFS=$'\t' read -r kind i q val; do
+		_rb_net_in_scope "$kind" "$i" || continue
+		cur=${now["$kind|$i|$q"]:-}
+		case "$kind" in
+		fq)
+			val=$(_rb_fq_core "$val")
+			[[ -n "$val" ]] || continue
+			if [[ -n "$cur" ]]; then
+				[[ "$(_rb_fq_core "$cur")" == "$val" ]] && continue
+			else
+				# no fq there now: only when the root qdisc is put back too, and
+				# only what a fresh fq would not have anyway
+				[[ "$val" == "flow_limit=100 limit=10000 buckets=1024 orphan_mask=1023" ]] && continue
+				local k hit=0
+				for k in "${!qback[@]}"; do [[ "$k" == "$i|fq" || "$k" == "$i|mq:fq" ]] && hit=1; done
+				((hit)) || continue
+			fi
+			RB_NET+=("fq|$i|$q $val")
+			;;
+		rpsflow | ring)
+			[[ -n "$cur" && "$cur" != "$val" && "$val" =~ ^[0-9]+$ ]] && RB_NET+=("$kind|$i|$q=$val")
+			;;
+		esac
+	done <"$file"
+	return 0
+}
+
+_rb_plan_netparam_old() {
+	local i q params fl f dev before
+	# a kernel snapshot or a whole-host one; not, say, a DNS module's
+	if _rb_in_scope /etc/sysctl.d/99-qzop-net.conf && ra_load; then
+		for i in "${!RA_FQ[@]}"; do
+			while IFS=$'\t' read -r q _ params; do
+				fl=${params%% *}
+				[[ "${fl#flow_limit=}" == "${RA_FQ[$i]}" ]] && RB_NET+=("fq|$i|$q flow_limit=100")
+			done < <(ra_fq_nodes "$i")
+		done
+	fi
+	f=$QZOP_RA_ROOT/etc/udev/rules.d/99-qzop-nicring.rules
+	if ((!RB_SCOPED)) && [[ -r "$f" ]]; then
+		read -r dev before < <(sed -n 's/^# qzop-ring: dev=\([^ ]*\) .*before=\([0-9]*\)$/\1 \2/p' "$f") || true
+		if [[ -n "${before:-}" && -n "${now["ring|$dev|rx"]:-}" && "${now["ring|$dev|rx"]}" != "$before" ]]; then
+			RB_NET+=("ring|$dev|rx=$before")
+		fi
+	fi
+	return 0
+}
+
+# _rb_restore_fq IFACE QUEUE "k=v ...": on the fq that is there now
+_rb_restore_fq() {
+	local i=$1 q=$2 w par
+	local -a args=()
+	for w in $3; do args+=("${w%%=*}" "${w#*=}"); done
+	((${#args[@]})) || return 0
+	if [[ "$q" == root ]]; then
+		run_to 10 tc qdisc replace dev "$i" root fq "${args[@]}" 2>/dev/null
+		return
+	fi
+	[[ "$q" =~ ^[0-9a-f]+$ ]] || return 1
+	par=$(ra_fq_nodes "$i" | awk -F'\t' -v q="$q" '$1 == q { print $2; exit }')
+	[[ -n "$par" ]] || return 1
+	if [[ "$par" == - ]]; then
+		# below the kernel's own mq: give it a handle first (once per NIC)
+		run_to 10 tc qdisc replace dev "$i" root handle 1: mq 2>/dev/null || return 1
+		par=1:$q
+	fi
+	run_to 10 tc qdisc replace dev "$i" parent "$par" fq "${args[@]}" 2>/dev/null
 }
 
 # _rb_mq_children IFACE KIND: KIND under every queue of the mq root "1:"
@@ -1011,6 +1147,35 @@ _rb_restore_netdev() {
 				printf '%s\n' "${m#*=}" >"/sys/class/net/$i/queues/$q/rps_cpus" 2>/dev/null || errors=$((errors + 1))
 			done
 			log_ok "RPS masks restored on $i"
+			;;
+		rpsflow)
+			if printf '%s\n' "${val#*=}" >"/sys/class/net/$i/queues/${val%%=*}/rps_flow_cnt" 2>/dev/null; then
+				log_ok "rps_flow_cnt $i/${val%%=*} -> ${val#*=}"
+			else
+				log_warn "could not restore rps_flow_cnt on $i/${val%%=*}"
+				errors=$((errors + 1))
+			fi
+			;;
+		fq)
+			if _rb_restore_fq "$i" "${val%% *}" "${val#* }"; then
+				log_ok "fq $i ${val%% *} -> ${val#* }"
+			else
+				log_warn "could not restore the fq parameters on $i (${val%% *}: ${val#* })"
+				errors=$((errors + 1))
+			fi
+			;;
+		ring)
+			# one ioctl, which the driver completes whatever becomes of us
+			q=${val%%=*}
+			run_to 60 ethtool -G "$i" "$q" "${val#*=}" >/dev/null 2>&1 || true
+			cur=$(bk_ring_now "$i")
+			[[ "$q" == rx ]] && cur=${cur%% *} || cur=${cur##* }
+			if [[ "$cur" == "${val#*=}" ]]; then
+				log_ok "ring size $i $q -> $cur (the driver reset the NIC for a moment)"
+			else
+				log_warn "ring size on $i: $q is ${cur:-unknown} (snapshot: ${val#*=})"
+				errors=$((errors + 1))
+			fi
 			;;
 		esac
 	done
@@ -1196,6 +1361,22 @@ _rb_drop_newer() { # SNAP
 		rm -f -- "$d/$u"
 		RB_DAEMON_RELOAD=1
 		log_ok "removed $d/$u (newer than this snapshot)"
+	done
+	# /etc/qzop is not a default backup path: what a later qzop put there
+	local f i m q
+	for f in "$RA_F_RPSTUN" /etc/qzop/99-qzop-syslog.logrotate; do
+		[[ -f "$f" ]] || continue
+		awk -F'\t' -v p="$f" '$2 == p { f = 1 } END { exit !f }' "$QZOP_BACKUP_ROOT/$1/roots.tsv" 2>/dev/null && continue
+		if [[ "$f" == "$RA_F_RPSTUN" ]]; then
+			while IFS=$'\t' read -r u i m; do
+				[[ "$u" == *.service && -n "$i" && -n "$m" ]] || continue
+				for q in "/sys/class/net/$i/queues"/rx-*/rps_cpus; do
+					[[ -w "$q" ]] && printf '0\n' >"$q" 2>/dev/null
+				done || true
+			done <"$f"
+		fi
+		rm -f -- "$f"
+		log_ok "removed $f (newer than this snapshot)"
 	done
 	return 0
 }

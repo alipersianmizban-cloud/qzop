@@ -62,7 +62,7 @@ DZ_DISABLED_MARK="# qzop-disabled (now in 99-qzop-dns.conf): "
 DZ_INCLUDE_LINE="conf-dir=/etc/dnsmasq.d/,*.conf"
 DZ_INCLUDE_MARK="# qzop: load /etc/dnsmasq.d (this dnsmasq.conf did not)"
 # keys whose second definition would silently override ours
-DZ_OVERRIDE_KEYS="cache-size min-cache-ttl neg-ttl no-negcache dns-forward-max resolv-file no-resolv strict-order all-servers"
+DZ_OVERRIDE_KEYS="cache-size min-cache-ttl neg-ttl no-negcache dns-forward-max resolv-file no-resolv strict-order all-servers use-stale-cache"
 
 dz_path() { printf '%s%s\n' "$QZOP_DZ_ROOT" "$1"; }
 
@@ -683,6 +683,44 @@ dz_cache_size() {
 	echo "$size"
 }
 
+# dz_cache_grow SIZE SAVED EVICTED INSERTED AVAIL_KB IRAN VERSION -> cache-size
+# The RAM tier's size is where a small host starts. dnsmasq says itself when
+# that is too small: it throws out entries that had not expired yet. An Iran
+# relay that does (1% of the insertions or more) and has 100 MiB available
+# gets 25000 (the 15000 more entries cost about 3 MiB). What an earlier run
+# saved is kept: with the larger cache the evictions are gone.
+dz_cache_grow() {
+	local size=$1 saved=${2:-0} ev=${3:-0} ins=${4:-0} avail=${5:-0} iran=${6:-0}
+	is_uint "$saved" && ((saved > size && saved <= 25000)) && size=$saved
+	if ((size < 25000 && iran)) && is_uint "$ev" && is_uint "$ins" && is_uint "$avail" &&
+		((ev >= 100 && ev * 100 >= ins && avail >= 102400)); then
+		size=25000
+	fi
+	# dnsmasq before 2.80 clamped it
+	[[ "$(dz_cache_size 8000000 "${7:-}")" == 10000 ]] && size=10000
+	echo "$size"
+}
+
+# dz_ver_ge VERSION MAJOR MINOR
+dz_ver_ge() {
+	[[ "${1:-}" =~ ^([0-9]+)\.([0-9]+) ]] || return 1
+	((BASH_REMATCH[1] > $2 || (BASH_REMATCH[1] == $2 && BASH_REMATCH[2] >= $3)))
+}
+
+# dz_nowait LOCAL FORWARDED [STALE] -> "ANSWERED% CACHED% STALE%": the share of
+# queries that did not wait for an upstream. A stale answer is sent at once and
+# refreshed behind the client's back, so dnsmasq counts it as "forwarded" (and
+# apart, in the SIGUSR1 dump only): local/(local+forwarded) alone would call it
+# a miss. rc 1 = nothing counted yet
+dz_nowait() {
+	local l=$1 f=$2 s=${3:-0}
+	is_uint "$l" && is_uint "$f" || return 1
+	is_uint "$s" || s=0
+	((l + f > 0)) || return 1
+	awk -v l="$l" -v f="$f" -v s="$s" 'BEGIN { if (s > f) s = f; t = l + f
+		printf "%.1f %.1f %.1f\n", (l + s) * 100 / t, l * 100 / t, s * 100 / t }'
+}
+
 # dz_select IRAN "EXISTING..." [FILTERING...] < bench TSV
 # On a kharej exit (IRAN=0) a FILTERING resolver (QZOP_DNS_FILTERING) is a
 # last resort: used only when no unfiltered resolver is healthy, and the
@@ -796,7 +834,8 @@ dz_parse_stats() {
 		split($4, r, "/"); reused = r[1]; ins = r[2]
 		have = 1
 	}
-	$1 == "queries" && $2 == "forwarded" { fwd = $3; loc = $7 }
+	$1 == "queries" && $2 == "forwarded" { fwd = $3; loc = $7; stale = "" }
+	$1 == "queries" && $2 == "answered" && $4 == "stale" { stale = $NF }
 	$1 == "server" && $3 == "queries" && $4 == "sent" {
 		ns++; sv[ns] = $2; sub(/:$/, "", sv[ns]); sent[ns] = $5; rt[ns] = 0; fl[ns] = 0
 		for (i = 6; i <= NF; i++) {
@@ -808,6 +847,7 @@ dz_parse_stats() {
 	END {
 		if (!have) exit 1
 		printf "cache_size=%s\ninsertions=%s\nreused=%s\nforwarded=%s\nlocal=%s\n", cs, ins, reused, fwd + 0, loc + 0
+		if (stale ~ /^[0-9]+$/) printf "stale=%s\n", stale
 		for (i = 1; i <= ns; i++) printf "server=%s sent=%s retried=%s failed=%s\n", sv[i], sent[i], rt[i], fl[i]
 	}'
 }
@@ -868,9 +908,10 @@ dz_hit_judge() {
 	return 0
 }
 
-# dz_live_judge L_BEFORE F_BEFORE L_AFTER F_AFTER -> "STATE<TAB>value<TAB>detail"
+# dz_live_judge L_BEFORE F_BEFORE L_AFTER F_AFTER [S_BEFORE S_AFTER]
+#   -> "STATE<TAB>value<TAB>detail" (S = answered from the stale cache)
 dz_live_judge() {
-	local lb=$1 fb=$2 la=$3 fa=$4 dl df q
+	local lb=$1 fb=$2 la=$3 fa=$4 sb=${5:-} sa=${6:-} dl df ds q
 	if ! is_uint "$lb" || ! is_uint "$fb" || ! is_uint "$la" || ! is_uint "$fa"; then
 		printf 'WARN\tno statistics\tSIGUSR1 dump unreadable\n'
 		return 0
@@ -882,6 +923,13 @@ dz_live_judge() {
 	q=$((dl + df))
 	if ((q == 0)); then
 		printf "WARN\tno new queries / 5 s\tanswers still in xray's own cache\n"
+		return 0
+	fi
+	if is_uint "$sb" && is_uint "$sa"; then
+		ds=$((sa >= sb ? sa - sb : sa))
+		((ds > df)) && ds=$df
+		printf 'OK\t+%d q / 5 s, %d%% without waiting\tcached +%d, stale +%d, waited for an upstream +%d\n' \
+			"$q" "$(((dl + ds) * 100 / q))" "$dl" "$ds" "$((df - ds))"
 		return 0
 	fi
 	printf 'OK\t+%d q / 5 s, %d%% cached\tlocal +%d, forwarded +%d; since start %s%% cached\n' \
@@ -1133,10 +1181,11 @@ _dz_dhclient_running() { have pgrep && pgrep -x 'dhclient' >/dev/null 2>&1; }
 declare -gA DZ_FILE=() DZ_VERDICT=() DZ_VDETAIL=()
 declare -ga DZ_FILE_ORDER=() DZ_PICKS=() DZ_CONFLICTS=() DZ_FOREIGN=() DZ_ADMIN=() DZ_NOTES=() DZ_ACTIONS_L=() DZ_BENCH_ORDER=()
 DZ_QUERIES=5 DZ_FORCE_XUI=0 DZ_NO_XUI=0 DZ_STRATEGY_OPT="" DZ_TAKEOVER=0 DZ_NO_XFB=0 DZ_XUI_FB="" DZ_UP_CHANGED=0 DZ_KEEP_UP=0
-DZ_PLANNED=0 DZ_MODE="" DZ_WHY="" DZ_IRAN=0 DZ_ROLE="" DZ_CACHE=10000 DZ_VER="" DZ_INSTALL=0 DZ_PKG=""
+DZ_PLANNED=0 DZ_MODE="" DZ_WHY="" DZ_IRAN=0 DZ_ROLE="" DZ_CACHE=10000 DZ_STALE=0 DZ_CACHE_WHY="" DZ_VER="" DZ_INSTALL=0 DZ_PKG=""
 DZ_FAST="" DZ_BOOT="" DZ_HOSTS="" DZ_HOSTS_NOTE=""
 DZ_FWD_MAX=4096 # concurrent forwarded queries (dnsmasq default 150)
 DZ_MIN_TTL=60
+: "${QZOP_DNS_STALE:=3600}" # seconds past its TTL a name may be served on an Iran relay (0 = off)
 DZ_NEG_TTL=30
 DZ_INCLUDE=0 DZ_RESOLVED=0 DZ_NM=0 DZ_STRATEGY="UseIPv4" DZ_STRATEGY_WHY="" DZ_FREEDOM="AsIs" DZ_FREEDOM_ORIG=""
 DZ_XUI="absent" DZ_XUI_WHY="" DZ_XUI_BEFORE="-" DZ_XUI_AFTER="-" DZ_XUI_SOURCE="" DZ_SKIP_ALL="" DZ_BEFORE_LINE=""
@@ -1173,6 +1222,11 @@ qzop --tune-dns [--dry-run | --verify] [--yes] [options]
                         one of them still benchmarks healthy (qzop-guardian
                         heals drift with this; upstream switches go through
                         its 2-of-3 re-benchmark instead)
+
+Iran relays also get use-stale-cache: a name that has expired is answered at
+once and refreshed in the background (QZOP_DNS_STALE=seconds in qzop.conf,
+default 3600, 0 = off), and 25000 instead of 10000 cache entries when dnsmasq
+had to evict valid ones and the RAM allows it.
 
 Apply = lock -> benchmark -> plan -> confirm -> snapshot (x-ui.db included)
 -> dnsmasq -> resolv.conf -> x-ui -> verify, with automatic rollback
@@ -1320,6 +1374,38 @@ _dz_plan_upstreams() {
 	return 0
 }
 
+# Cache size and stale cache from the RAM, the version, the role and what the
+# running dnsmasq counted
+_dz_plan_cache() { # MEM_KB
+	local st="" ev=0 ins=0 saved avail base
+	base=$(dz_cache_size "$1" "$DZ_VER")
+	saved=$(sed -n 's/^# qzop-cache: *//p' "$(dz_path "$DZ_F_CONF")" 2>/dev/null | head -n1)
+	if qz_svc_active dnsmasq; then
+		st=$(_dz_stats 2>/dev/null || true)
+		ev=$(dz_stat reused "$st")
+		ins=$(dz_stat insertions "$st")
+	fi
+	avail=$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)
+	DZ_CACHE=$(dz_cache_grow "$base" "${saved:-0}" "${ev:-0}" "${ins:-0}" "${avail:-0}" "$DZ_IRAN" "$DZ_VER")
+	DZ_CACHE_WHY="RAM tier"
+	if ((DZ_CACHE > base)); then
+		if [[ "$saved" == "$DZ_CACHE" ]]; then
+			DZ_CACHE_WHY="kept from an earlier run; ${ev:-0} unexpired entries evicted of ${ins:-0} since its start"
+		else
+			DZ_CACHE_WHY="$ev of $ins insertions threw out an entry that was still valid; $((avail / 1024)) MiB available"
+		fi
+	elif is_uint "$ev" && ((ev > 0)); then
+		DZ_CACHE_WHY="RAM tier; $ev unexpired entries evicted of ${ins:-?} since its start"
+	fi
+	# A relay behind a long, lossy path to its resolvers answers an expired name
+	# at once and refreshes it in the background. 2.90 fixed the first versions.
+	DZ_STALE=0
+	if ((DZ_IRAN)) && is_uint "$QZOP_DNS_STALE" && ((QZOP_DNS_STALE > 0)) && dz_ver_ge "$DZ_VER" 2 90; then
+		DZ_STALE=$QZOP_DNS_STALE
+	fi
+	return 0
+}
+
 _dz_plan_dnsmasq() {
 	DZ_VER=$(_dz_dnsmasq_version)
 	DZ_PKG=$(_dz_pkg_mgr)
@@ -1334,7 +1420,7 @@ _dz_plan_dnsmasq() {
 	local mem
 	mem=$(m_get mem/total_kb)
 	is_uint "$mem" || mem=$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)
-	DZ_CACHE=$(dz_cache_size "$mem" "$DZ_VER")
+	_dz_plan_cache "$mem"
 
 	# Who owns port 53 now? Only loopback-specific owners are compatible.
 	local addr proc _pid
@@ -1424,7 +1510,7 @@ _dz_render_conf() {
 	[[ -n "$before" ]] || before=$DZ_BEFORE_LINE
 	printf '# Generated by qzop %s (Phase 3: local DNS cache). Do not edit:\n' "$QZOP_VERSION"
 	printf '# re-run "qzop --tune-dns" instead. Undo: "qzop --rollback <snapshot>".\n'
-	printf '# Evidence: %s; RAM tier -> cache-size %s; %s\n' "$DZ_WHY" "$DZ_CACHE" "$([[ $DZ_IRAN == 1 ]] && echo "Iran network rules applied" || echo "role ${DZ_ROLE:-?}")"
+	printf '# Evidence: %s; cache-size %s (%s); %s\n' "$DZ_WHY" "$DZ_CACHE" "$DZ_CACHE_WHY" "$([[ $DZ_IRAN == 1 ]] && echo "Iran network rules applied" || echo "role ${DZ_ROLE:-?}")"
 	for s in "${DZ_PICKS[@]}"; do
 		printf '#   %-16s %s\n' "$s" "${DZ_VDETAIL[$s]:-kept}"
 	done
@@ -1441,6 +1527,11 @@ _dz_render_conf() {
 	# URL-tests time out). min-cache-ttl smooths 0-30 s CDN TTLs; a short
 	# neg-ttl keeps NXDOMAIN/NODATA answers from sticking.
 	printf '\ncache-size=%s\nmin-cache-ttl=%s\nneg-ttl=%s\ndns-forward-max=%s\n' "$DZ_CACHE" "$DZ_MIN_TTL" "$DZ_NEG_TTL" "$DZ_FWD_MAX"
+	if ((DZ_STALE)); then
+		printf '\n# Iran relay: a name that expired less than %ss ago is answered from the\n' "$DZ_STALE"
+		printf '# cache at once and refreshed in the background (off: QZOP_DNS_STALE=0)\n'
+		printf 'use-stale-cache=%s\n' "$DZ_STALE"
+	fi
 	printf 'domain-needed\nbogus-priv\n'
 	# SIGUSR1 statistics: the journal under systemd, otherwise a small file
 	has_systemd || printf 'log-facility=%s\n' "$DZ_F_LOG"
@@ -1449,7 +1540,7 @@ _dz_render_conf() {
 _dz_plan_files() {
 	_dz_set_file "$DZ_F_CONF" "$(_dz_render_conf)"
 	if _dz_file_differs "$DZ_F_CONF" "${DZ_FILE[$DZ_F_CONF]}"; then
-		_dz_action "write $DZ_F_CONF (cache-size $DZ_CACHE, upstreams ${DZ_PICKS[*]})"
+		_dz_action "write $DZ_F_CONF (cache-size $DZ_CACHE,$( ((DZ_STALE)) && echo " use-stale-cache=$DZ_STALE,") upstreams ${DZ_PICKS[*]})"
 	fi
 	# Answers cached from resolvers we no longer trust must not be served
 	# for another TTL: a changed upstream set means a cache flush (restart).
@@ -1844,7 +1935,8 @@ _dz_print_plan() {
 	p53=$(_dz_port53 | awk -F'\t' '!s[$1 FS $2]++ { printf "%s%s(%s)", (n++ ? ", " : ""), $1, $2 }' || true)
 	printf '  %sEvidence%s role %s%s, resolv.conf %s, port 53: %s\n' "$C_BOLD" "$C_RESET" "${DZ_ROLE:-?}" \
 		"$( ((DZ_IRAN)) && echo " ${C_YELLOW}(Iran network rules)${C_RESET}")" "$(_dz_resolv_kind)" "${p53:-free}"
-	printf '           dnsmasq %s, cache-size target %s, IPv6 egress %s\n' "${DZ_VER:-not installed}" "$DZ_CACHE" \
+	printf '           dnsmasq %s, cache-size target %s (%s), stale cache %s, IPv6 egress %s\n' "${DZ_VER:-not installed}" "$DZ_CACHE" "$DZ_CACHE_WHY" \
+		"$( ((DZ_STALE)) && echo "$DZ_STALE s" || echo off)" \
 		"$(_dz_ipv6_egress && echo yes || echo no)"
 	printf '\n  %sUpstream benchmark%s (%s queries each + poisoning probe on %s)\n' "$C_BOLD" "$C_RESET" "$DZ_QUERIES" "${QZOP_DNS_POISON_DOMAINS// /, }"
 	for s in "${DZ_BENCH_ORDER[@]}"; do
@@ -1923,7 +2015,7 @@ _dz_install() {
 	# a package that started anyway must not keep a wildcard :53 socket
 	qz_svc stop dnsmasq >/dev/null 2>&1 || true
 	# re-evaluate what the freshly installed package ships
-	DZ_CACHE=$(dz_cache_size "$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)" "$DZ_VER")
+	_dz_plan_cache "$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)"
 	DZ_CONFLICTS=()
 	local f no k
 	while IFS=$'\t' read -r f no k; do
@@ -2245,6 +2337,15 @@ _dz_stats() {
 	dz_chaos_stats || _dz_stats_signal
 }
 
+# With a stale cache only the SIGUSR1 dump tells the stale answers apart
+_dz_stats_full() {
+	if [[ -n "$(_dz_conf_val use-stale-cache "$(dz_path "$DZ_F_CONF")" 2>/dev/null)" ]]; then
+		_dz_stats_signal || dz_chaos_stats
+	else
+		_dz_stats
+	fi
+}
+
 _dz_stats_signal() {
 	local pid since off=0 raw
 	pid=$(_dz_dnsmasq_pid)
@@ -2362,7 +2463,7 @@ dns_verify() {
 	else
 		_dz_vrow "1st query (cache miss)" "-" "$rc1" FAIL "upstream path broken (timeout/SERVFAIL)"
 	fi
-	s2=$(_dz_stats || true)
+	s2=$(_dz_stats_full || true)
 	local hv hstate hdet
 	hv=$(dz_hit_judge "$rc1" "$rc2" "$ms1" "$ms2" "$l1" "$l2" "$f1" "$f2")
 	IFS=$'\t' read -r hstate hdet <<<"$hv"
@@ -2379,6 +2480,15 @@ dns_verify() {
 	else
 		_dz_vrow "cache size" "${b_cache:-?}" "$cs (want $cache)" FAIL "another config overrides cache-size or $DZ_DIR is not loaded"
 	fi
+	# what the clients feel: answered without waiting for an upstream
+	local nw
+	if nw=$(dz_nowait "$(dz_stat local "$s2")" "$(dz_stat forwarded "$s2")" "$(dz_stat stale "$s2")"); then
+		read -r -a nw <<<"$nw"
+		_dz_vrow "answered without waiting" "-" "${nw[0]}% (cached ${nw[1]}%, stale ${nw[2]}%)" OK "since dnsmasq started; goal on a busy relay: >= 90%"
+	fi
+	local stale
+	stale=$(_dz_conf_val use-stale-cache "$conf")
+	[[ -z "$stale" ]] || _dz_vrow "stale cache" "-" "$stale s" OK "$(dz_stat stale "$s2" | grep . || echo 0) answered from it since the start"
 	local line srv sent fl live_ups="" bad=0 extra="" tot_sent=0 tot_fail=0
 	while IFS= read -r line; do
 		[[ "$line" == server=* ]] || continue
@@ -2506,12 +2616,12 @@ dns_verify() {
 	if is_uint "$xe" && ((xe > 0)) && [[ -n "$s2" ]]; then
 		local s3 lv
 		sleep 4
-		s3=$(_dz_stats || true)
+		s3=$(_dz_stats_full || true)
 		# our own counter queries are local answers too
 		local la self
 		la=$(dz_stat local "$s3") self=$(dz_stat self "$s3")
 		if is_uint "$la" && is_uint "$self" && ((la >= self)); then la=$((la - self)); fi
-		lv=$(dz_live_judge "$(dz_stat local "$s2")" "$(dz_stat forwarded "$s2")" "$la" "$(dz_stat forwarded "$s3")")
+		lv=$(dz_live_judge "$(dz_stat local "$s2")" "$(dz_stat forwarded "$s2")" "$la" "$(dz_stat forwarded "$s3")" "$(dz_stat stale "$s2")" "$(dz_stat stale "$s3")")
 		IFS=$'\t' read -r hstate hv hdet <<<"$lv"
 		_dz_vrow "live DNS traffic" "-" "$hv" "$hstate" "$xe xray connections${hdet:+, $hdet}"
 	fi

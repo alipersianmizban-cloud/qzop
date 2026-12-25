@@ -14,6 +14,9 @@
 #   dnsmasq.qzop.log, /var/log/qzop, paths another       copytruncate (xray keeps
 #   logrotate file already covers, dir ownership         its fd), compress, maxsize;
 #                                                       covered paths are skipped
+#   btmp, syslog, kern.log (their distro files only   -> a size cap, checked every
+#   look once a week/month)                             hour by qzop-logrotate.timer;
+#                                                       the distro files stay as is
 #   /var/cache/apt size                              -> apt-get clean (>= 20 MiB)
 #   virtualization, RAM, swap, free space, fs type   -> /swapfile.qzop (1 GiB) on a
 #                                                       VM/bare metal with <= 2 GiB
@@ -23,6 +26,8 @@
 # Files (all qzop-named, rollback removes/restores them):
 #   /etc/systemd/journald.conf.d/99-qzop-journal.conf
 #   /etc/logrotate.d/qzop
+#   /etc/qzop/99-qzop-syslog.logrotate       not in /etc/logrotate.d: logrotate
+#                                            refuses a log listed there twice
 #   /etc/sysctl.d/99-qzop-disk.conf          vm.swappiness (with qzop's swap)
 #   /swapfile.qzop + one "# qzop-managed" line in /etc/fstab
 #   /etc/qzop/99-qzop-disk.state             before-values for the verify table
@@ -38,6 +43,9 @@ qz_module_register disk 4 --tune-disk ready "Disk guardian: journald cap, logrot
 
 DK_F_JOURNAL=/etc/systemd/journald.conf.d/99-qzop-journal.conf
 DK_F_LOGROTATE=/etc/logrotate.d/qzop
+DK_F_SYSLOG=/etc/qzop/99-qzop-syslog.logrotate
+DK_RSYSLOG_ROTATE=/usr/lib/rsyslog/rsyslog-rotate
+: "${QZOP_SYSLOG_CAP:=1}" # 0 = leave btmp/syslog/kern.log to the distribution
 DK_F_SYSCTL=/etc/sysctl.d/99-qzop-disk.conf
 DK_F_STATE=/etc/qzop/99-qzop-disk.state
 DK_F_FSTAB=/etc/fstab
@@ -84,6 +92,80 @@ dk_journal_existing() { # ROOT
 		[[ -n "$x" ]] && v=$x
 	done
 	printf '%s\n' "$v"
+}
+
+# dk_lr_sized PATH < logrotate config: does the stanza that covers PATH already
+# rotate by size (size / maxsize)? Then that is the admin's own choice.
+dk_lr_sized() {
+	local p size line inside=0 hit=0
+	local -a pats=()
+	while IFS= read -r line; do
+		line=${line%%#*}
+		if ((inside == 0)); then
+			read -r -a pats <<<"${line//[\"\{]/ } ${pats[*]:-}"
+		fi
+		if [[ "$line" == *"{"* ]]; then
+			inside=1 hit=0
+			for p in "${pats[@]}"; do
+				# shellcheck disable=SC2053  # a logrotate glob on purpose
+				[[ "$p" == /* && "$1" == $p ]] && hit=1
+			done
+			pats=()
+		elif ((inside && hit)) && [[ "$line" =~ ^[[:space:]]*(max)?size[[:space:]=]+([0-9]+[kMG]?) ]]; then
+			size=${BASH_REMATCH[2]}
+			printf '%s\n' "$size"
+			return 0
+		fi
+		[[ "$line" == *"}"* ]] && inside=0
+	done
+	return 1
+}
+
+# dk_syslog_conf SMALL BTMP(1|0) RSYSLOG_ROTATE "FILES" -> logrotate config
+# The options are the distribution's (Ubuntu 24.04/26.04), with "size" in place
+# of "weekly"/"monthly". No copytruncate: rsyslog reopens its files on HUP, and
+# login/sshd open btmp for every record.
+dk_syslog_conf() {
+	local small=$1 btmp=$2 hup=$3 files=$4 f slog=50M sbt=20M
+	((small)) && slog=20M sbt=10M
+	# /var/log is writable for group syslog: logrotate wants to be told who
+	# owns the logs (same line as in /etc/logrotate.conf)
+	printf 'su root adm\ncreate\n'
+	if ((btmp)); then
+		printf '/var/log/btmp {\n\tsize %s\n\trotate 1\n\tcompress\n\tmissingok\n\tcreate 0660 root utmp\n}\n' "$sbt"
+	fi
+	[[ -n "$files" ]] || return 0
+	for f in $files; do printf '%s\n' "$f"; done
+	printf '{\n\tsize %s\n\trotate 4\n\tmissingok\n\tnotifempty\n\tcompress\n\tdelaycompress\n\tsharedscripts\n' "$slog"
+	printf '\tpostrotate\n\t\t%s\n\tendscript\n}\n' "$hup"
+}
+
+# dk_btmp_top FILE -> "RECORDS<TAB>PER_HOUR<TAB>SOURCES<TAB>TOP3 SOURCES<TAB>TOP3 USERS"
+# of the newest 20000 records (failed logins; fixed 384-byte utmp records)
+dk_btmp_top() {
+	have python3 || return 1
+	run_to 10 python3 -I - "$1" <<'PY' 2>/dev/null
+import collections, os, struct, sys
+R = struct.Struct("=hxxi32s4s32s256shhiii16s20x")
+n = os.path.getsize(sys.argv[1]) // R.size
+with open(sys.argv[1], "rb") as f:
+    f.seek(max(0, n - 20000) * R.size)
+    data = f.read(20000 * R.size)
+hosts, users, times = collections.Counter(), collections.Counter(), []
+def text(b):
+    s = b.split(b"\0")[0].decode("ascii", "replace")
+    return "".join(c if c.isalnum() or c in ".:-_@" else "?" for c in s)[:40]
+for i in range(0, len(data) - R.size + 1, R.size):
+    r = R.unpack_from(data, i)
+    hosts[text(r[5]) or "local"] += 1
+    users[text(r[4]) or "-"] += 1
+    times.append(r[9] & 0xffffffff)
+if not times:
+    sys.exit(1)
+hours = max((max(times) - min(times)) / 3600.0, 1 / 60)
+top = lambda c: ", ".join("%s %d%%" % (k, v * 100 // len(times)) for k, v in c.most_common(3))
+print("%d\t%d\t%d\t%s\t%s" % (n, len(times) / hours, len(hosts), top(hosts), top(users)))
+PY
 }
 
 # dk_swap_decision CONTAINER MEM_KB SWAP_KB FREE_BYTES FSTYPE -> "create|skip reason"
@@ -253,6 +335,8 @@ declare -gA DK_FILE=() DK_BEFORE=()
 declare -ga DK_FILE_ORDER=() DK_ACTIONS_L=() DK_NOTES=() DK_LR_PATHS=() DK_LR_SKIPPED=() DK_BIG_LOGS=()
 DK_PLANNED=0 DK_NO_SWAP=0 DK_NO_APT=0
 DK_JTARGET="" DK_JWHY="" DK_JOURNAL=0 DK_VACUUM=0 DK_LR=0 DK_LR_INSTALL=0 DK_APT=0 DK_SWAP=0 DK_SWAP_WHY="" DK_SMALL=0
+declare -ga DK_SL_FILES=()
+DK_SL=0 DK_SL_NOW=0 DK_SL_RM=0 DK_SL_UNIT=0 DK_BTMP=""
 DK_CTR="none" DK_VIRT="" DK_MEM=0 DK_SWAPKB=0 DK_FS="" DK_SIZE=0 DK_FREE=0 DK_JUSE=0 DK_APTB=0 DK_ROTATE_NOW=0
 
 disk_usage() {
@@ -264,6 +348,10 @@ qzop --tune-disk [--dry-run | --verify] [--yes] [--no-swap] [--no-apt-clean]
                     free space before/after
   --no-swap         never create the swapfile
   --no-apt-clean    leave the package cache alone
+
+btmp, syslog and kern.log get a size cap next to the distribution's own
+rotation (which only looks once a week or month). QZOP_SYSLOG_CAP=0 in
+/etc/qzop/qzop.conf turns that off.
 EOF
 }
 
@@ -285,6 +373,7 @@ _dk_args() {
 
 _dk_reset() {
 	DK_FILE=() DK_FILE_ORDER=() DK_ACTIONS_L=() DK_NOTES=() DK_LR_PATHS=() DK_LR_SKIPPED=() DK_BIG_LOGS=()
+	DK_SL=0 DK_SL_NOW=0 DK_SL_RM=0 DK_SL_UNIT=0 DK_BTMP="" DK_SL_FILES=()
 	DK_JOURNAL=0 DK_VACUUM=0 DK_LR=0 DK_LR_INSTALL=0 DK_APT=0 DK_SWAP=0 DK_ROTATE_NOW=0
 	return 0
 }
@@ -422,6 +511,116 @@ $body"
 	return 0
 }
 
+# System logs: what fills them, and a size cap the hourly timer enforces
+_dk_plan_syslog() {
+	local f sz btmp=0 files="" cap st="" all big=0
+	local -a big_l=()
+	if [[ -s /var/log/btmp ]] && (($(stat -c %s /var/log/btmp 2>/dev/null || echo 0) > 1048576)); then
+		DK_BTMP=$(dk_btmp_top /var/log/btmp || true)
+	fi
+	if ((QZOP_SYSLOG_CAP == 0)); then
+		if [[ -f "$(dk_path "$DK_F_SYSLOG")" ]]; then
+			DK_SL_RM=1
+			_dk_action "remove $DK_F_SYSLOG (QZOP_SYSLOG_CAP=0)"
+		fi
+		return 0
+	fi
+	have logrotate || return 0
+	all=$(cat /etc/logrotate.conf /etc/logrotate.d/* 2>/dev/null || true)
+	if grep -qE '^[[:space:]]*dateext' <<<"$all"; then
+		_dk_note "btmp/syslog size cap skipped: logrotate names rotated logs by date here (dateext), one per day"
+		return 0
+	fi
+	if [[ -e /var/log/btmp ]] && getent group utmp >/dev/null; then
+		if st=$(dk_lr_sized /var/log/btmp <<<"$all"); then
+			_dk_note "/var/log/btmp already has a size limit ($st) in its own logrotate file: left to it"
+		else
+			btmp=1 DK_SL_FILES+=(/var/log/btmp)
+		fi
+	fi
+	if [[ -x "$DK_RSYSLOG_ROTATE" ]] && getent group adm >/dev/null; then
+		for f in /var/log/syslog /var/log/kern.log; do
+			[[ -e "$f" ]] || continue
+			if st=$(dk_lr_sized "$f" <<<"$all"); then
+				_dk_note "$f already has a size limit ($st) in its own logrotate file: left to it"
+			else
+				files+=" $f" DK_SL_FILES+=("$f")
+			fi
+		done
+	fi
+	((${#DK_SL_FILES[@]})) || return 0
+	_dk_set_file "$DK_F_SYSLOG" "$(_dk_hdr "size caps between the distribution's weekly/monthly rotations; the files in" \
+		"/etc/logrotate.d are not touched. Run every hour by qzop-logrotate.timer." \
+		"Off: QZOP_SYSLOG_CAP=0 in /etc/qzop/qzop.conf, then qzop --tune-disk.")
+$(dk_syslog_conf "$DK_SMALL" "$btmp" "$DK_RSYSLOG_ROTATE" "${files# }")"
+	if _dk_differs "$DK_F_SYSLOG" "${DK_FILE[$DK_F_SYSLOG]}"; then
+		DK_SL=1
+		_dk_action "write $DK_F_SYSLOG (size caps for ${DK_SL_FILES[*]}), check with logrotate -d"
+	fi
+	for f in "${DK_SL_FILES[@]}"; do
+		sz=$(stat -c %s -- "$f" 2>/dev/null || echo 0)
+		cap=$(dk_syslog_cap "$f" <<<"${DK_FILE[$DK_F_SYSLOG]}")
+		if ((sz > $(dk_bytes "$cap"))); then big_l+=("$f ($(human_bytes "$sz"), cap $cap)") big=1; fi
+	done
+	if ((big)); then
+		DK_SL_NOW=1
+		_dk_action "rotate now (over the cap): ${big_l[*]}"
+	fi
+	# the hourly service of an older qzop does not read this file yet
+	f=$(dk_path "$GD_UNIT_DIR/$GD_LR_SVC")
+	if [[ -f "$f" ]] && ! grep -qF "$DK_F_SYSLOG" "$f"; then
+		DK_SL_UNIT=1
+		_dk_action "update $GD_UNIT_DIR/$GD_LR_SVC (reads $DK_F_SYSLOG too)"
+	elif [[ ! -f "$f" ]]; then
+		_dk_note "the size caps are enforced by qzop-logrotate.timer, which comes with: qzop --guardian"
+	fi
+	return 0
+}
+
+# dk_syslog_cap PATH < config -> its "size" value
+dk_syslog_cap() { awk -v p="$1" '$1 == p { on = 1 } on && $1 == "size" { print $2; exit }'; }
+
+_dk_btmp_text() { # "records<TAB>rate..." -> one line
+	local n rate src top users
+	IFS=$'\t' read -r n rate src top users <<<"$1"
+	printf '%s failed logins on record, about %s/hour, from %s source(s): %s; as %s' "$n" "$rate" "$src" "$top" "$users"
+}
+
+_dk_apply_syslog() {
+	local out f live
+	f=$(dk_path "$DK_F_SYSLOG")
+	if ((DK_SL_RM)); then
+		rm -f -- "$f"
+		log_ok "removed $DK_F_SYSLOG"
+		return 0
+	fi
+	# logrotate was installed a moment ago: it could not be planned for before
+	[[ -n "${DK_FILE[$DK_F_SYSLOG]:-}" ]] || _dk_plan_syslog
+	((DK_SL || DK_SL_NOW || DK_SL_UNIT)) || return 0
+	if ((DK_SL)); then _dk_write "$DK_F_SYSLOG"; fi
+	if ! out=$(run_to 60 logrotate -d "$f" 2>&1) || grep -q '^error:' <<<"$out"; then
+		log_error "logrotate -d rejects $DK_F_SYSLOG: $(grep -m1 '^error:' <<<"$out" || echo "rc != 0")"
+		return 1
+	fi
+	if ((DK_SL)); then log_ok "logrotate: $DK_F_SYSLOG accepted (logrotate -d)"; fi
+	if ((DK_SL_UNIT)); then
+		_gd_render_units
+		live=$(dk_path "$GD_UNIT_DIR/$GD_LR_SVC")
+		printf '%s\n' "${GD_FILE[$GD_UNIT_DIR/$GD_LR_SVC]}" | qz_write_file "$live" 0644
+		if has_systemd; then run_to 60 systemctl daemon-reload || true; fi
+		log_ok "$GD_LR_SVC reads $DK_F_SYSLOG too"
+	fi
+	if ((DK_SL_NOW)); then
+		mkdir -p -- "${GD_LR_STATE%/*}"
+		if run_to 300 logrotate -s "$GD_LR_STATE.syslog" "$f" 2>/dev/null; then
+			log_ok "system logs over their cap rotated"
+		else
+			log_warn "logrotate reported an error for $DK_F_SYSLOG"
+		fi
+	fi
+	return 0
+}
+
 _dk_plan_apt() {
 	((DK_NO_APT)) && return 0
 	have apt-get || return 0
@@ -463,7 +662,8 @@ vm.swappiness = $DK_SWAPPINESS"
 }
 
 disk_backup_roots() {
-	printf 'auto\t%s\t-\n' "$DK_F_STATE" "$DK_F_JOURNAL" "$DK_F_LOGROTATE" "$DK_F_SYSCTL" "$DK_F_FSTAB"
+	printf 'auto\t%s\t-\n' "$DK_F_STATE" "$DK_F_JOURNAL" "$DK_F_LOGROTATE" "$DK_F_SYSLOG" "$DK_F_SYSCTL" "$DK_F_FSTAB" \
+		"$GD_UNIT_DIR/$GD_LR_SVC"
 	# existence only: rollback swaps it off and removes it; never copied
 	printf 'noclone\t%s\t-\n' "$DK_SWAPFILE"
 }
@@ -480,6 +680,7 @@ disk_plan() {
 	_dk_evidence
 	_dk_plan_journal
 	_dk_plan_logrotate
+	_dk_plan_syslog
 	_dk_plan_apt
 	_dk_plan_swap
 	DK_PLANNED=1
@@ -496,6 +697,8 @@ _dk_print_plan() {
 		"$(human_bytes $((DK_MEM * 1024)))" "$(human_bytes $((DK_SWAPKB * 1024)))" "$DK_VIRT" \
 		"$([[ $DK_CTR != none ]] && echo " (container: $DK_CTR)")"
 	printf '           journal %s, apt cache %s\n' "$(human_bytes "$DK_JUSE")" "$(human_bytes "$DK_APTB")"
+	[[ -z "$DK_BTMP" ]] || printf '  %sbtmp%s     %s\n           %sqzop does not touch sshd: who may log in is your decision%s\n' \
+		"$C_BOLD" "$C_RESET" "$(_dk_btmp_text "$DK_BTMP")" "$C_DIM" "$C_RESET"
 	printf '  %sjournald%s %s\n' "$C_BOLD" "$C_RESET" "${DK_JWHY:--}"
 	printf '  %sswap%s     %s\n' "$C_BOLD" "$C_RESET" "${DK_SWAP_WHY:--}"
 	printf '\n  %sActions%s\n' "$C_BOLD" "$C_RESET"
@@ -656,6 +859,7 @@ disk_apply() {
 	((DK_PLANNED)) || disk_plan "$@" || true
 	_dk_apply_journal || return 1
 	_dk_apply_logrotate || return 1
+	_dk_apply_syslog || return 1
 	_dk_apply_apt
 	_dk_apply_swap || return 1
 	# keep the first run's "before" values on re-runs
@@ -765,6 +969,38 @@ disk_verify() {
 		_dk_vrow "logrotate" "-" "not installed" WARN "$DK_F_LOGROTATE is inert"
 	else
 		_dk_vrow "logrotate" "-" "not managed" SKIP
+	fi
+
+	# system logs (btmp, syslog, kern.log)
+	lf=$(dk_path "$DK_F_SYSLOG")
+	if [[ -f "$lf" ]] && have logrotate; then
+		local cap sz lst
+		if out=$(run_to 60 logrotate -d "$lf" 2>&1) && ! grep -q '^error:' <<<"$out"; then
+			_dk_vrow "system log caps" "-" "valid" OK "$DK_F_SYSLOG"
+		else
+			_dk_vrow "system log caps" "-" "rejected" FAIL "$(grep -m1 '^error:' <<<"$out" || true)"
+		fi
+		if has_systemd; then
+			if ! qz_svc_active "$GD_LR_TIMER"; then
+				_dk_vrow "  checked every hour" "-" "no" WARN "$GD_LR_TIMER is off: qzop --guardian"
+			elif ! grep -qF "$DK_F_SYSLOG" "$(dk_path "$GD_UNIT_DIR/$GD_LR_SVC")" 2>/dev/null; then
+				_dk_vrow "  checked every hour" "-" "no" WARN "$GD_LR_SVC is from an older qzop: re-run qzop --tune-disk"
+			else
+				_dk_vrow "  checked every hour" "-" "$GD_LR_TIMER" OK
+			fi
+		fi
+		while read -r lst; do
+			[[ -f "$lst" ]] || continue
+			sz=$(stat -c %s -- "$lst" 2>/dev/null || echo 0)
+			cap=$(dk_syslog_cap "$lst" <"$lf")
+			if ((sz > $(dk_bytes "$cap") * 2)); then
+				_dk_vrow "  ${lst##*/}" "-" "$(human_bytes "$sz")" WARN "over 2 x its cap $cap: rotated within the hour"
+			else
+				_dk_vrow "  ${lst##*/}" "-" "$(human_bytes "$sz")" OK "cap $cap"
+			fi
+		done < <(grep -oE '^/var/log/[^ ]+' "$lf")
+	else
+		_dk_vrow "system log caps" "-" "not managed" SKIP
 	fi
 
 	_dk_vrow "apt cache" "$(_dk_hb "${st[apt]:-}")" "$(human_bytes "$(_dk_apt_cache)")" INFO

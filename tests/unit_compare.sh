@@ -83,6 +83,9 @@ tbl=$(cmp_table "$T/base.tsv" "$T/now.tsv")
 eq "table rows" "$(wc -l <<<"$tbl" | tr -d ' ')" 4
 eq "table: score" "$(grep '^score/total' <<<"$tbl")" $'score/total\t70\t88\tIMPROVED'
 eq "table: gone metric" "$(grep '^dns/latency_ms' <<<"$tbl")" $'dns/latency_ms\t40\t-\tN/A'
+printf 'dns/cache_hit_pct\t70.0\n' >"$T/old.tsv"
+printf 'dns/no_wait_pct\t93.0\n' >"$T/new.tsv"
+eq "table: a v1.1 hit ratio is the baseline of 'answered without waiting'" "$(cmp_table "$T/old.tsv" "$T/new.tsv" | grep no_wait)" $'dns/no_wait_pct\t70.0\t93.0\tIMPROVED'
 eq "table: new metric" "$(grep '^dns/cache_hit_pct' <<<"$tbl")" $'dns/cache_hit_pct\t-\t91.0\tN/A'
 eq "table: tunnel" "$(grep '^tunnel/' <<<"$tbl" | cut -f4)" IMPROVED
 eq "table keeps baseline order" "$(cut -f1 <<<"$tbl" | head -n1)" score/total

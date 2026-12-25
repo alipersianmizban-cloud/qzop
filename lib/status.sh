@@ -204,7 +204,7 @@ _st_dns() {
 		[[ -n "$u1" ]] && read -r urc ums _ <<<"$(dz_query "$u1" "$dom" 2 || echo timeout)"
 	fi
 	read -r rc ms _ <<<"$r"
-	hit=$(_cmp_cache_hit 2>/dev/null || true)
+	hit=$(_cmp_dns_nowait 2>/dev/null || true)
 	det="dnsmasq up, cache "
 	if [[ "$rc" == 0 ]] && is_num "$ms"; then det+="${ms} ms"; else det+="no answer"; st=FAIL; fi
 	if [[ -n "${u1:-}" ]]; then
@@ -215,7 +215,11 @@ _st_dns() {
 			[[ "$st" == OK ]] && st=WARN
 		fi
 	fi
-	det+=", hit ratio ${hit:-?}%, upstreams ${up:-?}"
+	local nw="" cached="" stale=""
+	read -r nw cached stale <<<"$hit" || true
+	det+=", answered without waiting ${nw:-?}%"
+	if [[ -n "$stale" ]] && fcmp "$stale" ">" 0; then det+=" (cached ${cached}% + stale ${stale}%)"; fi
+	det+=", upstreams ${up:-?}"
 	if [[ "$ns" != 127.0.0.1 ]]; then
 		[[ "$st" == OK ]] && st=WARN
 		det+=", resolv.conf -> ${ns:-none} (drift)"

@@ -570,35 +570,35 @@ setproc net/core/rmem_max 268435456
 setproc net/core/wmem_max 268435456
 setproc net/ipv4/tcp_congestion_control cubic
 printf '4096\t131072\t67108864\n' >"$PS/net/ipv4/tcp_rmem"
-cat >"$T/sysctl" <<EOF
-#!/usr/bin/env bash
-# fake sysctl -q -e -p FILE: writes the file's values into the fake /proc/sys
-printf '%s\n' "\$*" >>"$T/sysctl.calls"
-f=\${!#}
-while IFS='=' read -r k v; do
-	k=\${k//[[:space:]]/}; k=\${k#-}
-	[[ -n "\$k" && "\$k" != \#* ]] || continue
-	p="$PS/\${k//.//}"
-	[[ -e "\$p" ]] || continue
-	read -r -a w <<<"\$v"
-	(IFS=\$'\t'; printf '%s\n' "\${w[*]}") >"\$p"
-done <"\$f"
-EOF
-chmod +x "$T/sysctl"
-QZOP_KZ_ROOT=$KR QZOP_PROC_SYS=$PS QZOP_SYSCTL_BIN=$T/sysctl
-eq "drift: the three keys Backhaul_Premium overwrote" "$(qz_sysctl_drift "$KR/etc/sysctl.d/99-qzop-net.conf")" \
+setproc net/ipv4/ip_local_reserved_ports 1,2005,7000-7010
+printf 'net.ipv4.ip_local_reserved_ports = 1,2005\n' >>"$KR/etc/sysctl.d/99-qzop-net.conf"
+drift() { # what the engine would write back
+	local QZOP_RA_ROOT=$KR
+	ra_load
+	RA_FIXED=() RA_LEFT=() RA_BAD=() RA_DRY=1
+	ra_pass_sysctl
+	echo "${RA_FIXED[*]}"
+}
+QZOP_KZ_ROOT=$KR QZOP_PROC_SYS=$PS
+eq "drift: the three keys Backhaul_Premium overwrote" "$(drift)" \
 	"net.core.rmem_max(268435456->67108864) net.core.wmem_max(268435456->67108864) net.ipv4.tcp_congestion_control(cubic->bbr)"
 out=$(qz_sysctl_reassert backhaul-premium.service 2>&1)
-yes_ "reassert: sysctl -p on 99-qzop-net.conf" grep -q -- "-p $KR/etc/sysctl.d/99-qzop-net.conf" "$T/sysctl.calls"
+eq "reassert: a reservation somebody else made since survives" "$(cat "$PS/net/ipv4/ip_local_reserved_ports")" 1,2005,7000-7010
 eq "reassert: rmem_max back" "$(cat "$PS/net/core/rmem_max")" 67108864
 eq "reassert: congestion control back" "$(cat "$PS/net/ipv4/tcp_congestion_control")" bbr
 yes_ "reassert: the overwritten keys are logged" grep -q 'backhaul-premium.service changed kernel settings qzop measured: net.core.rmem_max(268435456->67108864)' <<<"$out"
-eq "drift: none after" "$(qz_sysctl_drift "$KR/etc/sysctl.d/99-qzop-net.conf")" ""
+eq "drift: none after" "$(drift)" ""
 out=$(qz_sysctl_reassert backhaul.service 2>&1)
 eq "reassert with nothing overwritten: silent" "$out" ""
-rm -f "$KR/etc/sysctl.d/99-qzop-net.conf" "$T/sysctl.calls"
+# shellcheck source=/dev/null
+source "$REPO/modules/20-kernel.sh"
+setproc net/ipv4/ip_local_reserved_ports 7000-7010
+qz_sysctl_reassert backhaul.service >/dev/null 2>&1
+eq "reassert: ours missing: added to what is there" "$(cat "$PS/net/ipv4/ip_local_reserved_ports")" 1,2005,7000-7010
+rm -f "$KR/etc/sysctl.d/99-qzop-net.conf"
+setproc net/core/rmem_max 1
 qz_sysctl_reassert backhaul.service
-no_ "no qzop kernel file (not tuned / rolled back): sysctl not run" test -e "$T/sysctl.calls"
+eq "no qzop kernel file (not tuned / rolled back): nothing written" "$(cat "$PS/net/core/rmem_max")" 1
 
 # shellcheck disable=SC2016 # a literal "$u": the call as written in the modules
 RPAT='qz_sysctl_reassert "$u"'
@@ -608,14 +608,14 @@ eq "40-backhaul restart path re-applies twice" "$(sed -n '/^_bt_restart_one() {/
 eq "40-backhaul revert path re-applies" "$(sed -n '/^_bt_revert_one() {/,/^}/p' "$REPO/modules/40-backhaul.sh" | grep -cF "$RPAT")" 1
 eq "guardian tunnel restart re-applies" "$(sed -n '/^_gd_tunnel_restart() {/,/^}/p' "$REPO/modules/50-guardian.sh" | grep -cF "$RPAT")" 2
 yes_ "rollback restart of backhaul units re-applies" grep -q 'backhaul\*.*qz_sysctl_reassert' "$REPO/lib/backup.sh"
-QZOP_KZ_ROOT="" QZOP_PROC_SYS=/proc/sys QZOP_SYSCTL_BIN=sysctl
+QZOP_KZ_ROOT="" QZOP_PROC_SYS=/proc/sys
 
 # end to end through _bt_restart_one with a fake unit (systemd-free stubs)
 KR=$T/kroot2
 mkdir -p "$KR/etc/sysctl.d"
 printf 'net.core.rmem_max = 67108864\n' >"$KR/etc/sysctl.d/99-qzop-net.conf"
 setproc net/core/rmem_max 67108864
-QZOP_KZ_ROOT=$KR QZOP_PROC_SYS=$PS QZOP_SYSCTL_BIN=$T/sysctl
+QZOP_KZ_ROOT=$KR QZOP_PROC_SYS=$PS
 qz_svc() { [[ "$1" == restart ]] && echo 268435456 >"$PS/net/core/rmem_max"; return 0; } # BALANCED profile
 qz_svc_active() { return 0; }
 _bt_unit_pid() { echo 4242; }
@@ -629,7 +629,7 @@ declare -A BH=([bhp/unit]=backhaul-premium.service)
 BT_IF[bhp]=bhtun0 BT_VERD[bhp]=IDLE BT_CUR[bhp]=1420 BT_NEW[bhp]=1380
 yes_ "restart_one succeeds" _bt_restart_one bhp >/dev/null 2>&1
 eq "restart_one: Backhaul_Premium's 256 MiB rmem_max replaced by qzop's" "$(cat "$PS/net/core/rmem_max")" 67108864
-QZOP_KZ_ROOT="" QZOP_PROC_SYS=/proc/sys QZOP_SYSCTL_BIN=sysctl
+QZOP_KZ_ROOT="" QZOP_PROC_SYS=/proc/sys
 
 # --- v1.0.5: several tunnels on one exit -------------------------------------
 own() { # "ID PID SRC IFACES CONFIG" ... -> "ID=ifaces|collides;..."
