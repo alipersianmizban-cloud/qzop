@@ -1279,7 +1279,14 @@ t_converge() {
 	strict_noop "after other traffic" "$BIN" --converge --yes
 	must "saved values kept" [ "$(saved net.core.rmem_max)" == "$n" ]
 
-	# (4) one file of each step missing, and every step fails: all as it was
+	# (4) one file of each step missing, and every step fails: all as it was.
+	# The timer goes on, but checks nothing: it would repair the drift first
+	mkdir -p /etc/qzop
+	printf 'QZOP_GUARD_CHECKS=,\n' >>/etc/qzop/qzop.conf
+	for n in $(seq 60); do
+		[[ "$(prop qzop-guardian.service ActiveState)" != inactive ]] || break
+		sleep 1
+	done
 	drift_all() {
 		rm -f -- /etc/security/limits.d/99-qzop-nofile.conf "$U/backhaulqa.service.d/99-qzop.conf" /etc/logrotate.d/qzop
 		sed -i '/^cache-size=/d' "$CONF"
