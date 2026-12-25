@@ -94,10 +94,10 @@ dk_journal_existing() { # ROOT
 	printf '%s\n' "$v"
 }
 
-# dk_lr_sized PATH < logrotate config: does the stanza that covers PATH already
-# rotate by size (size / maxsize)? Then that is the admin's own choice.
-dk_lr_sized() {
-	local p size line inside=0 hit=0
+# dk_lr_opt PATH REGEX < logrotate config -> the first line of the stanza that
+# covers PATH which matches REGEX (rc 1 = none)
+dk_lr_opt() {
+	local p line inside=0 hit=0
 	local -a pats=()
 	while IFS= read -r line; do
 		line=${line%%#*}
@@ -111,9 +111,8 @@ dk_lr_sized() {
 				[[ "$p" == /* && "$1" == $p ]] && hit=1
 			done
 			pats=()
-		elif ((inside && hit)) && [[ "$line" =~ ^[[:space:]]*(max)?size[[:space:]=]+([0-9]+[kMG]?) ]]; then
-			size=${BASH_REMATCH[2]}
-			printf '%s\n' "$size"
+		elif ((inside && hit)) && [[ "$line" =~ $2 ]]; then
+			trim "$line"
 			return 0
 		fi
 		[[ "$line" == *"}"* ]] && inside=0
@@ -121,16 +120,36 @@ dk_lr_sized() {
 	return 1
 }
 
-# dk_syslog_conf SMALL BTMP(1|0) RSYSLOG_ROTATE "FILES" -> logrotate config
+# dk_lr_sized PATH < config -> its size limit (size / maxsize): the admin's own
+# choice then
+dk_lr_sized() {
+	local l
+	l=$(dk_lr_opt "$1" '^[[:space:]]*(max)?size[[:space:]=]+[0-9]+[kMG]?') || return 1
+	sed -E 's/^(max)?size[ \t=]+//' <<<"$l"
+}
+
+# dk_lr_dated PATH < config: are its rotated logs named by date? Set for all
+# logs (outside any stanza) or in the stanza of PATH
+dk_lr_dated() {
+	local all
+	all=$(cat)
+	awk '/^[ \t]*#/ { next } { o = gsub(/\{/, "{"); c = gsub(/\}/, "}") }
+		d == 0 && !o && $1 == "dateext" { f = 1 } { d += o - c } END { exit !f }' <<<"$all" && return 0
+	dk_lr_opt "$1" '^[[:space:]]*dateext[[:space:]]*$' <<<"$all" >/dev/null
+}
+
+# dk_syslog_conf SMALL BTMP(1|0) RSYSLOG_ROTATE "FILES" [DATED] -> logrotate config
 # The options are the distribution's (Ubuntu 24.04/26.04), with "size" in place
 # of "weekly"/"monthly". No copytruncate: rsyslog reopens its files on HUP, and
 # login/sshd open btmp for every record.
 dk_syslog_conf() {
-	local small=$1 btmp=$2 hup=$3 files=$4 f slog=50M sbt=20M
+	local small=$1 btmp=$2 hup=$3 files=$4 dated=${5:-0} f slog=50M sbt=20M
 	((small)) && slog=20M sbt=10M
 	# /var/log is writable for group syslog: logrotate wants to be told who
 	# owns the logs (same line as in /etc/logrotate.conf)
 	printf 'su root adm\ncreate\n'
+	# with the seconds: "one per day" would stop a second rotation on a busy day
+	((dated)) && printf 'dateext\ndateformat -%%Y%%m%%d-%%s\n'
 	if ((btmp)); then
 		printf '/var/log/btmp {\n\tsize %s\n\trotate 1\n\tcompress\n\tmissingok\n\tcreate 0660 root utmp\n}\n' "$sbt"
 	fi
@@ -513,7 +532,7 @@ $body"
 
 # System logs: what fills them, and a size cap the hourly timer enforces
 _dk_plan_syslog() {
-	local f sz btmp=0 files="" cap st="" all big=0
+	local f sz btmp=0 files="" cap st="" all big=0 dated=0
 	local -a big_l=()
 	if [[ -s /var/log/btmp ]] && (($(stat -c %s /var/log/btmp 2>/dev/null || echo 0) > 1048576)); then
 		DK_BTMP=$(dk_btmp_top /var/log/btmp || true)
@@ -527,10 +546,7 @@ _dk_plan_syslog() {
 	fi
 	have logrotate || return 0
 	all=$(cat /etc/logrotate.conf /etc/logrotate.d/* 2>/dev/null || true)
-	if grep -qE '^[[:space:]]*dateext' <<<"$all"; then
-		_dk_note "btmp/syslog size cap skipped: logrotate names rotated logs by date here (dateext), one per day"
-		return 0
-	fi
+	if dk_lr_dated /var/log/syslog <<<"$all" || dk_lr_dated /var/log/btmp <<<"$all"; then dated=1; fi
 	if [[ -e /var/log/btmp ]] && getent group utmp >/dev/null; then
 		if st=$(dk_lr_sized /var/log/btmp <<<"$all"); then
 			_dk_note "/var/log/btmp already has a size limit ($st) in its own logrotate file: left to it"
@@ -552,7 +568,7 @@ _dk_plan_syslog() {
 	_dk_set_file "$DK_F_SYSLOG" "$(_dk_hdr "size caps between the distribution's weekly/monthly rotations; the files in" \
 		"/etc/logrotate.d are not touched. Run every hour by qzop-logrotate.timer." \
 		"Off: QZOP_SYSLOG_CAP=0 in /etc/qzop/qzop.conf, then qzop --tune-disk.")
-$(dk_syslog_conf "$DK_SMALL" "$btmp" "$DK_RSYSLOG_ROTATE" "${files# }")"
+$(dk_syslog_conf "$DK_SMALL" "$btmp" "$DK_RSYSLOG_ROTATE" "${files# }" "$dated")"
 	if _dk_differs "$DK_F_SYSLOG" "${DK_FILE[$DK_F_SYSLOG]}"; then
 		DK_SL=1
 		_dk_action "write $DK_F_SYSLOG (size caps for ${DK_SL_FILES[*]}), check with logrotate -d"

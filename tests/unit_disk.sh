@@ -187,6 +187,10 @@ no_ "sized: minsize is no limit" dk_lr_sized /var/log/syslog <"$T/lr2"
 eq "sized: the admin's own maxsize is seen" "$(dk_lr_sized /var/log/kern.log <"$T/lr2")" 30M
 eq "sized: brace on its own line, second path" "$(printf '/a\n/b\n{\n size=5M\n}\n' | dk_lr_sized /b)" 5M
 
+no_ "dated: numbered logs" dk_lr_dated /var/log/btmp <"$T/lr2"
+yes_ "dated: for all logs" dk_lr_dated /var/log/btmp <<<$'weekly\ndateext\n/var/log/btmp {\n monthly\n}'
+yes_ "dated: in its own stanza" dk_lr_dated /var/log/btmp <<<$'/var/log/btmp {\n dateext\n}'
+no_ "dated: another log's stanza, a comment" dk_lr_dated /var/log/btmp <<<$'#dateext\n/var/log/other.log {\n dateext\n}\n/var/log/btmp {\n monthly\n}'
 conf=$(dk_syslog_conf 1 1 /usr/lib/rsyslog/rsyslog-rotate "/var/log/syslog /var/log/kern.log")
 eq "caps: btmp on a small disk" "$(dk_syslog_cap /var/log/btmp <<<"$conf")" 10M
 eq "caps: syslog on a small disk" "$(dk_syslog_cap /var/log/syslog <<<"$conf")" 20M
@@ -218,6 +222,15 @@ if have logrotate && [[ $EUID -eq 0 ]]; then
 	eq "rotation: rsyslog told once" "$(wc -l <"$T/hup")" 1
 	logrotate -s "$T/sl.state" "$T/sl.conf"
 	no_ "rotation: nothing more on the next run" test -e "$T/vl/syslog.2.gz"
+	# named by date: more than one rotation a day, still bounded
+	dk_syslog_conf 1 1 "$T/rot" "/var/log/syslog" 1 | sed "s#/var/log/#$T/vl/#" >"$T/sd.conf"
+	for n in 1 2 3; do
+		head -c 11M /dev/zero >"$T/vl/btmp"
+		yes_ "rotation by date: run $n" logrotate -s "$T/sd.state" "$T/sd.conf"
+		eq "rotation by date: run $n rotates" "$(stat -c %s "$T/vl/btmp")" 0
+		sleep 1.1
+	done
+	eq "rotation by date: one old btmp kept" "$(find "$T/vl" -name 'btmp-2*' | wc -l)" 1
 fi
 python3 -I - "$T/btmp" <<'EOF'
 import struct, sys
