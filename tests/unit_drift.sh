@@ -43,7 +43,7 @@ export QZOP_BACKUP_ROOT=$T/backups QZOP_LOG_DIR=$T/log QZOP_LOCK_FILE=$T/lock QZ
 export QZOP_GD_STATE_DIR=$T/state
 mkdir -p "$R/etc/sysctl.d" "$R/etc/udev/rules.d" "$R/etc/qzop" "$P/net/core" "$P/net/ipv4" "$P/net/netfilter" \
 	"$N/tun7" "$N/tun8" "$N/eth0" "$QZOP_BACKUP_ROOT" "$QZOP_LOG_DIR" "$QZOP_GD_STATE_DIR"
-for f in common metrics reassert profiler backup compare modules apply status; do
+for f in common metrics nicq reassert profiler backup compare modules apply status; do
 	# shellcheck source=/dev/null
 	source "$REPO/lib/$f.sh"
 done

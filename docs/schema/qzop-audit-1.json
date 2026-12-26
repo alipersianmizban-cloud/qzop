@@ -1,5 +1,5 @@
 {"$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "qzop.audit 1.1",
+  "title": "qzop.audit 1.2",
   "type": "object",
   "required": ["schema", "schema_version", "qzop_version", "qzop_commit", "qzop_ref", "generated_at", "generated_at_unix", "source", "refresh_interval_s", "window_s", "duration_ms", "complete", "errors", "truncated", "converge", "host", "health", "config", "state", "live_delta", "boot_cumulative", "cpus", "interfaces", "tunnels", "findings", "audit"],
   "properties": {
@@ -388,7 +388,7 @@
           }}
       }}},
     "interfaces": {"description": "the uplink, other physical devices and tunnels", "type": "array", "maxItems": 32, "items": {"type": "object",
-      "required": ["name", "role", "kind", "driver", "config", "state", "live_delta", "boot_cumulative", "queues"],
+      "required": ["name", "role", "kind", "driver", "config", "state", "live_delta", "boot_cumulative", "rx_queues", "queues"],
       "properties": {
         "name": {"type": "string"},
         "role": {"enum": ["uplink", "physical", "tunnel", null]},
@@ -408,9 +408,11 @@
             "tx_ring_max": {"type": ["integer", "null"]}
           }},
         "state": {"type": "object",
-          "required": ["up", "ifindex"],
+          "required": ["up", "rx_queues_active", "rx_loss_cause", "ifindex"],
           "properties": {
             "up": {"type": ["boolean", "null"]},
+            "rx_queues_active": {"description": "vmxnet3 uplink: fewer than config.rx_queues = the driver gave some up for want of memory, until the next reboot", "type": ["integer", "null"]},
+            "rx_loss_cause": {"description": "vmxnet3 uplink, why the worst RX queue lost packets now or in the last 10 hours: ring = bursts, its CPU has time left; rps = its CPU is full; steal = the hypervisor does not run it", "enum": ["none", "ring", "rps", "steal", "memory", "unknown", null]},
             "ifindex": {"description": "changes when the interface is created again: its counters restart", "type": ["integer", "null"]}
           }},
         "live_delta": {"type": "object",
@@ -443,6 +445,35 @@
             "rx_alloc_failed": {"description": "vmxnet3", "type": ["integer", "null"]},
             "tx_ring_full": {"description": "vmxnet3", "type": ["integer", "null"]}
           }},
+        "rx_queues": {"description": "vmxnet3 uplink only: one entry per RX queue the driver runs; one flow (a tunnel's outer packets) always lands on one of them", "type": "array", "maxItems": 32, "items": {"type": "object",
+          "required": ["queue", "cpu", "live_delta", "recent", "boot_cumulative"],
+          "properties": {
+            "queue": {"type": ["integer", "null"]},
+            "cpu": {"description": "the CPU of its interrupt", "type": ["integer", "null"]},
+            "live_delta": {"type": "object",
+              "required": ["packets_per_s", "no_descriptor", "alloc_failed", "cpu_softirq_pct", "cpu_idle_pct", "cpu_steal_pct"],
+              "properties": {
+                "packets_per_s": {"type": ["integer", "null"]},
+                "no_descriptor": {"description": "packets lost because no receive buffer was free", "type": ["integer", "null"]},
+                "alloc_failed": {"type": ["integer", "null"]},
+                "cpu_softirq_pct": {"description": "of that CPU", "type": ["integer", "null"]},
+                "cpu_idle_pct": {"type": ["integer", "null"]},
+                "cpu_steal_pct": {"type": ["integer", "null"]}
+              }},
+            "recent": {"type": "object",
+              "required": ["seconds", "packets", "no_descriptor"],
+              "properties": {
+                "seconds": {"description": "how far back the next two reach, at most 10 hours (the guardian takes a sample every 30 minutes)", "type": ["integer", "null"]},
+                "packets": {"type": ["integer", "null"]},
+                "no_descriptor": {"type": ["integer", "null"]}
+              }},
+            "boot_cumulative": {"type": "object",
+              "required": ["packets", "no_descriptor"],
+              "properties": {
+                "packets": {"type": ["integer", "null"]},
+                "no_descriptor": {"type": ["integer", "null"]}
+              }}
+          }}},
         "queues": {"description": "one entry per qdisc; an mq root counts its children again", "type": "array", "maxItems": 64, "items": {"type": "object",
           "required": ["queue", "kind", "handle", "flow_limit", "limit", "backlog_packets", "live_delta", "boot_cumulative"],
           "properties": {

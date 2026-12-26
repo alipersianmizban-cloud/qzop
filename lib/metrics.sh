@@ -323,6 +323,9 @@ mx_window_sample() {
 	local out0 ret0 out1 ret1 ovf0 ovf1 drp0 drp1
 	local own0 own1 left
 
+	# per RX queue of a vmxnet3 uplink (lib/nicq.sh); it has a clock of its own
+	! declare -F nq_window >/dev/null || nq_window 0
+
 	# --- T0 ---------------------------------------------------------------
 	r_uptime
 	up0=$REPLY
@@ -374,6 +377,8 @@ mx_window_sample() {
 	ovf1=$REPLY
 	r_snmp /proc/net/netstat TcpExt ListenDrops
 	drp1=$REPLY
+
+	! declare -F nq_window >/dev/null || nq_window 1
 
 	r_calc 3 "$up1" - "$up0"
 	W_ELAPSED=$REPLY

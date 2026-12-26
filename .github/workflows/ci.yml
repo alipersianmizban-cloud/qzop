@@ -48,6 +48,8 @@ jobs:
         run: tests/unit_drift.sh
       - name: packet path tests (fq flow_limit, snapshot formats, opt-in gates, NIC rings; fake tc and ethtool)
         run: sudo apt-get install -y -qq shellcheck >/dev/null && sudo tests/unit_net.sh
+      - name: NIC queues and ring change (evidence, gates, scripts; fake ethtool)
+        run: sudo tests/unit_nicq.sh
       - name: Converge (runner, one step undone alone, saved values, no-op, lock hand-over)
         run: sudo tests/unit_converge.sh
       - name: JSON documents (published schema, hostile values, 64 KiB, 5 s deadline, hung tools, no jq/python3, privacy)
@@ -107,7 +109,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-26.04]
-        part: [dnsboot, xui, tunnels, outage, drift, lock, bootfix, fq, logs, stale, nicring, json, converge, upgrade]
+        part: [dnsboot, xui, tunnels, outage, drift, lock, bootfix, fq, logs, stale, nicring, nicfail, json, converge, upgrade]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 #
-# Regression tests on a real systemd (v1.0.5 to v2.1.0), for throw-away VMs only: it
+# Regression tests on a real systemd (v1.0.5 to v2.2.0), for throw-away VMs only: it
 # installs/purges dnsmasq, creates fake Backhaul units and a fake x-ui.
 #
 #   tests/test_systemd.sh [dnsboot] [xui] [tunnels] [outage]
-#                          [drift] [lock] [bootfix] [fq] [logs] [stale] [nicring] [json]
-#                          [converge] [upgrade]
+#                          [drift] [lock] [bootfix] [fq] [logs] [stale] [nicring] [nicfail]
+#                          [json] [converge] [upgrade]
 #                          (default: all)
 #
 #   dnsboot  dnsmasq's start job waits for network-online.target (CLY927522:
@@ -30,7 +30,10 @@
 #            distribution's files and sshd unchanged
 #   stale    use-stale-cache on an Iran relay, counted as answered at once
 #   nicring  the ring change comes back by its timer after the session is
-#            killed, stays after --confirm, and is undone on a failure
+#            killed; only a new SSH connection with working tunnels can keep it;
+#            udev and the boot check (NIC up, NIC dead)
+#   nicfail  every way the driver fails without saying so; lost addresses,
+#            routes, rules, sshd: undone at once. --rollback, --uninstall
 #   json     --status/--audit --json and /run/qzop/status.json against the
 #            published schema with two live tunnels: exact values per unit, 5 s
 #            also on half a CPU and with a hung dnsmasq, complete with 10,000
@@ -103,6 +106,9 @@ cleanup() {
 	ip link del qztmq 2>/dev/null || true
 	ip link del qztring 2>/dev/null || true
 	systemctl stop qzop-nicring-revert.timer 2>/dev/null || true
+	ip rule del pref 7977 2>/dev/null || true
+	rm -f -- /etc/udev/rules.d/99-qzop-nicring.rules /etc/qzop/qzop-nicring-* "$U/qzop-nicring-boot.service" /run/qzop-nicring*
+	kill "$(cat /run/qzop-test-sshd.pid 2>/dev/null)" 2>/dev/null || true
 	ip netns del qztpeer 2>/dev/null || true
 	for u in $holes; do ip route del blackhole "$u" 2>/dev/null || true; done
 	systemctl daemon-reload || true
@@ -981,66 +987,220 @@ wait_rings() { # "RX TX" SECONDS
 	done
 	return 1
 }
-t_nicring() {
-	local p r
-	mkdir -p "$L/et"
-	cp "$HERE/fixtures/fake_ethtool.sh" "$L/ethtool"
-	export PATH=$L:$PATH
-	ip netns add qztpeer
-	ip link add qztring type veth peer name qztrp
+nr_veth() { # MAC UP: the NIC (its other end is the gateway, in a namespace)
+	ip link add qztring ${1:+address "$1"} type veth peer name qztrp
 	ip link set qztrp netns qztpeer
-	ip addr add 10.97.0.1/24 dev qztring
-	ip link set qztring up
 	ip -n qztpeer addr add 10.97.0.2/24 dev qztrp
+	(($2)) || return 0
 	ip -n qztpeer link set qztrp up
-	ip route add 10.96.0.0/16 via 10.97.0.2 dev qztring
-	echo "1024 512 4096 4096" >"$L/et/qztring.ring"
-	printf 'pkts rx OOB: 5\nrx buf alloc fail: 0\nring full: 0\n' >"$L/et/qztring.stats"
-	"$QZ" --nic-ring --dev qztring --yes >"$T/out" 2>&1 || bad "nic-ring, no evidence: rc $?"
-	must "no evidence: rings untouched" [ "$(rings)" == "1024 512" ]
+	nr_net
+}
+nr_net() { # what a reset may lose: addresses, routes in two tables, a rule
+	ip addr replace 10.97.0.1/24 dev qztring
+	ip addr replace 10.97.5.1/32 dev qztring
+	[[ ! -e /proc/net/if_inet6 ]] || ip addr replace 2001:db8:97::1/64 dev qztring nodad
+	ip link set qztring up
+	ip route replace 10.96.0.0/16 via 10.97.0.2 dev qztring
+	ip route replace default via 10.97.0.2 dev qztring metric 4000
+	ip route replace default via 10.97.0.2 dev qztring table 977
+	ip rule show | grep -q '^7977:' || ip rule add pref 7977 from 10.97.5.1 lookup 977
+}
+nr_fp() { # all of it, as one text
+	ip -o addr show dev qztring scope global | awk '{ print $4 }' | sort
+	ip route show table all dev qztring | grep -v ' proto kernel\| table local' | sed 's/ *$//' | sort
+	ip rule show | grep '^7977:'
+}
+nr_same() { [[ "$(nr_fp)" == "$NRFP" ]]; }
+nr_idle() { # nothing waits, nothing is kept
+	inactive qzop-nicring-revert.timer && [[ ! -e /run/qzop-nicring.state && ! -e /run/qzop-nicring-revert.sh && ! -e /etc/udev/rules.d/99-qzop-nicring.rules ]]
+}
+nr_go() { # rc, output in $T/out
+	local rc=0
+	"$QZ" --role iran --nic-ring --dev qztring --yes "$@" >"$T/out" 2>&1 || rc=$?
+	return "$rc"
+}
+nr_ssh() { ssh -F none -q -p 2005 -i "$T/key" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "$@"; }
+nr_undone() { # NAME PATTERN: the change goes wrong as ./et/on-g says
+	nr_go && bad "$1: must not be reported as done"
+	must "$1: noticed" grep -q -- "$2" "$T/out"
+	must "$1: the old rings at once, addresses, routes and rules too" eval '[ "$(rings)" == "1024 512" ] && nr_same && nr_idle'
+}
+
+NR_R=/etc/udev/rules.d/99-qzop-nicring.rules NR_B=/etc/qzop/qzop-nicring-boot.sh NR_UB=$U/qzop-nicring-boot.service
+nr_files() { ls "$NR_R" "$NR_B" "$NR_UB" /etc/qzop/qzop-nicring-failed.rules 2>/dev/null || true; }
+nr_stats() { # N: what queue 1 has lost
+	printf '     Tx Queue#: 0\n       ring full: 0\n     Rx Queue#: 0\n       ucast pkts rx: 9\n       pkts rx OOB: 0\n     rx buf alloc fail: 0\n     Rx Queue#: 1\n       ucast pkts rx: %s\n       pkts rx OOB: %s\n     rx buf alloc fail: 0\n' \
+		"$(($1 * 1000))" "$1" >"$L/et/qztring.stats.new" && mv "$L/et/qztring.stats.new" "$L/et/qztring.stats"
+} 2>/dev/null
+nr_loses() { # from now on, 250 packets per second
 	(
 		n=5
-		while sleep 0.2; do
-			n=$((n + 50))
-			printf 'pkts rx OOB: %s\nrx buf alloc fail: 0\nring full: 0\n' "$n" >"$L/et/qztring.stats.new"
-			mv "$L/et/qztring.stats.new" "$L/et/qztring.stats"
-		done
+		while sleep 0.2; do nr_stats $((n += 50)); done
 	) &
-	p=$!
-	# (1) the session dies right after the change: its whole cgroup is killed
-	systemd-run --quiet --wait --collect --unit=qzop-test-ssh -p KillMode=control-group -E PATH="$PATH" -E NO_COLOR=1 \
+	NR_W=$!
+}
+nr_setup() { # the NIC, two tunnels that carry packets, sshd on 2005
+	mkdir -p "$L/et" "$D"
+	cp "$HERE/fixtures/fake_ethtool.sh" "$L/ethtool"
+	export PATH=$L:$PATH QZOP_TEST_NICQ=qztring
+	ip netns add qztpeer
+	nr_veth "" 1
+	NRFP=$(nr_fp)
+	must "the test NIC has addresses, routes in two tables and a rule" [ "$(wc -l <<<"$NRFP")" -eq "$([[ -e /proc/net/if_inet6 ]] && echo 7 || echo 6)" ]
+	cp "$HERE/fixtures/fake_backhaul.py" "$L/backhaul_premium.py"
+	toml backhaulqa backhaulqa 10.78.0.1/30 10.78.0.2/30 1320 on-failure
+	toml backhaulqb backhaulqb 10.78.1.1/30 10.78.1.2/30 1420 on-failure
+	systemctl daemon-reload
+	systemctl start backhaulqa.service backhaulqb.service
+	up backhaulqa 1320 || bad "test tunnel A"
+	up backhaulqb 1420 || bad "test tunnel B"
+	ping -q -i 0.2 10.78.0.2 >/dev/null 2>&1 &
+	NR_PA=$!
+	ping -q -i 0.2 10.78.1.2 >/dev/null 2>&1 &
+	NR_PB=$!
+	NR_WAS=$(both)
+	mkdir -p /run/sshd
+	ssh-keygen -A >/dev/null
+	ssh-keygen -q -t ed25519 -N '' -f "$T/key"
+	/usr/sbin/sshd -o Port=2005 -o PidFile=/run/qzop-test-sshd.pid -o AuthorizedKeysFile="$T/key.pub" -o StrictModes=no -o PermitRootLogin=yes -o PubkeyAuthentication=yes
+	sleep 0.5
+	must "sshd listens on 2005 and lets us in" nr_ssh root@127.0.0.1 true
+
+	echo "1024 512 4096 4096" >"$L/et/qztring.ring"
+	nr_stats 5
+}
+nr_end() {
+	kill "$NR_W" "$NR_PA" "$NR_PB" 2>/dev/null || true
+	wait 2>/dev/null || true
+	must "both tunnels: the same processes from the first change to the last" [ "$(both)" == "$NR_WAS" ]
+	must "no failed qzop unit" bash -c '! systemctl --failed --no-legend | grep -q qzop'
+}
+
+t_nicring() {
+	local r=$NR_R b=$NR_B ub=$NR_UB E=$L/et mac o
+	nr_setup
+	mac=$(cat /sys/class/net/qztring/address)
+	nr_go || bad "nic-ring, no evidence: rc $?"
+	must "no evidence: rings untouched" [ "$(rings)" == "1024 512" ]
+	nr_loses
+	"$QZ" --nic-ring --dev qztring --yes >"$T/out" 2>&1 || bad "nic-ring on an exit: rc $?"
+	must "an exit (tunnels in client mode): refused, rings untouched" eval 'grep -q "only for Iran relays" "$T/out" && [ "$(rings)" == "1024 512" ]'
+
+	# (1) the session dies right after the change: its whole cgroup is killed.
+	# From here on the NIC loses its routes with every reset
+	: >"$E/reset"
+	systemd-run --quiet --wait --collect --unit=qzop-test-ssh -p KillMode=control-group -E PATH="$PATH" -E NO_COLOR=1 -E QZOP_TEST_NICQ=qztring \
 		-p StandardOutput="truncate:$T/out" -p StandardError="append:$T/out" \
-		"$(readlink -f "$QZ")" --nic-ring --dev qztring --revert-after 60 --yes || bad "nic-ring: failed"
+		"$(readlink -f "$QZ")" --role iran --nic-ring --dev qztring --revert-after 60 --yes || bad "nic-ring: failed"
 	must "RX doubled, TX untouched" [ "$(rings)" == "2048 512" ]
+	must "the routes the reset lost are back" nr_same
 	must "the timer is armed" systemctl is-active --quiet qzop-nicring-revert.timer
-	must "nothing in /etc yet" [ ! -e /etc/udev/rules.d/99-qzop-nicring.rules ]
+	must "nothing in /etc yet" [ ! -e "$r" ]
 	must "session gone: the old rings come back by themselves" wait_rings "1024 512" 75
-	sleep 3
-	must "... and the route over the NIC is there" grep -q 'via 10.97.0.2' <<<"$(ip route show 10.96.0.0/16)"
-	must "... nothing is left waiting" [ ! -e /run/qzop-nicring.state ]
+	sleep 4
+	must "... addresses, routes and rules too, nothing is left waiting" eval 'nr_same && [ ! -e /run/qzop-nicring.state ]'
 	must "... --confirm is too late now" bash -c '! "$QZ" --nic-ring --confirm >/dev/null 2>&1'
 
-	# (2) kept
-	"$QZ" --nic-ring --dev qztring --revert-after 60 --yes >"$T/out" 2>&1 || bad "nic-ring: rc $?"
-	"$QZ" --nic-ring --confirm >"$T/out" 2>&1 || bad "confirm: rc $?"
-	must "confirmed: timer stopped" inactive qzop-nicring-revert.timer
-	r=/etc/udev/rules.d/99-qzop-nicring.rules
-	must "confirmed: set again when the NIC appears" grep -q 'ACTION=="add".*-G $name rx 2048 tx 512' "$r"
-	if udevadm verify --help >/dev/null 2>&1; then must "confirmed: udev accepts the rule" udevadm verify --no-style "$r"; fi
-	sleep 62
-	must "confirmed: still there after the timer's time" [ "$(rings)" == "2048 512" ]
+	# (2) who may keep it
+	nr_ssh -M -S "$T/ctl" -fN root@127.0.0.1
+	sleep 0.1
+	nr_go --revert-after 120 || bad "nic-ring: rc $?"
+	o="env PATH=$PATH NO_COLOR=1 QZOP_TEST_NICQ=qztring $(readlink -f "$QZ") --nic-ring --confirm"
+	nr_ssh -S "$T/ctl" root@127.0.0.1 "$o" >"$T/out" 2>&1 && bad "confirmed over the old SSH connection"
+	must "--confirm over a connection from before the change: refused" grep -q 'was there before the change' "$T/out"
+	kill "$NR_PA"
+	wait "$NR_PA" 2>/dev/null || true
+	nr_ssh root@127.0.0.1 "$o" >"$T/out" 2>&1 && bad "confirmed with a dead tunnel"
+	must "--confirm while one tunnel is silent: refused, by its name" eval 'grep -q "nothing comes in over backhaulqa.service" "$T/out" && ! grep -q "over backhaulqb" "$T/out"'
+	must "... the timer still runs" systemctl is-active --quiet qzop-nicring-revert.timer
+	ping -q -i 0.2 10.78.0.2 >/dev/null 2>&1 &
+	NR_PA=$!
+	nr_ssh root@127.0.0.1 "$o" >"$T/out" 2>&1 || bad "confirm: rc $?"
+	must "--confirm from a new SSH session: kept, timer stopped" eval 'inactive qzop-nicring-revert.timer && [ ! -e /run/qzop-nicring.state ]'
+	nr_ssh -S "$T/ctl" -O exit root@127.0.0.1 2>/dev/null || true
+	must "kept: set again when the NIC appears, with a check at boot" eval 'grep -q "ACTION==\"add\".*-G \$name rx 2048 tx 512.*qzop-nicring-boot.service" "$r" && [ -x "$b" ] && systemctl cat qzop-nicring-boot.service >/dev/null'
+	if udevadm verify --help >/dev/null 2>&1; then must "kept: udev accepts the rule" udevadm verify --no-style "$r"; fi
+	must "kept: systemd accepts the unit" systemd-analyze verify "$ub"
 	"$QZ" --nic-ring --verify >"$T/out" 2>&1 || bad "verify: rc $?"
-	"$QZ" --nic-ring --revert >"$T/out" 2>&1 || bad "revert: rc $?"
-	must "--revert: old rings, rule gone" [ "$(rings)$(ls "$r" 2>/dev/null)" == "1024 512" ]
 
-	# (3) the driver finds no memory
-	echo 1 >"$L/et/fail-g"
-	"$QZ" --nic-ring --dev qztring --yes >"$T/out" 2>&1 && bad "a failed change must not be reported as done"
-	must "driver failure: the old rings at once" [ "$(rings)" == "1024 512" ]
-	must "driver failure: timer stopped, nothing left" bash -c '! systemctl is-active --quiet qzop-nicring-revert.timer && [ ! -e /run/qzop-nicring.state ]'
-	kill "$p" 2>/dev/null || true
-	wait "$p" 2>/dev/null || true
-	must "no failed qzop unit" bash -c '! systemctl --failed --no-legend | grep -q qzop'
+	# (3) a second step on top of it, undone: the first one stays
+	nr_go --rx 4096 || bad "second step: rc $?"
+	must "second step: 4096" [ "$(rings)" == "4096 512" ]
+	"$QZ" --tune-kernel --no-nic-ring >"$T/out" 2>&1 || bad "undo of the second step: rc $?"
+	must "undo of an unconfirmed second step: back to the kept 2048" eval '[ "$(rings)" == "2048 512" ] && [ -e "$r" ] && inactive qzop-nicring-revert.timer && nr_same'
+
+	# (4) reboot: the NIC appears again. No vmxnet3 here: without the driver's name
+	sed -i 's/ DRIVERS=="[^"]*",//' "$r"
+	udevadm control --reload
+	ip link del qztring
+	echo "1024 512 4096 4096" >"$E/qztring.ring"
+	rm "$E/reset"
+	nr_veth "$mac" 1
+	must "boot: the kept size is set by udev" wait_rings "2048 512" 10
+	sleep 3
+	must "boot: the check started with the NIC and is content" eval 'journalctl -u qzop-nicring-boot.service --no-pager | grep -q "qztring is up with rings 2048 512" && [ -e "$r" ] && inactive qzop-nicring-boot.service'
+	sed -i 's/ wait=60 / wait=2 /' "$b"
+	ip link del qztring
+	echo "1024 512 4096 4096" >"$E/qztring.ring"
+	nr_veth "$mac" 0
+	must "boot, the NIC does not come up: first the kept size" wait_rings "2048 512" 10
+	must "... then the old one" wait_rings "1024 512" 30
+	sleep 3
+	must "... and never again at boot" [ ! -e "$r" ]
+	"$QZ" --nic-ring --verify >"$T/out" 2>&1 && bad "verify must report the failed boot"
+	must "... --verify says so" grep -q 'did not come up' "$T/out"
+	ip -n qztpeer link set qztrp up
+	nr_net
+	sleep 1
+	must "the test NIC is whole again" nr_same
+	nr_go || bad "after a failed boot: rc $?"
+	must "... a new try is refused" eval 'grep -q "did not come up" "$T/out" && [ "$(rings)" == "1024 512" ]'
+	"$QZ" --nic-ring --revert >"$T/out" 2>&1 || bad "revert after a failed boot: rc $?"
+	must "... until --revert has cleaned up" [ -z "$(nr_files)" ]
+	nr_end
+}
+
+t_nicfail() {
+	local E=$L/et snap
+	nr_setup
+	nr_loses
+	# (1) what "ethtool -G" does not tell: it says 0 in all of these but the first
+	: >"$E/reset"
+	echo 1 >"$E/fail-g"
+	nr_undone "the driver finds no memory" "has rings 32 32"
+	echo 'echo "1024 512 4096 4096" >"$d/$i.ring"' >"$E/on-g"
+	nr_undone "silent fallback to the default sizes" "has rings 1024 512, wanted 2048 512"
+	echo 'echo 1 >"$d/qmax"; ' >"$E/on-g"
+	nr_undone "one RX queue less" "runs 1 RX queue(s) now, 2 before"
+	must "... which only a reboot brings back: said" grep -q 'come back with a reboot' "$T/out"
+	rm "$E/qmax"
+	echo 'echo "vmxnet3 0000:0b:00.0 $i: rx data ring will be disabled" >/dev/kmsg' >"$E/on-g"
+	nr_undone "data ring given up (kernel log only)" "rx data ring will be disabled"
+	echo 'ip link set dev "$i" down' >"$E/on-g"
+	nr_undone "the driver closes the NIC" "has no link"
+	echo 'ip netns exec qztpeer sh -c "echo 1 >/proc/sys/net/ipv4/icmp_echo_ignore_all"' >"$E/on-g"
+	nr_undone "the gateway does not answer any more" "the gateway 10.97.0.2 answered before"
+	ip netns exec qztpeer sh -c 'echo 0 >/proc/sys/net/ipv4/icmp_echo_ignore_all'
+	echo 'kill "$(cat /run/qzop-test-sshd.pid)"; sleep 0.5' >"$E/on-g"
+	nr_undone "sshd is gone from 2005" "sshd listened on"
+	echo 'ip addr flush dev "$i"; ip rule del pref 7977' >"$E/on-g"
+	nr_go || bad "addresses lost: rc $?"
+	must "the reset lost every address, route and rule: put back, change stands" eval '[ "$(rings)" == "2048 512" ] && nr_same'
+
+	# (2) the other ways back
+	"$QZ" --nic-ring --confirm >"$T/out" 2>&1 || bad "confirm without SSH: rc $?"
+	must "--confirm without SSH: kept, and said what that does not prove" eval 'grep -q "does not prove" "$T/out" && [ -e "$NR_R" ]'
+	snap=$(find /var/backups/qzop -mindepth 1 -maxdepth 1 -type d -name '2*' -printf '%f\n' | sort | tail -n1)
+	"$QZ" --rollback "$snap" --yes >"$T/out" 2>&1 || bad "rollback: rc $?"
+	must "--rollback: old rings, one reset, network whole, nothing left" eval '[ "$(rings)" == "1024 512" ] && nr_same && nr_idle && [ -z "$(nr_files)" ]'
+	nr_go || bad "before the uninstall: rc $?"
+	"$HERE/../install.sh" --uninstall >"$T/out" 2>&1 || bad "uninstall: rc $?"
+	must "--uninstall undoes an unconfirmed change" eval '[ "$(rings)" == "1024 512" ] && nr_same && nr_idle'
+	nr_go || bad "before the second uninstall: rc $?"
+	"$QZ" --nic-ring --confirm >"$T/out" 2>&1 || bad "confirm: rc $?"
+	"$HERE/../install.sh" --uninstall >"$T/out" 2>&1 || bad "uninstall: rc $?"
+	must "--uninstall of a kept change: no rule, no unit, no NIC reset now" eval '[ "$(rings)" == "2048 512" ] && nr_idle && [ -z "$(nr_files)" ]'
+	nr_end
 }
 
 # --- v2.0.0 -----------------------------------------------------------------
@@ -1406,7 +1566,7 @@ t_upgrade() {
 	kill "$(cat /run/qzop-test-sshd.pid)" 2>/dev/null || true
 }
 
-(($#)) || set -- dnsboot xui tunnels outage drift lock bootfix fq logs stale nicring json converge upgrade
+(($#)) || set -- dnsboot xui tunnels outage drift lock bootfix fq logs stale nicring nicfail json converge upgrade
 for t in "$@"; do
 	printf '== %s\n' "$t"
 	"t_$t"

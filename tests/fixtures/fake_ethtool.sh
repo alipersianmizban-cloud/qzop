@@ -3,6 +3,9 @@
 # ./et/<iface>.{ring,stats}: a systemd unit that runs it has no environment.
 #   ring:  "RX TX RXMAX TXMAX"     stats: the lines of `ethtool -S`
 #   ./et/fail-g = the next N calls of -G fail and leave the rings at 32/32
+#   ./et/reset  = -G takes the link down and up, as a reset does to the routes
+#   ./et/on-g   = shell code the next -G runs last, once ($i = the interface)
+#   ./et/qmax   = only so many RX queues are left in -S
 d=$(dirname -- "$0")/et
 case "$1" in
 -i) echo "driver: $(cat "$d/driver" 2>/dev/null || echo vmxnet3)" ;;
@@ -30,7 +33,21 @@ case "$1" in
 		exit 1
 	fi
 	echo "$rx $tx $rxm $txm" >"$d/$i.ring"
+	if [ -f "$d/reset" ]; then
+		ip link set dev "$i" down
+		ip link set dev "$i" up
+	fi
+	if [ -f "$d/on-g" ]; then
+		mv "$d/on-g" "$d/on-g.done"
+		# shellcheck source=/dev/null
+		. "$d/on-g.done"
+	fi
 	;;
--S) cat "$d/$2.stats" 2>/dev/null ;;
+-S) awk -v m="$(cat "$d/qmax" 2>/dev/null || echo 99)" '/Rx Queue#/ { off = ($NF >= m) } !off' "$d/$2.stats" 2>/dev/null ;;
+-x)
+	# an indirection table: "Q Q Q ..." in ./et/<iface>.indir
+	[ -f "$d/$2.indir" ] || exit 1
+	printf 'RX flow hash indirection table for %s with 4 RX ring(s):\n    0: %s\nRSS hash key:\n' "$2" "$(cat "$d/$2.indir")"
+	;;
 *) exit 1 ;;
 esac

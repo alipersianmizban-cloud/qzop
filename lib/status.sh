@@ -179,6 +179,28 @@ _st_kernel() {
 	_st_row Kernel "$st" "$det" "${_ST_GD[kernel]:-}"
 }
 
+# Only when there is something to say: a ring change that waits, one that failed
+# at boot, or an RX queue of a vmxnet3 uplink that loses packets
+_st_nic() {
+	local f row q rp ro
+	f=${QZOP_NR_ROOT:-}${NR_F_STATE:-/run/qzop-nicring.state}
+	if [[ -f "$f" ]]; then
+		_st_row "NIC ring" WARN "not confirmed: the old rings come back at $(nr_meta until <"$f" 2>/dev/null || true) (qzop --nic-ring --confirm | --revert)"
+		return 0
+	fi
+	if [[ -f "${QZOP_NR_ROOT:-}${NR_F_FAILED:-/etc/qzop/qzop-nicring-failed.rules}" ]]; then
+		_st_row "NIC ring" WARN "the NIC did not come up with it at a boot, the old ring is back (qzop --nic-ring --verify)"
+		return 0
+	fi
+	case "${NQ_VERDICT:-}" in "" | - | none) return 0 ;; esac
+	for row in "${W_NQ[@]}"; do
+		read -r q _ _ _ _ _ _ _ _ _ rp ro <<<"$row"
+		[[ "$q" == "$NQ_HOT" ]] || continue
+		_st_row "NIC ring" INFO "RX queue $q of $NQ_DEV loses packets$([[ "$ro" == - ]] || echo " ($(nq_ppm "$ro" "$rp") per million in $(nq_hours "$NQ_SECS"))"): $(nq_text "$NQ_VERDICT")"
+	done
+	return 0
+}
+
 _st_dns() {
 	local conf="${QZOP_DZ_ROOT:-}${DZ_F_CONF:-/etc/dnsmasq.d/99-qzop-dns.conf}" st=OK det ns r rc ms hit up
 	ns=$(awk '$1 == "nameserver" { print $2; exit }' /etc/resolv.conf 2>/dev/null || true)
@@ -373,6 +395,7 @@ _st_dashboard() {
 		"${SCORE_GRADE:-?}" "$C_RESET" "$C_DIM" "$C_RESET"
 	_st_gd_last_load
 	_st_kernel
+	_st_nic
 	_st_dns
 	_st_xui
 	_st_tunnels

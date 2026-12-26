@@ -1,0 +1,283 @@
+#!/usr/bin/env bash
+# shellcheck shell=bash
+# shellcheck disable=SC2034  # NQ_* and W_NQ are read by lib/ and modules/
+#
+# qzop :: lib/nicq.sh  -  what each RX queue of a vmxnet3 NIC loses (v2.2)
+# ---------------------------------------------------------------------------
+# Read-only. One flow (a tunnel's outer packets) always lands on one RX queue,
+# so the sum over the queues says little: one queue may lose packets while the
+# others are idle. For every queue: packets, packets that arrived while no
+# descriptor was free ("pkts rx OOB"), and how busy the CPU of its interrupt is.
+#
+#   nq_window 0 [DEV] ... nq_window 1    two readings -> W_NQ, NQ_VERDICT, ...
+#   nq_record                            one sample per half hour (guardian tick)
+#   nq_compare                           loss before and after a ring change
+#
+# Verdict, where packets were lost now or in the last hours:
+#   ring     the queue's CPU has time left: bursts. A larger ring holds them
+#   rps      that CPU is full: a larger ring only loses them a moment later;
+#            RPS takes work off it
+#   steal    the hypervisor does not run that CPU often enough
+#   memory   no memory for receive buffers
+# Used by --audit, --status, the JSON documents and modules/25-nicring.sh.
+# ---------------------------------------------------------------------------
+
+[[ -n "${_QZOP_NICQ_LOADED:-}" ]] && return 0
+_QZOP_NICQ_LOADED=1
+
+: "${QZOP_RING_DRIVERS:=vmxnet3}" # tests only: the drivers this was written for
+: "${QZOP_TEST_NICQ:=}"           # tests only: look at this interface, whatever drives it
+: "${QZOP_NQ_SAMPLES:=/var/lib/qzop/qzop-nicq.tsv}"
+NQ_RECENT=36000 # "the last hours": 10 h
+NQ_EVERY=1800   # seconds between two samples
+NQ_KEEP=240     # samples kept: 5 days
+NQ_RATE=0.2     # lost packets per second that count as a loss ...
+NQ_MIN=5        # ... and at least so many in a short window: one is a blip
+
+# One line per RX queue:
+#   QUEUE PPS LOST ALLOC_FAILED CPU SOFTIRQ% IDLE% STEAL% PACKETS LOST_TOTAL RECENT_PACKETS RECENT_LOST
+# ("-" = not known). LOST: in the window; *_TOTAL: since the driver counts;
+# RECENT_*: over NQ_SECS seconds, at most the last 10 h.
+declare -ga W_NQ=()
+NQ_DEV="" NQ_VERDICT="" NQ_HOT="" NQ_SECS=0 NQ_LOST=0 NQ_AF=0 NQ_FULL=0
+NQ_ETH=("" "") NQ_STAT=("" "") NQ_T0=0 NQ_WIN=0
+
+# ===========================================================================
+# Pure functions (tests/unit_nicq.sh)
+# ===========================================================================
+# nq_calc DEV WINDOW_S "BOOT EPOCH" [PROC] < "@eth 0|1", "@stat 0|1", "@irq",
+# "@old" sections -> the lines above, then "sum VERDICT HOT SECS LOST AF FULL"
+nq_calc() {
+	awk -v dev="$1" -v win="$2" -v now="$3" -v proc="${4:-/proc}" -v recent="$NQ_RECENT" -v rate="$NQ_RATE" -v min="$NQ_MIN" '
+	function num(v) { return (v == "") ? "-" : sprintf("%.0f", v) }
+	function diff(a, b) { return (a == "" || b == "" || b < a) ? 0 : b - a }
+	function step(e, l,   i, n, a, f, dt, ok, x) {
+		n = split(l, a, ",")
+		dt = e - pe; ok = (pe > 0 && dt > 0); x = 0
+		for (i = 1; i <= n; i++) {
+			split(a[i], f, ":")
+			# a counter that went back: the driver or the machine restarted
+			if (ok && ((f[1]) in pp) && f[2] >= pp[f[1]] && f[3] >= po[f[1]]) {
+				RP[f[1]] += f[2] - pp[f[1]]; RO[f[1]] += f[3] - po[f[1]]; x = 1
+				if (dt >= 60 && (f[3] - po[f[1]]) / dt > peak) peak = (f[3] - po[f[1]]) / dt
+			}
+			pp[f[1]] = f[2]; po[f[1]] = f[3]
+		}
+		if (x) secs += dt
+		pe = e
+	}
+	BEGIN { split(now, N, " "); maxq = -1; if (win <= 0) win = 1 }
+	/^@/ { sec = $1; s = $2 + 0; rx = 0; next }
+	sec == "@eth" {
+		l = $0; sub(/^[ \t]+/, "", l); p = index(l, ":")
+		if (!p) next
+		k = substr(l, 1, p - 1); v = substr(l, p + 1) + 0
+		if (k == "Rx Queue#") { q = v; rx = 1; Q[s, q] = 1; if (q > maxq) maxq = q }
+		else if (k == "Tx Queue#") rx = 0
+		else if (k == "ring full") F[s] += v
+		else if (!rx) next
+		else if (k ~ /^(LRO|ucast|mcast|bcast) pkts rx$/) P[s, q] += v
+		else if (k == "pkts rx OOB") O[s, q] = v
+		else if (k == "rx buf alloc fail") A[s, q] = v
+		next
+	}
+	sec == "@stat" && /^cpu[0-9]/ {
+		c = substr($1, 4) + 0; t = 0
+		for (i = 2; i <= 9; i++) t += $i
+		T[s, c] = t; I[s, c] = $5 + $6; S[s, c] = $8; E[s, c] = $9
+		next
+	}
+	sec == "@irq" && index($NF, dev "-rx") == 1 {
+		q = $NF; sub(/^.*-/, "", q); i = $1; sub(/:/, "", i)
+		f = proc "/irq/" i "/effective_affinity_list"
+		if ((getline x < f) > 0 && x ~ /^[0-9]+$/) CPU[q] = x
+		close(f)
+		next
+	}
+	# samples of this boot, taken with the ring size of the newest one
+	sec == "@old" && $1 == N[1] && $4 == dev && $2 + 0 <= N[2] + 0 && $2 >= N[2] - recent {
+		if ($5 != ring) { m = 0; ring = $5 }
+		OE[m] = $2 + 0; OL[m++] = $6
+	}
+	END {
+		for (i = 0; i < m; i++) step(OE[i], OL[i])
+		l = ""
+		for (q = 0; q <= maxq; q++) if ((1, q) in Q) l = l (l == "" ? "" : ",") q ":" num(P[1, q]) ":" num(O[1, q])
+		step(N[2] + 0, l)
+		hot = "-"
+		for (q = 0; q <= maxq; q++) {
+			if (!((1, q) in Q)) continue
+			n = diff(O[0, q], O[1, q]); a = diff(A[0, q], A[1, q])
+			lost += n; af += a
+			c = (q in CPU) ? CPU[q] : "-"; t = (c == "-") ? 0 : T[1, c] - T[0, c]
+			si = id = st = "-"
+			if (t > 0) {
+				si = sprintf("%.0f", (S[1, c] - S[0, c]) * 100 / t)
+				id = sprintf("%.0f", (I[1, c] - I[0, c]) * 100 / t)
+				st = sprintf("%.0f", (E[1, c] - E[0, c]) * 100 / t)
+			}
+			w = n + ((q in RO) ? RO[q] : 0)
+			if (w > best) { best = w; hot = q; hsi = si; hid = id; hst = st }
+			printf "%d %.0f %.0f %.0f %s %s %s %s %s %s %s %s\n", q, diff(P[0, q], P[1, q]) / win, n, a, c, si, id, st, \
+				num(P[1, q]), num(O[1, q]), (secs ? num(RP[q] + 0) : "-"), (secs ? num(RO[q] + 0) : "-")
+		}
+		v = "none"
+		if (maxq < 0) v = "-"
+		else if ((lost >= min && lost / win >= rate) || peak >= rate) {
+			if (af > 0) v = "memory"
+			else if (hid == "-" || hid == "") v = "unknown"
+			else if (hsi >= 80 || hid < 10) v = "rps"
+			else if (hst >= 20) v = "steal"
+			else v = "ring"
+		}
+		printf "sum %s %s %d %.0f %.0f %.0f\n", v, hot, secs, lost, af, diff(F[0], F[1])
+	}'
+}
+
+# nq_text VERDICT -> what it means, in one sentence
+nq_text() {
+	case "$1" in
+	ring) echo "bursts: its CPU has time left, a larger RX ring holds them" ;;
+	rps) echo "its CPU is full: a larger ring only delays the loss, RPS takes work off it" ;;
+	steal) echo "the hypervisor does not run its CPU often enough: a matter for the provider" ;;
+	memory) echo "no memory for receive buffers" ;;
+	unknown) echo "the CPU of its interrupt is not known" ;;
+	*) echo "no queue is running out of buffers" ;;
+	esac
+}
+
+nq_ppm() { # LOST PACKETS -> lost per million (a lost packet is not in PACKETS)
+	awk -v l="$1" -v p="$2" 'BEGIN { if (l !~ /^[0-9]+$/ || p !~ /^[0-9]+$/ || l + p == 0) print "-"; else printf "%.0f\n", l * 1000000 / (l + p) }'
+}
+
+# nq_line "ROW": one queue for people
+nq_line() {
+	local q pps lost af cpu si id st _p _o rp ro
+	read -r q pps lost af cpu si id st _p _o rp ro <<<"$1"
+	printf 'q%-2s %8s pkt/s  lost %s (%s per million)' "$q" "$pps" "$lost" "$(nq_ppm "$lost" "$(awk -v a="$pps" -v b="$NQ_WIN" 'BEGIN { printf "%.0f", a * b }')")"
+	[[ "$ro" == - ]] || printf ', %s in %s (%s per million)' "$ro" "$(nq_hours "$NQ_SECS")" "$(nq_ppm "$ro" "$rp")"
+	[[ "$si" == - ]] || printf '  cpu%s: softirq %s%% idle %s%% steal %s%%' "$cpu" "$si" "$id" "$st"
+	((af == 0)) || printf '  %s buffer allocation(s) failed' "$af"
+	printf '\n'
+}
+nq_hours() { if (($1 < 5400)); then echo "$((($1 + 30) / 60)) min"; else echo "$((($1 + 1800) / 3600)) h"; fi; }
+
+# nq_compare DEV CHANGED_EPOCH NOW < samples
+#   -> "HOT_QUEUE PPM_BEFORE PPM_AFTER HOURS_BEFORE HOURS_AFTER same|any", rc 1 =
+#      nothing to compare yet
+# After: since the change, at most 24 h. Before: the same hours of the day
+# before the change ("same"), or all there is from before ("any").
+nq_compare() {
+	awk -v dev="$1" -v c="$2" -v now="$3" '
+	function add(w, i,   n, a, f, g, k, b, ok) {
+		n = split(L[i], a, ","); split(L[i - 1], b, ",")
+		ok = 0
+		for (k = 1; k <= n; k++) {
+			split(a[k], f, ":"); split(b[k], g, ":")
+			if (f[1] != g[1] || f[2] < g[2] || f[3] < g[3]) continue
+			P[w, f[1]] += f[2] - g[2]; O[w, f[1]] += f[3] - g[3]; Q[f[1]] = 1; ok = 1
+		}
+		if (ok) H[w] += E[i] - E[i - 1]
+	}
+	function ppm(w, q) { return (P[w, q] + O[w, q] > 0) ? O[w, q] * 1000000 / (P[w, q] + O[w, q]) : 0 }
+	$4 == dev && $2 + 0 <= now + 0 { n++; B[n] = $1; E[n] = $2 + 0; R[n] = $5; L[n] = $6 }
+	END {
+		from = (now - c > 86400) ? now - 86400 : c
+		k = (now - c) / 86400 - 0.5; k = (k <= 1) ? 1 : (k > int(k)) ? int(k) + 1 : int(k)
+		for (i = 2; i <= n; i++) {
+			if (B[i] != B[i - 1] || R[i] != R[i - 1] || E[i] - E[i - 1] > 7200 || E[i] <= E[i - 1]) continue
+			if (E[i - 1] >= c - 5) { if (E[i - 1] >= from - 900) add("after", i) }
+			else if (E[i] <= c + 5) {
+				add("any", i)
+				if (E[i - 1] >= from - k * 86400 - 900 && E[i] <= now - k * 86400 + 900) add("same", i)
+			}
+		}
+		w = (H["same"] >= H["after"] * 0.5 && H["same"] > 0) ? "same" : "any"
+		if (!H["after"] || !H[w]) exit 1
+		hot = ""
+		for (q in Q) if (hot == "" || ppm(w, q) > ppm(w, hot) || (ppm(w, q) == ppm(w, hot) && q + 0 < hot + 0)) hot = q
+		printf "%s %.0f %.0f %.1f %.1f %s\n", hot, ppm(w, hot), ppm("after", hot), H[w] / 3600, H["after"] / 3600, w
+	}'
+}
+
+# ===========================================================================
+# Reading
+# ===========================================================================
+# nq_device [DEV] -> REPLY: the interface to look at; rc 1 = not a vmxnet3
+nq_device() {
+	local d=${1:-${QZOP_TEST_NICQ:-${DEFAULT_NIC:-}}} drv r _
+	if [[ -z "$d" ]]; then
+		while read -r d r _; do [[ "$r" == 00000000 ]] && break; d=""; done 2>/dev/null </proc/net/route || d=""
+	fi
+	REPLY=$d
+	[[ -n "$d" ]] && have ethtool || return 1
+	[[ "$d" != "$QZOP_TEST_NICQ" ]] || return 0
+	[[ -e "/sys/class/net/$d/device/driver" ]] || return 1
+	drv=$(readlink "/sys/class/net/$d/device/driver" 2>/dev/null) || return 1
+	[[ " $QZOP_RING_DRIVERS " == *" ${drv##*/} "* ]]
+}
+
+nq_window() { # 0 [DEV] | 1
+	if (($1 == 0)); then
+		W_NQ=() NQ_DEV="" NQ_VERDICT="" NQ_HOT="" NQ_SECS=0 NQ_LOST=0 NQ_AF=0 NQ_FULL=0
+		nq_device "${2:-}" || return 0
+		NQ_DEV=$REPLY
+	fi
+	[[ -n "$NQ_DEV" ]] || return 0
+	NQ_ETH[$1]=$(run_to 5 ethtool -S "$NQ_DEV" 2>/dev/null || true)
+	NQ_STAT[$1]=$(</proc/stat)
+	if (($1 == 0)); then
+		NQ_T0=${EPOCHREALTIME/[.,]/}
+		return 0
+	fi
+	local t=${EPOCHREALTIME/[.,]/} boot l v
+	t=$((t - NQ_T0))
+	((t > 0)) || t=1
+	printf -v NQ_WIN '%d.%06d' $((t / 1000000)) $((t % 1000000))
+	r_line /proc/sys/kernel/random/boot_id -
+	boot=$REPLY
+	while IFS= read -r l; do
+		if [[ "$l" == sum\ * ]]; then
+			read -r _ NQ_VERDICT NQ_HOT NQ_SECS NQ_LOST NQ_AF NQ_FULL <<<"$l"
+		else
+			W_NQ+=("$l")
+		fi
+	done < <({
+		for v in 0 1; do printf '@eth %s\n%s\n@stat %s\n%s\n' "$v" "${NQ_ETH[v]}" "$v" "${NQ_STAT[v]}"; done
+		printf '@irq\n'
+		cat /proc/interrupts 2>/dev/null || true
+		printf '@old\n'
+		cat -- "$QZOP_NQ_SAMPLES" 2>/dev/null || true
+	} | nq_calc "$NQ_DEV" "$NQ_WIN" "$boot $EPOCHSECONDS")
+	return 0
+}
+
+# nq_record [now]: BOOT EPOCH UPTIME IFACE RX_RING QUEUE:PACKETS:LOST,...
+# Every half hour is enough to compare days; "now": in any case (right before
+# and after a ring change)
+nq_record() {
+	local dev l="" row up boot last ring e d r
+	nq_device "${2:-}" || return 0
+	dev=$REPLY
+	last=$(tail -n 1 -- "$QZOP_NQ_SAMPLES" 2>/dev/null || true)
+	ring=$(bk_ring_now "$dev")
+	ring=${ring%% *}
+	read -r _ e _ d r _ <<<"$last" || true
+	if [[ "${1:-}" != now ]] && is_uint "${e:-}" && ((EPOCHSECONDS - e < NQ_EVERY - 60 && EPOCHSECONDS >= e)) && [[ "$d $r" == "$dev $ring" ]]; then return 0; fi
+	while read -r -a row; do
+		[[ "${row[0]:-sum}" != sum ]] || continue
+		l+="${l:+,}${row[0]}:${row[8]}:${row[9]}"
+	done < <({
+		printf '@eth 1\n'
+		run_to 5 ethtool -S "$dev" 2>/dev/null
+	} | nq_calc "$dev" 1 "- 0")
+	[[ -n "$l" ]] || return 0
+	read -r up _ </proc/uptime
+	boot=$(read_first_line /proc/sys/kernel/random/boot_id 2>/dev/null || echo -)
+	mkdir -p -- "${QZOP_NQ_SAMPLES%/*}" 2>/dev/null || return 0
+	{
+		tail -n "$((NQ_KEEP - 1))" -- "$QZOP_NQ_SAMPLES" 2>/dev/null || true
+		printf '%s %s %s %s %s %s\n' "$boot" "$EPOCHSECONDS" "${up%%.*}" "$dev" "${ring:--}" "$l"
+	} | qz_write_file "$QZOP_NQ_SAMPLES" 0644 || true
+	return 0
+}

@@ -26,7 +26,7 @@
 [[ -n "${_QZOP_JSON_LOADED:-}" ]] && return 0
 _QZOP_JSON_LOADED=1
 
-JS_SCHEMA_VERSION="1.1"
+JS_SCHEMA_VERSION="1.2"
 : "${JS_MAX_BYTES:=65536}"
 
 # PATH | TYPE | SCOPE | DESCRIPTION
@@ -259,6 +259,8 @@ interfaces[].config.rx_ring_max|int|S|
 interfaces[].config.tx_ring|int|S|
 interfaces[].config.tx_ring_max|int|S|
 interfaces[].state.up|bool|S|
+interfaces[].state.rx_queues_active|int|S|vmxnet3 uplink: fewer than config.rx_queues = the driver gave some up for want of memory, until the next reboot
+interfaces[].state.rx_loss_cause|enum:none,ring,rps,steal,memory,unknown|S|vmxnet3 uplink, why the worst RX queue lost packets now or in the last 10 hours: ring = bursts, its CPU has time left; rps = its CPU is full; steal = the hypervisor does not run it
 interfaces[].state.ifindex|int|S|changes when the interface is created again: its counters restart
 interfaces[].live_delta.rx_bytes_per_s|int|S|
 interfaces[].live_delta.tx_bytes_per_s|int|S|
@@ -282,6 +284,20 @@ interfaces[].boot_cumulative.fq_flows_plimit|int|S|sum over the queues, counted 
 interfaces[].boot_cumulative.rx_no_descriptor|int|S|vmxnet3 "pkts rx OOB": no free receive buffer
 interfaces[].boot_cumulative.rx_alloc_failed|int|S|vmxnet3
 interfaces[].boot_cumulative.tx_ring_full|int|S|vmxnet3
+interfaces[].rx_queues|list:32|S|vmxnet3 uplink only: one entry per RX queue the driver runs; one flow (a tunnel's outer packets) always lands on one of them
+interfaces[].rx_queues[].queue|int|S|
+interfaces[].rx_queues[].cpu|int|S|the CPU of its interrupt
+interfaces[].rx_queues[].live_delta.packets_per_s|int|S|
+interfaces[].rx_queues[].live_delta.no_descriptor|int|S|packets lost because no receive buffer was free
+interfaces[].rx_queues[].live_delta.alloc_failed|int|S|
+interfaces[].rx_queues[].live_delta.cpu_softirq_pct|int|S|of that CPU
+interfaces[].rx_queues[].live_delta.cpu_idle_pct|int|S|
+interfaces[].rx_queues[].live_delta.cpu_steal_pct|int|S|
+interfaces[].rx_queues[].recent.seconds|int|S|how far back the next two reach, at most 10 hours (the guardian takes a sample every 30 minutes)
+interfaces[].rx_queues[].recent.packets|int|S|
+interfaces[].rx_queues[].recent.no_descriptor|int|S|
+interfaces[].rx_queues[].boot_cumulative.packets|int|S|
+interfaces[].rx_queues[].boot_cumulative.no_descriptor|int|S|
 interfaces[].queues|list:64|S|one entry per qdisc; an mq root counts its children again
 interfaces[].queues[].queue|int|S|TX queue number; null for the root qdisc: on a single-queue NIC that is the only entry
 interfaces[].queues[].kind|str|S|

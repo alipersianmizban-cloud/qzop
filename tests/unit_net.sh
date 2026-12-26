@@ -48,7 +48,7 @@ mkdir -p "$R/etc/sysctl.d" "$R/etc/udev/rules.d" "$R/etc/qzop" "$R/var/lib/qzop"
 	"$N/nic0" "$N/nic1" "$N/tun7/queues/rx-0" "$N/tun7/queues/rx-1" "$N/tun8/queues/rx-0" \
 	"$QZOP_BACKUP_ROOT" "$QZOP_LOG_DIR" "$QZOP_GD_STATE_DIR" "$T/tc" "$T/bin"
 ln -s "$REPO/tests/fixtures/fake_tc.py" "$T/bin/tc"
-for f in common metrics reassert profiler backup compare modules apply status; do
+for f in common metrics nicq reassert profiler backup compare modules apply status; do
 	# shellcheck source=/dev/null
 	source "$REPO/lib/$f.sh"
 done
@@ -412,89 +412,6 @@ if [[ -n "$RIF" ]]; then
 	ra_fq_set "$RIF" 3000
 	_rb_plan_netdev "$T/snap/state/netdev.tsv"
 	eq "old snapshot, a flow_limit that is not qzop's: untouched" "${RB_NET[*]:-}" ""
-fi
-
-# --- NIC rings (modules/25-nicring.sh) ---------------------------------------
-have() { command -v "$1" >/dev/null 2>&1; }
-g1024=$(printf 'Ring parameters for ens160:\nPre-set maximums:\nRX:\t\t4096\nRX Mini:\t2048\nRX Jumbo:\t4096\nTX:\t\t4096\nCurrent hardware settings:\nRX:\t\t1024\nRX Mini:\t128\nRX Jumbo:\t512\nTX:\t\t512\n')
-eq "rings: vmxnet3's ethtool -g" "$(nr_rings <<<"$g1024")" "1024 512 4096 4096"
-no_ "rings: n/a values" nr_rings <<<$'Pre-set maximums:\nRX: n/a\nTX: n/a\nCurrent hardware settings:\nRX: n/a\nTX: n/a'
-eq "ring target: doubling" "$(nr_target 1024 4096)" 2048
-eq "ring target: asked" "$(nr_target 1024 4096 4096)" 4096
-eq "ring target: never over the maximum" "$(nr_target 1024 4096 9000)" 4096
-eq "ring target: odd sizes round down" "$(nr_target 1024 4096 3000)" 2048
-eq "ring target: at the maximum = nothing" "$(nr_target 4096 4096)" ""
-eq "ring target: never smaller" "$(nr_target 1024 4096 512)" ""
-yes_ "ring RAM: 1024 more x 8 queues of 6 GiB" nr_ram_ok 1024 8 6000000 0 >/dev/null
-no_ "ring RAM: 3072 more x 8 queues on a 956 MiB host" nr_ram_ok 3072 8 400000 0 >/dev/null
-no_ "ring RAM: 128 MiB must stay" nr_ram_ok 1024 2 131000 0 >/dev/null
-yes_ "ring RAM: allocations fine, 60 of 500 MiB" nr_ram_ok 3072 8 512000 0 >/dev/null
-no_ "ring RAM: the same while allocations fail" nr_ram_ok 3072 8 512000 1 >/dev/null
-eq "routes: what 'ip route replace' takes back" "$(printf '%s\n' 'default via 10.0.0.1 proto dhcp src 10.0.0.5 metric 100 linkdown' '10.0.0.0/24 proto kernel scope link src 10.0.0.5' 'default via fe80::1 proto ra metric 1024 expires 1700sec' 'fe80::/64 proto kernel metric 256' | nr_routes_clean)" "default via 10.0.0.1 proto dhcp src 10.0.0.5 metric 100"
-rule=$(nr_rule ens160 vmxnet3 00:50:56:aa:bb:cc 2048 512 20261225-1 512 1024 /usr/sbin/ethtool)
-eq "udev rule: only on add, driver + MAC, udev's own \$name" "$(tail -n1 <<<"$rule")" 'ACTION=="add", SUBSYSTEM=="net", DRIVERS=="vmxnet3", ATTR{address}=="00:50:56:aa:bb:cc", RUN+="/usr/sbin/ethtool -G $name rx 2048 tx 512"'
-eq "udev rule: what the rollback of an old snapshot reads" "$(sed -n 's/^# qzop-ring: dev=\([^ ]*\) .*before=\([0-9]*\)$/\1 \2/p' <<<"$rule")" "ens160 1024"
-eq "udev rule: TX before" "$(nr_meta before_tx <<<"$rule")/$(nr_meta snapshot <<<"$rule")" 512/20261225-1
-
-cp "$REPO/tests/fixtures/fake_ethtool.sh" "$T/bin/ethtool"
-ET=$T/bin/et
-mkdir -p "$ET"
-echo "1024 512 4096 4096" >"$ET/lo.ring"
-stats() { printf '     ring full: %s\n     pkts rx OOB: %s\n     rx buf alloc fail: %s\n     pkts rx OOB: 7\n' "$3" "$1" "$2" >"$ET/lo.stats"; }
-QZOP_NR_ROOT=$T/nr KZ_NR_WINDOW=0 QZ_MOD_MODE=dry-run DEFAULT_NIC=lo
-nrp() { # args -> "rc rx tx"; the plan text in $T/plan
-	(
-		audit_collect() { :; }
-		has_systemd() { [[ -z "${NOSYSD:-}" ]]; }
-		systemd-run() { :; }
-		_kz_now3() { echo "b 100000 ${UP:-90000}"; }
-		rc=0
-		nicring_plan "$@" >"$T/plan" 2>&1 || rc=$?
-		echo "$rc ${NR_NEW_RX:--} ${NR_NEW_TX:--}"
-	)
-}
-stats 0 0 0
-eq "ring plan: no evidence, no change" "$(nrp)" "10 - -"
-yes_ "ring plan: no evidence, no change (reason)" grep -q "not running out of buffers" "$T/plan"
-eq "ring plan: --rx does not replace the evidence" "$(nrp --rx 4096)" "10 - -"
-yes_ "ring plan: --rx does not replace the evidence (reason)" grep -q "not running out of buffers" "$T/plan"
-stats 11500187 0 44174
-eq "ring plan: OOB rising (net01): RX doubles, TX stays" "$(nrp)" "0 2048 -"
-yes_ "ring plan: says that TX has evidence too" grep -q -- '--tx would double' "$T/plan"
-eq "ring plan: --rx 4096" "$(nrp --rx 4096)" "0 4096 -"
-eq "ring plan: --tx with 'ring full' rising" "$(nrp --tx)" "0 2048 1024"
-eq "ring plan: --tx N" "$(nrp --tx 2048)" "0 2048 2048"
-stats 11500187 0 3
-eq "ring plan: --tx without evidence" "$(nrp --tx)" "0 2048 -"
-yes_ "ring plan: --tx without evidence (reason)" grep -q "the TX ring stays" "$T/plan"
-echo e1000e >"$ET/driver"
-eq "ring plan: another driver is refused" "$(nrp)" "10 - -"
-yes_ "ring plan: another driver is refused (reason)" grep -q "uses the driver e1000e" "$T/plan"
-rm "$ET/driver"
-eq "ring plan: no systemd timer, no change" "$(NOSYSD=1 nrp)" "10 - -"
-yes_ "ring plan: no systemd timer, no change (reason)" grep -q "no systemd here" "$T/plan"
-mkdir -p "$T/nr/run"
-echo "# qzop-ring: dev=lo rx=2048 tx=512 snapshot=- before_tx=512 before=1024 until=1" >"$T/nr/run/qzop-nicring.state"
-eq "ring plan: one unconfirmed change at a time" "$(nrp)" "10 - -"
-yes_ "ring plan: one unconfirmed change at a time (reason)" grep -q "waiting for you" "$T/plan"
-eq "gate: --tune-kernel never touches a ring" "$(grep -cE 'ethtool -G|nicring' "$REPO/modules/20-kernel.sh" "$REPO/modules/21-kernel-net.sh" "$REPO/modules/50-guardian.sh" "$REPO/lib/reassert.sh" "$REPO/lib/apply.sh" | awk -F: '{ n += $2 } END { print n }')" 0
-
-# the script the timer runs: alone, with an empty environment
-if [[ $EUID -eq 0 ]]; then
-	nr_revert_script lo "$T/bin/ethtool" 1024 512 "" "" "" >"$T/revert.sh"
-	yes_ "revert script: shell syntax" bash -n "$T/revert.sh"
-	if command -v shellcheck >/dev/null; then yes_ "revert script: ShellCheck" shellcheck -s bash "$T/revert.sh"; fi
-	echo "2048 512 4096 4096" >"$ET/lo.ring"
-	rm -f "$ET/calls"
-	yes_ "revert script: runs" env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin bash "$T/revert.sh" >/dev/null
-	eq "revert script: the old rings" "$(cat "$ET/lo.ring")" "1024 512 4096 4096"
-	no_ "revert script: the waiting state is gone" test -e "$T/nr/run/qzop-nicring.state"
-	env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin bash "$T/revert.sh" >/dev/null
-	eq "revert script: equal rings are not set again (no second NIC reset)" "$(wc -l <"$ET/calls")" 1
-	echo "2048 512 4096 4096" >"$ET/lo.ring"
-	echo 1 >"$ET/fail-g"
-	yes_ "revert script: tries again when the driver fails once" env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin bash "$T/revert.sh" >/dev/null 2>&1
-	eq "revert script: and succeeds" "$(cat "$ET/lo.ring")" "1024 512 4096 4096"
 fi
 
 printf '\nnet unit tests: %d passed, %d failed\n' "$pass" "$fail"

@@ -75,6 +75,8 @@ QZOP_BACKUP_DEFAULT_PATHS=(
 	/etc/fstab
 	/etc/udev/rules.d
 	/etc/modprobe.d
+	/etc/qzop/qzop-nicring-boot.sh
+	/etc/systemd/system/qzop-nicring-boot.service
 )
 
 # sysctl runtime capture: prefixes kept / keys never restored.
@@ -309,7 +311,7 @@ bk_netparam_state() {
 			n=$(read_first_line "$q/rps_flow_cnt" 2>/dev/null || true)
 			is_uint "$n" && printf 'rpsflow\t%s\t%s\t%s\n' "$i" "${q##*/}" "$n"
 		done
-		if [[ -e "$d/device" ]]; then
+		if [[ -e "$d/device" || "$i" == "${QZOP_TEST_NICQ:-}" ]]; then
 			r=$(bk_ring_now "$i")
 			# rings nobody has confirmed yet (qzop --nic-ring) are not a
 			# state to come back to
@@ -1015,7 +1017,7 @@ _rb_fq_core() { # "k=v k=v ..." -> the same without those two
 
 _rb_plan_netparam() { # NETPARAM_TSV
 	local file=$1 kind i q val e cur
-	local -A now=() qback=()
+	local -A now=() qback=() ring=()
 	while IFS=$'\t' read -r kind i q val; do
 		now["$kind|$i|$q"]=$val
 	done < <(bk_netparam_state)
@@ -1047,12 +1049,27 @@ _rb_plan_netparam() { # NETPARAM_TSV
 			fi
 			RB_NET+=("fq|$i|$q $val")
 			;;
-		rpsflow | ring)
+		rpsflow)
 			[[ -n "$cur" && "$cur" != "$val" && "$val" =~ ^[0-9]+$ ]] && RB_NET+=("$kind|$i|$q=$val")
+			;;
+		ring)
+			[[ -n "$cur" && "$val" =~ ^[0-9]+$ ]] && ring["$i|$q"]=$val
 			;;
 		esac
 	done <"$file"
+	# RX and TX together: each change resets the NIC once
+	for e in "${!ring[@]}"; do
+		[[ "$e" == *"|rx" ]] || continue
+		i=${e%|*}
+		_rb_plan_ring "$i" "${ring[$e]}" "${ring["$i|tx"]:-}"
+	done
 	return 0
+}
+
+_rb_plan_ring() { # IFACE RX TX (TX empty = as it is); $now of the caller
+	local rx=${now["ring|$1|rx"]:-} tx=${now["ring|$1|tx"]:-}
+	[[ -n "$rx" && -n "$tx" ]] || return 0
+	[[ "$rx $tx" == "$2 ${3:-$tx}" ]] || RB_NET+=("ring|$1|rx=$2 tx=${3:-$tx}")
 }
 
 _rb_plan_netparam_old() {
@@ -1069,9 +1086,7 @@ _rb_plan_netparam_old() {
 	f=$QZOP_RA_ROOT/etc/udev/rules.d/99-qzop-nicring.rules
 	if ((!RB_SCOPED)) && [[ -r "$f" ]]; then
 		read -r dev before < <(sed -n 's/^# qzop-ring: dev=\([^ ]*\) .*before=\([0-9]*\)$/\1 \2/p' "$f") || true
-		if [[ -n "${before:-}" && -n "${now["ring|$dev|rx"]:-}" && "${now["ring|$dev|rx"]}" != "$before" ]]; then
-			RB_NET+=("ring|$dev|rx=$before")
-		fi
+		[[ -z "${before:-}" ]] || _rb_plan_ring "$dev" "$before" ""
 	fi
 	return 0
 }
@@ -1176,15 +1191,13 @@ _rb_restore_netdev() {
 			fi
 			;;
 		ring)
-			# one ioctl, which the driver completes whatever becomes of us
-			q=${val%%=*}
-			run_to 60 ethtool -G "$i" "$q" "${val#*=}" >/dev/null 2>&1 || true
-			cur=$(bk_ring_now "$i")
-			[[ "$q" == rx ]] && cur=${cur%% *} || cur=${cur##* }
-			if [[ "$cur" == "${val#*=}" ]]; then
-				log_ok "ring size $i $q -> $cur (the driver reset the NIC for a moment)"
+			# resets the NIC: through the script that also puts addresses and
+			# routes back and does not need this SSH session (25-nicring.sh)
+			q=${val#rx=} q=${q%% *} cur=${val##*tx=}
+			if nr_ring_restore "$i" "$q" "$cur"; then
+				log_ok "rings of $i -> $val (the driver reset the NIC for a moment)"
 			else
-				log_warn "ring size on $i: $q is ${cur:-unknown} (snapshot: ${val#*=})"
+				log_error "the rings of $i are $(bk_ring_now "$i") (snapshot: $val)"
 				errors=$((errors + 1))
 			fi
 			;;
@@ -1365,7 +1378,7 @@ _rb_strip_hosts() { # SNAP
 # know (so they are not among the snapshot's paths) are qzop's and go as well.
 _rb_drop_newer() { # SNAP
 	local u d=/etc/systemd/system
-	for u in "$RA_TEMPLATE" qzop-dnsmasq-boot.service; do
+	for u in "$RA_TEMPLATE" qzop-dnsmasq-boot.service qzop-nicring-boot.service; do
 		[[ -f "$d/$u" ]] || continue
 		awk -F'\t' -v p="$d/$u" '$2 == p { f = 1 } END { exit !f }' "$QZOP_BACKUP_ROOT/$1/roots.tsv" 2>/dev/null && continue
 		if [[ "$u" != *@* ]] && has_systemd; then run_to 30 systemctl disable --quiet "$u" 2>/dev/null || true; fi
@@ -1375,7 +1388,7 @@ _rb_drop_newer() { # SNAP
 	done
 	# /etc/qzop is not a default backup path: what a later qzop put there
 	local f i m q
-	for f in "$RA_F_RPSTUN" /etc/qzop/99-qzop-syslog.logrotate; do
+	for f in "$RA_F_RPSTUN" /etc/qzop/99-qzop-syslog.logrotate /etc/qzop/qzop-nicring-boot.sh /etc/qzop/qzop-nicring-failed.rules; do
 		[[ -f "$f" ]] || continue
 		awk -F'\t' -v p="$f" '$2 == p { f = 1 } END { exit !f }' "$QZOP_BACKUP_ROOT/$1/roots.tsv" 2>/dev/null && continue
 		if [[ "$f" == "$RA_F_RPSTUN" ]]; then

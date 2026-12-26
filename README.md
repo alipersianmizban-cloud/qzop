@@ -8,7 +8,7 @@ qzop never applies static templates. Every finding and (from Phase 2 on) every
 change is derived from live measurements taken on the server itself. Every
 state-changing action is snapshotted first and can be rolled back.
 
-> **Status: v2.1.0 (one setup step, `--converge`, for new servers, updates and by hand).** Deep read-only profiler with a
+> **Status: v2.2.0 (RX queues of vmxnet3 relays: what each one loses, and an opt-in larger ring).** Deep read-only profiler with a
 > health score; snapshots and rollback; an adaptive kernel / socket / conntrack /
 > NIC+TUN tuner (`--tune-kernel`); a measured local DNS cache that xray uses
 > through the OS resolver (`--tune-dns`); a Backhaul tunnel optimizer
@@ -38,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/in
 Options go after `bash -s --`, for example to install a specific branch or tag:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash -s -- --ref v2.1.0
+curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash -s -- --ref v2.2.0
 ```
 
 That one command also **sets the server up**: after the files are in place it runs
@@ -61,7 +61,7 @@ Each release (`vX.Y.Z` tag) also publishes `qzop-vX.Y.Z.tar.gz`, `install.sh` an
 `SHA256SUMS` on the GitHub release page, for offline installs:
 
 ```bash
-sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v2.1.0.tar.gz
+sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v2.2.0.tar.gz
 ```
 
 ### Converge: the same setup everywhere
@@ -105,7 +105,7 @@ the reason) or `failed` (with the reason).
 One line for a fleet check:
 
 ```bash
-qzop --version    # qzop 2.1.0 (commit <40 hex digits>, ref main)
+qzop --version    # qzop 2.2.0 (commit <40 hex digits>, ref main)
 ```
 
 ### Updating
@@ -115,7 +115,7 @@ sudo qzop --update                 # same ref as installed (or QZOP_UPDATE_REF),
 sudo qzop --update --dry-run       # download and check it, show what it would change here; installs nothing
 sudo qzop --update --code-only     # only qzop itself (also --no-converge)
 sudo qzop --update --check         # is there a newer commit? (rc 10 = yes)
-sudo qzop --update --ref v2.1.0    # a specific branch / tag / commit
+sudo qzop --update --ref v2.2.0    # a specific branch / tag / commit
 sudo qzop --update --from qzop.tar.gz   # offline / air-gapped servers
 sudo qzop --update --revert        # swap back to the previous install (code only)
 ```
@@ -187,7 +187,7 @@ session (`journalctl -fu qzop-apply-<time>` to re-attach).
 | `sudo qzop --tune-kernel --verify` | Re-check that every persisted qzop setting is live and survives boot (rc 1 = drift) |
 | `sudo qzop --tune-kernel --no-fq-limit` | fq `flow_limit` back to the kernel's 100 |
 | `sudo qzop --tune-kernel --udp-rcvbuf` / `--rps-tun UNIT` / `--max-orphans` | Opt-ins, each refused without its evidence, sticky, ended by the `--no-` form (see "Packet path") |
-| `sudo qzop --nic-ring [--dry-run] [--rx N] [--tx]` | Opt-in: larger vmxnet3 rings, undone by a timer unless `--nic-ring --confirm` follows; `--revert` undoes a kept one |
+| `sudo qzop --nic-ring [--dry-run] [--rx N] [--tx]` | Opt-in, Iran relays only: a larger vmxnet3 RX ring, undone by a timer unless `--nic-ring --confirm` follows; `--verify` compares the loss, `--revert` undoes a kept one. Also `--tune-kernel --nic-ring` / `--no-nic-ring` |
 | `sudo qzop --tune-dns --dry-run` | Phase 3: resolver benchmark + poisoning probe + the exact plan; changes nothing |
 | `sudo qzop --tune-dns` | dnsmasq cache + resolv.conf (+ the resolved stub), closed-loop verify, auto-rollback. x-ui.db is left alone (xray's `AsIs` freedom resolves through the OS, i.e. the cache); a dns block / `UseIP` that qzop v1.0.1/v1.0.2 wrote is released once |
 | `sudo qzop --tune-dns --force-xui-dns` | Opt-in, sticky: also write `127.0.0.1:53` into x-ui.db `xrayTemplateConfig.dns` (`--no-xui` ends it) |
@@ -299,7 +299,7 @@ Files it may create (all contain `qzop`, so rollback removes exactly these):
 | `Udp RcvbufErrors` rising | reported with the sockets concerned. **Opt-in** `--udp-rcvbuf`: `rmem_default` 2 MiB (2–4 GiB RAM) or 4 MiB (> 4 GiB); refused at ≤ 2 GiB. A running xray keeps its old buffers until it opens new sockets |
 | one CPU saturated with network softirq, others idle, low steal | **opt-in** `--rps-tun UNIT`: RPS on that unit's own TUN only, set again by that unit's start hook |
 | `TCPAbortOnMemory`, told apart in the kernel log: `too many orphaned sockets` or `out of memory -- consider tuning tcp_mem` | report only, with `tcp_max_orphans` and `tcp_mem`. **Opt-in** `--max-orphans`: 32768 (2–4 GiB) or 65536 (> 4 GiB), only when orphans are the cause |
-| vmxnet3 `pkts rx OOB` / `rx buf alloc fail` rising | **opt-in** `--nic-ring` (below) |
+| vmxnet3 `pkts rx OOB` rising, on an Iran relay | per RX queue in `--audit`, with its cause; **opt-in** `--nic-ring` (below) |
 
 Queues the kernel made itself (`mq 0:`) cannot be changed in place: the plan says
 so before the one rebuild per queue they need, in which packets waiting at that
@@ -308,14 +308,67 @@ fast path know the saved `flow_limit` and put it back; snapshots store the `fq`
 parameters of every queue, RPS flow counts and ring sizes. Samples from every
 guardian pass (`/var/lib/qzop/qzop-net.tsv`) cover the hours between two runs.
 
-**`--nic-ring`.** The driver resets the NIC to change a ring and closes it when
-it cannot get the memory. So a systemd timer that restores the old rings (and the
-link and routes, if they were lost) starts before the change and does not depend
-on the SSH session or on qzop. Link, rings, default route and gateway are checked
-right after; one failure restores at once. After 300 s (`--revert-after`) the old
-rings come back unless `sudo qzop --nic-ring --confirm`, run from a **new** SSH
-session, keeps them in `/etc/udev/rules.d/99-qzop-nicring.rules`. The TX ring
-changes only with `--tx` and rising `ring full`. The guardian never does any of this.
+### `--nic-ring`: vmxnet3 relays that lose packets in bursts
+
+One flow (all outer packets of one tunnel) always lands on one RX queue, so one
+queue can lose packets while the others are idle. `--audit` shows every queue:
+packets, loss, loss per million, and the CPU of its interrupt. What helps
+depends on that CPU:
+
+| The CPU of the losing queue | Cause | What helps |
+|---|---|---|
+| has idle time | bursts: the ring is full before the next poll | a larger ring |
+| is full (softirq ≥ 80%, or idle < 10%) | steady overload | RPS or RFS, not a ring; `--nic-ring` refuses |
+| waits for the hypervisor (steal ≥ 20%) | not scheduled in time | the provider; a larger ring hides part of it |
+
+RPS cannot split one flow either: it moves the work to another CPU, after the
+packet has left the ring. qzop reports that case and does not set it for a NIC.
+
+**When it does nothing.** Any NIC but vmxnet3; any server but an Iran relay
+(`--role iran` if the detection is wrong); no loss in the last 10 hours (the
+total since boot is history, not evidence); a change nobody confirmed yet; not
+enough RAM (it takes at most 10% of what is available and leaves 256 MiB) or not
+enough unbroken memory (`/proc/buddyinfo`). The RX ring doubles. With 2 GiB of
+RAM or less it stops at 2048 by itself; `--rx 4096` then needs a full day at a confirmed 2048 that
+still loses packets. The TX ring changes only with `--tx` and rising `ring full`.
+`--converge`, `--update`, `install.sh`, `--apply` and the guardian never run it.
+
+| RX ring | 4 queues | 6 queues | 8 queues |
+|---|---|---|---|
+| 1024 (default) | 10 MiB | 15 MiB | 20 MiB |
+| 2048 | 20 MiB | 30 MiB | 40 MiB |
+| 4096 | 40 MiB | 60 MiB | 80 MiB |
+
+**The change.** The driver resets the NIC, so every tunnel on the server feels
+it: choose a quiet hour. No service is restarted.
+
+```bash
+sudo qzop --nic-ring --dry-run   # evidence and decision, changes nothing
+sudo qzop --nic-ring
+sudo qzop --nic-ring --confirm   # from a NEW SSH session, within 5 minutes
+sudo qzop --nic-ring --verify    # a day later: the loss before and after
+```
+
+1. A systemd timer that restores everything starts before the change. It needs
+   neither the SSH session nor qzop.
+2. `ethtool -G` reports success even when the driver fell back to its default
+   sizes, gave up some RX queues, or gave up its data rings for want of memory. So qzop checks the
+   link, the rings, the number of queues, the driver's kernel messages,
+   addresses, routes in all tables, `ip rule`, the gateway and sshd's ports. Lost
+   addresses and routes are put back; anything else restores the old rings at once.
+3. `--confirm` accepts only an SSH connection made after the change (not a shared
+   one, not tmux), and only if every tunnel that worked before, by its exact unit
+   and TUN, passes packets now. Otherwise the timer restores the old rings after
+   300 s (`--revert-after`).
+4. A kept size is set by udev before the NIC comes up
+   (`/etc/udev/rules.d/99-qzop-nicring.rules`). `qzop-nicring-boot.service` then
+   watches the NIC: if it is not up after a minute, the old size returns and the rule is
+   switched off.
+
+`--nic-ring --revert`, `--rollback` and `--uninstall --purge` restore the old
+rings, with the same script and another NIC reset. A plain `--uninstall` removes
+the rule only. RX queues the driver gave up come back with a reboot, nothing else
+brings them back; the check for unbroken memory is there to avoid that.
 
 ## Phase 3: local DNS cache + 3x-ui sync (`--tune-dns`)
 
@@ -620,6 +673,12 @@ Since schema 1.1, `qzop_commit` and `qzop_ref` say exactly what is installed, an
 `failed_steps`, `skipped_steps`, the `snapshot` to undo it, and `current`: `true`
 only if the installed commit itself ran it and nothing failed.
 
+Since schema 1.2, a vmxnet3 uplink has `rx_queues[]`: per RX queue its packets,
+the loss for want of a receive buffer (`no_descriptor`: in the window, in the last
+hours under `recent`, and in total) and how busy the CPU of its interrupt is.
+`state.rx_loss_cause` says what the loss of the worst queue means (`none`, `ring`,
+`rps`, `steal`, `memory`, `unknown`).
+
 Some numbers need care: `live_delta.cpu` leaves out what qzop itself used while it
 measured (counted as idle); `boot_cumulative.udp.top_sockets` counts since each
 socket was opened; the `log_*` counts of aborted TCP connections are lower
@@ -717,13 +776,15 @@ sudo tests/unit_guardian.sh  # backoff, rate limit, breaker + half-open, 2-of-3,
 sudo tests/unit_compare.sh   # compare verdicts/tolerances, baseline pruning, MSS table (nft -c)
 sudo tests/test_update.sh  # updater: staging, corrupt/truncated archives, revert (QZOP_TEST_NETWORK=1 for GitHub)
 tests/unit_drift.sh        # re-assert engine, fast path, snapshot pools, sticky keys, /etc/hosts, opt-ins
-sudo tests/unit_net.sh      # packet path: fq flow_limit, snapshot formats, opt-in gates, NIC rings (fake tc/ethtool)
+sudo tests/unit_net.sh      # packet path: fq flow_limit, snapshot formats, opt-in gates (fake tc)
+sudo tests/unit_nicq.sh     # RX queues and the ring change: evidence, gates, scripts, who may confirm (fake ethtool)
 sudo tests/unit_json.sh     # JSON documents: published schema, hostile values, size and time limits, hung tools, privacy
 sudo tests/unit_converge.sh # --converge: one step undone alone, saved values, strict no-op, lock hand-over
 sudo tests/test_systemd.sh # test VM / CI only: 125 s network-online.target, x-ui untouched by foreign
                            # rollbacks, two tunnels + leftover units, dead upstreams, start hook with
                            # two tunnels + crash loop, renamed TUN, uninstall, opt-in lock + boot unit,
-                           # flow_limit on a real sch_fq, log caps, stale DNS cache, ring timer,
+                           # flow_limit on a real sch_fq, log caps, stale DNS cache, ring change (timer,
+                           # SSH sessions, udev, dead NIC at boot, silent driver failures),
                            # new install, failing steps, upgrades from v1.0.4 and v2.0.0
 sudo tests/smoke.sh        # test VM / CI only: really applies and rolls back Phases 2-5
                            # (fake TUN tunnels + a veth peer in a netns for --tune-tunnels,
@@ -733,11 +794,11 @@ sudo tests/smoke.sh        # test VM / CI only: really applies and rolls back Ph
 ### Releasing
 
 ```bash
-git tag -a v2.1.0 -m "qzop v2.1.0" && git push origin v2.1.0
+git tag -a v2.2.0 -m "qzop v2.2.0" && git push origin v2.2.0
 ```
 
 The `release` workflow re-runs ShellCheck and the unit tests, checks that the
-tag equals `QZOP_VERSION`, and publishes `qzop-v2.1.0.tar.gz`, `install.sh` and
+tag equals `QZOP_VERSION`, and publishes `qzop-v2.2.0.tar.gz`, `install.sh` and
 `SHA256SUMS` on the GitHub release.
 ```
 

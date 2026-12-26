@@ -1890,6 +1890,37 @@ section_nic() {
 	section_nic_driver
 }
 
+# The RX queues of a vmxnet3 uplink (lib/nicq.sh) and what a loss there means
+_nic_queues() {
+	[[ -n "${NQ_VERDICT:-}" && "$NQ_VERDICT" != - ]] || return 0
+	local row q rest
+	m_set nic/rx_loss_cause "$NQ_VERDICT"
+	m_set nic/rx_hot_queue "$NQ_HOT"
+	m_set nic/rx_queues_active "${#W_NQ[@]}"
+	if _text; then
+		for row in "${W_NQ[@]}"; do
+			read -r q rest <<<"$row"
+			rpt_line "$(nq_line "$row")"
+		done
+	fi
+	if ((${#W_NQ[@]} < rxq)); then
+		finding tunnels 2 WARN "$nic runs ${#W_NQ[@]} of its $rxq RX queues: the driver gave the others up for want of memory" \
+			"They come back with a reboot, nothing else brings them back" "audit"
+	fi
+	case "$NQ_VERDICT" in
+	none) return 0 ;;
+	ring)
+		finding tunnels 1 INFO "RX queue $NQ_HOT of $nic loses packets: $(nq_text ring)" \
+			"Opt-in, on Iran relays, at a quiet hour: qzop --nic-ring --dry-run" "2"
+		;;
+	*)
+		finding tunnels 1 INFO "RX queue $NQ_HOT of $nic loses packets: $(nq_text "$NQ_VERDICT")" \
+			"A larger RX ring does not help here" "audit"
+		;;
+	esac
+	return 0
+}
+
 section_nic_driver() {
 	local nic=$DEFAULT_NIC drv="" rxq=0 txq=0 rps="" speed st
 	iface_exists "$nic" || return 0
@@ -1953,7 +1984,8 @@ section_nic_driver() {
 			m_set nic/tx_ring_full "${r_full:-0}"
 			st=OK
 			((${r_oob:-0} + ${r_af:-0} + ${r_full:-0} > 0)) && st=INFO
-			rpt_kv "vmxnet3 since boot" "no RX buffer ${r_oob:-0}, RX allocation failed ${r_af:-0}, TX ring full ${r_full:-0} (opt-in: qzop --nic-ring --dry-run)" "$st"
+			rpt_kv "vmxnet3 since boot" "no RX buffer ${r_oob:-0}, RX allocation failed ${r_af:-0}, TX ring full ${r_full:-0}" "$st"
+			_nic_queues
 		fi
 		_eth -k "$nic"
 		offl=$(awk -F': ' '/^(generic-receive-offload|generic-segmentation-offload|tcp-segmentation-offload|rx-checksumming|tx-checksumming):/ {

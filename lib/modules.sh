@@ -95,6 +95,17 @@ _qz_run_result() {
 	printf '%s\n' "$*" >"$QZOP_RUN_RESULT_FILE" 2>/dev/null || true
 }
 
+# A plan that ends with rc 10 may say why in QZ_MOD_NOOP: "refused" is not the
+# same as "all is well"
+QZ_MOD_NOOP=""
+_qz_noop() {
+	if [[ -n "$QZ_MOD_NOOP" ]]; then
+		log_info "$1: $QZ_MOD_NOOP"
+	else
+		log_ok "$1: nothing to change (evidence says current settings are fine)"
+	fi
+}
+
 # qz_module_run <id> [--dry-run|--plan] [--verify] [--yes] [module options...]
 #   apply   (default) root -> lock -> plan -> confirm -> snapshot -> apply ->
 #           verify -> auto-rollback of the module's own scope when apply or
@@ -113,7 +124,7 @@ qz_module_run() {
 		return 3
 	fi
 	local -a margs=()
-	QZ_MOD_MODE=apply
+	QZ_MOD_MODE=apply QZ_MOD_NOOP=""
 	while (($#)); do
 		case "$1" in
 		--dry-run | --plan) QZ_MOD_MODE=dry-run ;;
@@ -136,7 +147,7 @@ qz_module_run() {
 		"${id}_plan" "${margs[@]}" || rc=$?
 		case "$rc" in
 		0) log_info "dry run: nothing was changed. Apply with: qzop ${QZ_MOD_FLAG[$id]} --yes" ;;
-		10) log_ok "$id: nothing to change (evidence says current settings are fine)" ;;
+		10) _qz_noop "$id" ;;
 		*) return "$rc" ;;
 		esac
 		return 0
@@ -151,7 +162,7 @@ qz_module_run() {
 	"${id}_plan" "${margs[@]}" || rc=$?
 	if ((rc == 10)); then
 		_qz_run_result noop
-		log_ok "$id: nothing to change (evidence says current settings are fine)"
+		_qz_noop "$id"
 		return 0
 	fi
 	((rc == 0)) || die "$id: planning failed (rc=$rc)"

@@ -404,6 +404,40 @@ _tm_ifaces() {
 	done
 }
 
+# The RX queues of a vmxnet3 uplink, from the same window (lib/nicq.sh)
+_tm_rx_queues() {
+	local n p row i q pps lost af cpu si id st pk pt rp rl
+	for n in "${!TM_IFS[@]}"; do
+		[[ "${TM_IFS[n]}" == "$NQ_DEV" ]] || continue
+		p=interfaces.$n
+		((${#W_NQ[@]} == 0)) || tm_put "$p.state.rx_queues_active" "${#W_NQ[@]}"
+		tm_put "$p.state.rx_loss_cause" "${NQ_VERDICT#-}"
+		i=0
+		for row in "${W_NQ[@]}"; do
+			read -r q pps lost af cpu si id st pk pt rp rl <<<"$row"
+			row=$p.rx_queues.$i
+			i=$((i + 1))
+			# "-" = not known: stays null
+			tm_put "$row.queue" "$q"
+			tm_put "$row.cpu" "${cpu#-}"
+			tm_put "$row.live_delta.packets_per_s" "$pps"
+			tm_put "$row.live_delta.no_descriptor" "$lost"
+			tm_put "$row.live_delta.alloc_failed" "$af"
+			tm_put "$row.live_delta.cpu_softirq_pct" "${si#-}"
+			tm_put "$row.live_delta.cpu_idle_pct" "${id#-}"
+			tm_put "$row.live_delta.cpu_steal_pct" "${st#-}"
+			if [[ "$rl" != - ]]; then
+				tm_put "$row.recent.seconds" "$NQ_SECS"
+				tm_put "$row.recent.packets" "$rp"
+				tm_put "$row.recent.no_descriptor" "$rl"
+			fi
+			tm_put "$row.boot_cumulative.packets" "${pk#-}"
+			tm_put "$row.boot_cumulative.no_descriptor" "${pt#-}"
+		done
+	done
+	return 0
+}
+
 tm_sec_network() { # [M] interfaces and every counter of the window
 	local n i p v s drv q
 	local -a a=()
@@ -444,6 +478,7 @@ tm_sec_network() { # [M] interfaces and every counter of the window
 			fi
 		fi
 	done
+	if [[ -n "${NQ_DEV:-}" ]]; then _tm_rx_queues; fi
 	v=$(tm_counters "${TM_IFS[*]}" "$W_ELAPSED" <<<"${TM_SAMPLE[0]}${TM_SAMPLE[1]}")
 	# the root qdisc per interface is the first one listed for it
 	v+=$'\n'$(awk -F'\t' '$1 ~ /^interfaces\.[0-9]+\.queues\.0\.kind$/ { split($1, a, "."); print "interfaces." a[2] ".config.qdisc\t" $2 }' <<<"$v")

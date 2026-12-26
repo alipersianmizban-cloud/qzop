@@ -47,7 +47,7 @@ export QZOP_HOME=$REPO NO_COLOR=1
 export QZOP_KZ_ROOT=$R QZOP_RA_ROOT=$R QZOP_DZ_ROOT=$R QZOP_DK_ROOT=$R
 export QZOP_BACKUP_ROOT=$T/backups QZOP_LOG_DIR=$T/log QZOP_LOCK_FILE=$T/lock QZOP_KSTATE_LOCK=$T/klock
 export QZOP_GD_STATE_DIR=$T/state QZOP_STATUS_FILE=$T/run/status.json QZOP_STALE_FILE=$T/run/stale.tsv QZOP_BTMP=$T/btmp
-for f in common metrics reassert profiler backup compare modules apply converge json telemetry status; do
+for f in common metrics nicq reassert profiler backup compare modules apply converge json telemetry status; do
 	# shellcheck source=/dev/null
 	source "$REPO/lib/$f.sh"
 done

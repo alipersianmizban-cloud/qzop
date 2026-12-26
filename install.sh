@@ -257,6 +257,31 @@ remove_hooks() {
 	return 0
 }
 
+# NIC rings (qzop --nic-ring). An unconfirmed change goes back first, with the
+# script its timer would run. A confirmed one is not set again at the next boot;
+# the NIC is not reset for it now (--purge does that through the rollback).
+remove_nicring() {
+	local s=/run/qzop-nicring-revert.sh r=/etc/udev/rules.d/99-qzop-nicring.rules f n=0
+	if [[ -f /run/qzop-nicring.state && -f "$s" ]]; then
+		info "a ring change nobody confirmed: putting the old rings back"
+		if have systemd-run && [[ -d /run/systemd/system ]]; then
+			systemd-run --quiet --wait --collect --unit="qzop-nicring-now-$$" /bin/bash "$s" ||
+				warn "the old rings are not back yet: qzop-nicring-revert.timer tries again"
+		else
+			/bin/bash "$s" || warn "the old rings are not back"
+		fi
+	fi
+	if [[ ! -f /run/qzop-nicring.state ]]; then
+		if have systemctl; then systemctl stop qzop-nicring-revert.timer >/dev/null 2>&1 || true; fi
+		rm -f -- "$s"
+	fi
+	[[ ! -f "$r" ]] || n=1
+	for f in "$r" /etc/systemd/system/qzop-nicring-boot.service /etc/qzop/qzop-nicring-boot.sh /etc/qzop/qzop-nicring-failed.rules; do rm -f -- "$f"; done
+	((n)) || return 0
+	if have udevadm; then udevadm control --reload >/dev/null 2>&1 || true; fi
+	ok "NIC ring size: the driver's default comes back with the next reboot (no NIC reset now)"
+}
+
 uninstall() {
 	local purge=$1
 	if ((purge)); then
@@ -282,6 +307,7 @@ uninstall() {
 	((removed)) && ok "qzop-guardian / qzop-logrotate timers removed"
 	rm -f -- /run/qzop/status.json /run/qzop/dns-stale.tsv /var/lib/qzop/converge.env
 	remove_hooks
+	remove_nicring
 	if have systemctl && [[ -d /run/systemd/system ]]; then systemctl daemon-reload >/dev/null 2>&1 || true; fi
 	[[ -L "$QZOP_BIN" ]] && rm -f -- "$QZOP_BIN"
 	[[ -d "$QZOP_PREFIX" ]] && rm -rf -- "$QZOP_PREFIX"

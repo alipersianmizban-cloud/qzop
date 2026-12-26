@@ -5,45 +5,73 @@
 # vmxnet3 RX (and TX) ring sizes
 # ---------------------------------------------------------------------------
 # Evidence (nothing here is a template)              -> decision
-#   driver vmxnet3, a real machine                    -> else refuse
-#   "pkts rx OOB" / "rx buf alloc fail" rising        -> RX ring x 2 (--rx N: up
-#   (window, guardian samples, since boot)               to the driver's maximum)
+#   driver vmxnet3, a real machine, an Iran relay     -> else refuse
+#   packets lost for want of an RX descriptor in the
+#   last hours ("pkts rx OOB", "rx buf alloc fail")   -> RX ring x 2 (--rx N)
+#   the CPU of the losing queue is full               -> refuse: a larger ring
+#                                                        only delays the loss
 #   "ring full" rising AND --tx given                 -> TX ring x 2; without
 #                                                        --tx the TX ring stays
-#   RAM the new descriptors pin (queues x entries)    -> at most 15% of what is
-#                                                        available, 128 MiB left;
-#                                                        3 x stricter when buffer
-#                                                        allocations already fail
+#   RAM the new descriptors pin (queues x entries)    -> at most 10% of what is
+#                                                        available, 256 MiB left;
+#                                                        5% while allocations fail
+#   free blocks of that size (/proc/buddyinfo)        -> four per queue, or refuse
+#   RAM <= 2 GiB                                      -> not over 2048 by itself;
+#                                                        --rx 4096 after a day at
+#                                                        2048 that still loses
 #
-# Why this is not part of --tune-kernel: the driver resets the NIC to change a
-# ring, and closes it when it cannot get the memory. On a remote server that is
-# the SSH session too. So:
+# Why this is not part of a --tune-kernel run: the driver resets the NIC to
+# change a ring, and closes it when it cannot get the memory. On a remote server
+# that is the SSH session too, and every tunnel. So:
 #   1. a systemd timer that puts the old rings back is started BEFORE the change
 #      and does not need this shell, this SSH session or qzop itself
-#   2. link, ring size, default route and gateway are checked right after it;
-#      any doubt = the old rings at once
+#   2. right after it: link, rings, number of RX queues, what the driver logged,
+#      addresses, routes, rules, gateway, sshd; any doubt = the old rings at once
 #   3. nothing is written to /etc: a reboot (or the timer) undoes it, until
 #      `qzop --nic-ring --confirm` from a new SSH session keeps it
-# The guardian never runs this module.
+#   4. a kept size is set before the NIC comes up at boot; a unit of its own
+#      goes back to the old size when the NIC then does not come up
+# Never run by --converge, install.sh, --apply or the guardian: they are refused
+# here too. `qzop --tune-kernel --nic-ring` is another name for `--nic-ring`.
+#
+# What the driver does (vmxnet3_ethtool.c / vmxnet3_drv.c, Linux 6.8 and 7.0),
+# and why "ethtool -G" returning 0 proves nothing:
+#   - no memory for the new size: falls back to 1024/512 and returns 0
+#   - no memory for queue N > 0: goes on with N queues, returns 0; the others
+#     come back only with a reboot
+#   - no memory for the small-packet buffers of any queue: goes on without them
+#   - a size set while the NIC is down is only stored, but if there is no memory
+#     for it when the NIC comes up, it stays down
 #
 # Files:
 #   /run/qzop-nicring-revert.sh, /run/qzop-nicring.state      while unconfirmed
-#   /etc/udev/rules.d/99-qzop-nicring.rules                   once confirmed
+#   /etc/udev/rules.d/99-qzop-nicring.rules                   once confirmed,
+#   /etc/systemd/system/qzop-nicring-boot.service,            with its check
+#   /etc/qzop/qzop-nicring-boot.sh                            at boot
+#   /etc/qzop/qzop-nicring-failed.rules                       the rule, after a boot
+#                                                             at which that failed
 # ---------------------------------------------------------------------------
 qz_module_register nicring 2 --nic-ring ready "Opt-in: vmxnet3 ring sizes, with a timer that undoes them unless confirmed"
 
-: "${QZOP_RING_DRIVERS:=vmxnet3}" # tests only: the drivers this was written for
-: "${QZOP_NR_ROOT:=}"             # tests only: fake root for the files below
+: "${QZOP_NR_ROOT:=}"        # tests only: fake root for the files below
+: "${QZOP_TEST_PROC:=/proc}" # tests only
 NR_F_RULE=/etc/udev/rules.d/99-qzop-nicring.rules
+NR_F_BOOT=/etc/qzop/qzop-nicring-boot.sh
+NR_F_BUNIT=/etc/systemd/system/qzop-nicring-boot.service
 NR_F_SCRIPT=/run/qzop-nicring-revert.sh
 NR_F_STATE=/run/qzop-nicring.state
+NR_F_LOG=/run/qzop-nicring.log
+NR_F_FAILED=/etc/qzop/qzop-nicring-failed.rules
 NR_UNIT=qzop-nicring-revert
-NR_BUF=2560 # bytes one RX descriptor pins: 2 KiB buffer + skb + its data ring slot
+NR_BUF=2560       # bytes one RX descriptor pins: 2 KiB buffer, skb, descriptors, its data ring slot
+NR_SMALL=2097152  # KiB of RAM up to which the ring does not go over NR_SMALL_MAX by itself
+NR_SMALL_MAX=2048
+NR_PROVE=86400    # seconds at a confirmed size before the next one on such a host
 
 nr_path() { printf '%s%s\n' "$QZOP_NR_ROOT" "$1"; }
 
 # ===========================================================================
-# Pure functions (tests/unit_net.sh)
+# Pure functions (tests/unit_nicq.sh)
 # ===========================================================================
 # nr_rings < ethtool -g -> "RX_NOW TX_NOW RX_MAX TX_MAX"
 nr_rings() {
@@ -70,59 +98,217 @@ nr_target() {
 	return 0
 }
 
-# nr_ram_ok ADDED_ENTRIES QUEUES AVAIL_KB ALLOC_FAILING -> rc, prints the reason
-nr_ram_ok() {
-	local need=$(($1 * $2 * NR_BUF / 1024)) avail=$3 share=15
-	(($4)) && share=5
-	printf '%d MiB more for %d queue(s), %d MiB available' "$((need / 1024))" "$2" "$((avail / 1024))"
-	((need * 100 <= avail * share && avail - need >= 131072))
+# nr_small_ok NEW NOW ASKED CONFIRMED_RX CHANGED_EPOCH EPOCH -> rc, the reason.
+# For hosts with <= 2 GiB of RAM: one step at a time beyond NR_SMALL_MAX, and
+# only from a size that has proved itself for a day.
+nr_small_ok() {
+	(($1 <= NR_SMALL_MAX)) && return 0
+	if [[ -z "$3" ]]; then
+		echo "$NR_SMALL_MAX is the most it takes by itself with 2 GiB of RAM or less (--rx $1 after a day at $NR_SMALL_MAX that still loses packets)"
+		return 1
+	fi
+	if (($2 < NR_SMALL_MAX || ${4:-0} != $2 || ${5:-0} == 0)); then
+		echo "with 2 GiB of RAM or less, $1 is a second step: first a confirmed $NR_SMALL_MAX"
+		return 1
+	fi
+	if (($6 - $5 < NR_PROVE)); then
+		echo "with 2 GiB of RAM or less, $1 needs a full day at $2 first ($((($6 - $5) / 3600)) h so far)"
+		return 1
+	fi
+	return 0
 }
 
-# nr_revert_script DEV ETHTOOL RX TX ROUTES4 ROUTES6 ADDRS6 GATEWAY
-# Stands alone on purpose: it has to work when SSH, qzop and this process are
-# gone. Equal rings are left alone (no second reset).
+# nr_ram_ok ADDED_ENTRIES QUEUES AVAIL_KB ALLOC_FAILING -> rc, prints the reason
+nr_ram_ok() {
+	local need=$(($1 * $2 * NR_BUF / 1024)) avail=$3 share=10
+	(($4)) && share=5
+	printf '%d MiB more for %d queue(s), %d MiB available' "$((need / 1024))" "$2" "$((avail / 1024))"
+	((need * 100 <= avail * share && avail - need >= 262144))
+}
+
+# nr_contig_ok NEW_RX QUEUES < /proc/buddyinfo -> rc, prints the reason. The
+# driver takes unbroken pieces; the largest is 128 bytes x entries per queue
+# (256 KiB at 2048), the others together less than that. Four per queue = twice
+# what it needs. "Movable" memory cannot be used for them.
+nr_contig_ok() {
+	awk -v kb="$(($1 / 8))" -v q="$2" '
+		BEGIN { o = 0; while (4 * 2 ^ o < kb) o++ }
+		$3 == "zone" && $4 ~ /^(DMA32|Normal)$/ { seen = 1; for (i = 5 + o; i <= NF; i++) n += $i * 2 ^ (i - 5 - o) }
+		END {
+			printf "%d free blocks of %d KiB, %d wanted", n, kb, 4 * q
+			exit !(seen && n >= 4 * q)
+		}'
+}
+
+# nr_loss_judge COLUMN IFACE DELTA WINDOW_S "BOOT EPOCH UPTIME VALUE" FILE [SINCE]
+#   -> "raise|ok<TAB>evidence". Only what was lost lately counts: this window
+# (one packet is a blip), or a stretch between two guardian ticks of the last
+# 10 h. What was lost weeks ago is no reason to reset a NIC today.
+nr_loss_judge() {
+	local f=$6
+	[[ -r "$f" ]] || f=/dev/null
+	awk -v col="$1" -v ifc="$2" -v d="$3" -v win="$4" -v now="$5" -v since="${7:-0}" -v lim="$NQ_RATE" -v min="$NQ_MIN" -v recent="$NQ_RECENT" '
+		BEGIN { split(now, n, " "); from = n[2] - recent; if (since > from) from = since; have = peak = lost = 0 }
+		function step(e, q,   r) {
+			if (have && q >= pq && e - pe < 60) return
+			if (have && q >= pq) { r = (q - pq) / (e - pe); if (r > peak) peak = r; lost += q - pq; secs += e - pe }
+			pe = e; pq = q; have = 1
+		}
+		NF >= 9 && $1 == n[1] && $4 == ifc && $2 + 0 >= from && $2 + 0 <= n[2] + 0 { step($2 + 0, $col + 0) }
+		END {
+			step(n[2] + 0, n[4] + 0)
+			if (d < 0) d = 0
+			w = (win > 0) ? d / win : 0
+			s = ((d >= min && w >= lim) || peak >= lim) ? "raise" : "ok"
+			l = secs ? sprintf("%.0f in the last %.1f h (at most %.1f/s)", lost, secs / 3600, peak) : "nothing older known yet"
+			printf "%s\t%d in %d s now, %s, %.0f since the driver counts\n", s, d, win, l, n[4]
+		}' "$f"
+}
+
+# nr_indir_custom QUEUES < ethtool -x -> rc 0 when somebody spread the RX hash
+# by hand: the driver forgets that at every reset
+nr_indir_custom() {
+	awk -v q="$1" '
+		/indirection table/ { t = 1; next }
+		t && $1 ~ /^[0-9]+:$/ { b = $1 + 0; for (i = 2; i <= NF; i++) if ($i != (b + i - 2) % q) c = 1; next }
+		t { t = 0 }
+		END { exit !c }'
+}
+
+# What `ip` has to say about an interface, in a form it takes back. The same
+# two filters are part of the script below.
+NR_ROUTE_SED='s/ (linkdown|dead)//g; s/ expires [0-9]+sec//; s/ +$//'
+NR_ROUTE_NOT='^(multicast|anycast|local|broadcast) |^fe80::| proto (ra|kernel)| table local'
+nr_routes_clean() { sed -E "$NR_ROUTE_SED" | grep -vE "$NR_ROUTE_NOT" || true; }
+nr_rules_clean() { sed -E 's/ \[detached\]//g; s/[[:space:]]+/ /g; s/ +$//'; }
+
+# nr_addrs < ip -o addr show dev X -> "ADDRESS/LEN [peer P] [brd B] [scope S] ..."
+# Not what the kernel makes itself (link-local, from router advertisements).
+nr_addrs() {
+	awk '
+		$3 != "inet" && $3 != "inet6" { next }
+		$3 == "inet6" && / (dynamic|temporary|mngtmpaddr)( |\\)/ { next }
+		/ scope link/ { next }
+		{
+			l = $4
+			for (i = 5; i <= NF; i++) {
+				sub(/\\$/, "", $i)
+				if ($i ~ /^(peer|brd|scope|metric)$/) l = l " " $i " " $(i + 1)
+				else if ($i ~ /^(valid_lft|preferred_lft)$/ && $(i + 1) != "forever") { x = $(i + 1); sub(/sec$/, "", x); l = l " " $i " " x }
+				else if (index($i, $2 ":") == 1) l = l " label " $i
+				else if ($i == "noprefixroute") l = l " " $i
+			}
+			if ($3 == "inet6") l = l " nodad"
+			gsub(/\\/, "", l)
+			print l
+		}'
+}
+
+# nr_revert_script DEV ETHTOOL RX TX ADDRS ROUTES4 ROUTES6 RULES4 RULES6
+# Stands alone on purpose: it has to work when SSH, qzop and the process that
+# wrote it are gone. The timer, --revert and --rollback all run this one.
+#   (no argument)  rings, then link, addresses, routes and rules
+#   net            the network part only
+#   check          says what is missing, changes nothing
+# Rings that are right already are left alone (no second reset).
 nr_revert_script() {
 	printf '#!/bin/bash\n# Generated by qzop %s: puts the rings of %s back. Started by %s.timer\n# unless "qzop --nic-ring --confirm" stops it.\n' "$QZOP_VERSION" "$1" "$NR_UNIT"
 	printf 'dev=%q ethtool=%q rx=%q tx=%q state=%q\n' "$1" "$2" "$3" "$4" "$(nr_path "$NR_F_STATE")"
-	printf 'routes4=%q\nroutes6=%q\naddrs6=%q\n' "$5" "$6" "$7"
+	printf 'addrs=%q\nroutes4=%q\nroutes6=%q\nrules4=%q\nrules6=%q\n' "${5:-}" "${6:-}" "${7:-}" "${8:-}" "${9:-}"
+	printf "clean() { sed -E '%s' | grep -vE '%s'; }\n" "$NR_ROUTE_SED" "$NR_ROUTE_NOT"
 	cat <<'EOF'
+mode=${1:-rings}
+missing=0
 say() {
 	echo "qzop-nicring: $*"
-	logger -t qzop-nicring -- "$*" 2>/dev/null || true
+	[ "$mode" = check ] || logger -t qzop-nicring -- "$*" 2>/dev/null || true
 }
 rings() { "$ethtool" -g "$dev" 2>/dev/null | awk '/^Current/ { c = 1 } c && $1 == "RX:" { r = $2 } c && $1 == "TX:" { t = $2 } END { print r, t }'; }
-if [ "$(rings)" != "$rx $tx" ]; then
+# lost WHAT COMMAND...: put it back, or just say that it is missing
+lost() {
+	local what=$1
+	shift
+	missing=$((missing + 1))
+	if [ "$mode" = check ]; then
+		say "missing on $dev: $what"
+	elif "$@" 2>/dev/null; then
+		say "put back on $dev: $what"
+	fi
+}
+put_addrs() {
+	local have line
+	have=$(ip -o addr show dev "$dev" 2>/dev/null)
+	while IFS= read -r line; do
+		[ -n "$line" ] || continue
+		grep -qF -- " ${line%% *} " <<<"$have" && continue
+		# shellcheck disable=SC2086  # words of `ip addr` output
+		lost "address ${line%% *}" ip addr replace $line dev "$dev"
+	done <<<"$addrs"
+}
+put_routes() { # 4|6 TEXT
+	local have line
+	have=$(ip "-$1" route show table all dev "$dev" 2>/dev/null | clean)
+	while IFS= read -r line; do
+		[ -n "$line" ] || continue
+		grep -qxF -- "$line" <<<"$have" && continue
+		# shellcheck disable=SC2086
+		lost "route $line" ip "-$1" route replace $line dev "$dev"
+	done <<<"$2"
+}
+put_rules() { # 4|6 TEXT
+	local have line
+	have=$(ip "-$1" rule show 2>/dev/null | sed -E 's/ \[detached\]//g; s/[[:space:]]+/ /g; s/ +$//')
+	while IFS= read -r line; do
+		[ -n "$line" ] || continue
+		grep -qxF -- "$line" <<<"$have" && continue
+		# shellcheck disable=SC2086
+		lost "rule $line" ip "-$1" rule add pref "${line%%:*}" ${line#*:}
+	done <<<"$2"
+}
+put_net() {
+	put_addrs
+	put_rules 4 "$rules4"
+	put_rules 6 "$rules6"
+	# a route may need another one first: what the first pass could not set
+	put_routes 4 "$routes4"
+	put_routes 6 "$routes6"
+	[ "$mode" = check ] && return
+	put_routes 4 "$routes4"
+	put_routes 6 "$routes6"
+}
+if [ "$mode" = check ]; then
+	put_net
+	[ "$missing" -eq 0 ]
+	exit
+fi
+# the timer and --revert at the same moment: one after the other
+exec 9>"$state.lock"
+flock -w 120 9 || say "another run is still at it"
+if [ "$mode" = rings ] && [ "$(rings)" != "$rx $tx" ]; then
 	say "putting the rings of $dev back to rx $rx, tx $tx"
 	for _ in 1 2 3; do
 		"$ethtool" -G "$dev" rx "$rx" tx "$tx"
 		[ "$(rings)" = "$rx $tx" ] && break
 		sleep 1
 	done
+	# a driver that found no memory closes the device: its routes are gone then
+	ip link set dev "$dev" up
+	for _ in 1 2 3 4 5 6 7 8 9 10; do
+		[ "$(cat "/sys/class/net/$dev/carrier" 2>/dev/null)" = 1 ] && break
+		sleep 1
+	done
+	# the network manager of the host first: it may be putting them back itself
+	sleep 1
 fi
-# a driver that found no memory closes the device: its routes are gone then
 ip link set dev "$dev" up
-while read -r line; do
-	[ -n "$line" ] || continue
-	# shellcheck disable=SC2086  # words of `ip route` output
-	ip -6 addr replace $line dev "$dev" 2>/dev/null
-done <<<"$addrs6"
-sleep 1
-while read -r line; do
-	[ -n "$line" ] || continue
-	# shellcheck disable=SC2086
-	ip -4 route replace $line dev "$dev" 2>/dev/null
-done <<<"$routes4"
-while read -r line; do
-	[ -n "$line" ] || continue
-	# shellcheck disable=SC2086
-	ip -6 route replace $line dev "$dev" 2>/dev/null
-done <<<"$routes6"
-if [ -n "$routes4" ] && [ -z "$(ip -4 route show default)" ] && command -v networkctl >/dev/null; then
+put_net
+if grep -q '^default' <<<"$routes4" && [ -z "$(ip -4 route show default)" ] && command -v networkctl >/dev/null; then
 	networkctl reconfigure "$dev" 2>/dev/null
 fi
+[ "$mode" = net ] && exit 0
 got=$(rings)
 if [ "$got" = "$rx $tx" ]; then
-	rm -f -- "$state"
+	rm -f -- "$state" "$state.lock"
 	say "$dev has rx $rx, tx $tx"
 	exit 0
 fi
@@ -131,46 +317,141 @@ exit 1
 EOF
 }
 
-# Routes in a form `ip route replace` takes back
-nr_routes_clean() { sed -E 's/ (linkdown|dead|onlink)//g; s/ expires [0-9]+sec//; s/ +$//' | grep -vE '^(multicast|anycast|local|broadcast) |^fe80::| proto (ra|kernel)' || true; }
-
 # udev rule. Only on "add": the device is not running then, so the driver just
-# stores the sizes. MAC + driver, not the name: a rename happens in the same event.
-nr_rule() { # DEV DRIVER MAC RX TX SNAPSHOT BEFORE_TX BEFORE_RX ETHTOOL
+# stores the sizes. MAC + driver, not the name: a rename happens in the same
+# event. The boot check starts with the device, so it needs no [Install].
+# "before=" stays the last word: older versions read it there.
+nr_rule() { # DEV DRIVER MAC RX TX SNAPSHOT BEFORE_TX BEFORE_RX ETHTOOL [CHANGED_EPOCH RX_QUEUES]
 	printf '# Generated by qzop %s (qzop --nic-ring --confirm). Undo: qzop --nic-ring --revert\n' "$QZOP_VERSION"
-	printf '# qzop-ring: dev=%s rx=%s tx=%s snapshot=%s before_tx=%s before=%s\n' "$1" "$4" "$5" "${6:--}" "$7" "$8"
+	printf '# qzop-ring: dev=%s rx=%s tx=%s snapshot=%s at=%s rxq=%s before_tx=%s before=%s\n' "$1" "$4" "$5" "${6:--}" "${10:-0}" "${11:-0}" "$7" "$8"
 	# shellcheck disable=SC2016  # $name is udev's
-	printf 'ACTION=="add", SUBSYSTEM=="net", DRIVERS=="%s", ATTR{address}=="%s", RUN+="%s -G $name rx %s tx %s"\n' "$2" "$3" "$9" "$4" "$5"
+	printf 'ACTION=="add", SUBSYSTEM=="net", DRIVERS=="%s", ATTR{address}=="%s", RUN+="%s -G $name rx %s tx %s", TAG+="systemd", ENV{SYSTEMD_WANTS}+="%s"\n' \
+		"$2" "$3" "$9" "$4" "$5" "${NR_F_BUNIT##*/}"
+}
+
+nr_boot_unit() {
+	printf '# Generated by qzop %s (qzop --nic-ring --confirm), started by %s\n' "$QZOP_VERSION" "$NR_F_RULE"
+	printf '[Unit]\nDescription=qzop: go back to the old NIC ring size if the NIC does not come up with the new one\n'
+	printf 'ConditionPathExists=%s\n[Service]\nType=exec\nExecStart=/bin/bash %s\n' "$NR_F_RULE" "$NR_F_BOOT"
+}
+
+# nr_boot_script MAC ETHTOOL RX TX BEFORE_RX BEFORE_TX [WAIT_S]
+nr_boot_script() {
+	printf '#!/bin/bash\n# Generated by qzop %s, run by %s at boot.\n' "$QZOP_VERSION" "${NR_F_BUNIT##*/}"
+	printf 'mac=%q ethtool=%q rx=%q tx=%q before_rx=%q before_tx=%q wait=%q rule=%q failed=%q\n' "$1" "$2" "$3" "$4" "$5" "$6" "${7:-60}" "$(nr_path "$NR_F_RULE")" "$(nr_path "$NR_F_FAILED")"
+	cat <<'EOF'
+say() {
+	echo "qzop-nicring: $*"
+	logger -t qzop-nicring -- "$*" 2>/dev/null || true
+}
+find_dev() {
+	local d
+	for d in /sys/class/net/*; do
+		[ "$(cat "$d/address" 2>/dev/null)" = "$mac" ] || continue
+		"$ethtool" -g "${d##*/}" >/dev/null 2>&1 && echo "${d##*/}" && return
+	done
+}
+rings() { "$ethtool" -g "$1" 2>/dev/null | awk '/^Current/ { c = 1 } c && $1 == "RX:" { r = $2 } c && $1 == "TX:" { t = $2 } END { print r, t }'; }
+# "carrier" can only be read while the interface is up
+is_up() { [ -n "$dev" ] && [ "$(cat "/sys/class/net/$dev/carrier" 2>/dev/null)" = 1 ]; }
+wait_up() { # SECONDS
+	local i
+	for ((i = 0; i <= $1; i++)); do
+		dev=$(find_dev)
+		if is_up; then
+			say "$dev is up with rings $(rings "$dev") (wanted $rx $tx)"
+			exit 0
+		fi
+		sleep 1
+	done
+}
+dev=""
+wait_up "$wait"
+[ -n "$dev" ] || {
+	say "no network interface with the address $mac"
+	exit 0
+}
+# slow boot, or no memory for the rings? Only the second one fails here
+ip link set dev "$dev" up && wait_up 10
+say "$dev did not come up within $wait s with rx $rx, tx $tx: back to rx $before_rx, tx $before_tx, and no more at boot"
+mv -f -- "$rule" "$failed"
+udevadm control --reload 2>/dev/null
+ip link set dev "$dev" down
+"$ethtool" -G "$dev" rx "$before_rx" tx "$before_tx"
+ip link set dev "$dev" up
+sleep 2
+command -v networkctl >/dev/null && networkctl reconfigure "$dev" 2>/dev/null
+say "$dev has rings $(rings "$dev"), link $(cat "/sys/class/net/$dev/carrier" 2>/dev/null || echo down)"
+EOF
+}
+
+# nr_unit_pids < systemctl show -p Id -p MainPID -> "UNIT PID" lines
+nr_unit_pids() {
+	awk -F= '
+		function out() { if (u != "") print u, p; u = p = "" }
+		/^Id=/ { u = $2 } /^MainPID=/ { p = $2 } /^$/ { out() } END { out() }'
 }
 
 # nr_meta KEY < rule or state file ("# qzop-ring: k=v k=v ...")
 nr_meta() { sed -n 's/^# qzop-ring: //p' | tr ' ' '\n' | awk -F= -v k="$1" '$1 == k { print $2; exit }'; }
 
+# nr_session PID -> what this command runs in: "ssh CLOCK_TICKS" (when that
+# connection was made, since boot), "mux" (tmux/screen: no telling) or "other"
+nr_session() {
+	local p=$1 l c
+	local -a f
+	while is_uint "$p" && ((p > 1)); do
+		{ IFS= read -r l <"$QZOP_TEST_PROC/$p/stat"; } 2>/dev/null || break
+		c=${l#*(}
+		c=${c%)*}
+		read -r -a f <<<"${l##*) }"
+		case "$c" in
+		sshd | sshd-session | mosh-server)
+			echo "ssh ${f[19]}"
+			return 0
+			;;
+		tmux* | screen | SCREEN | zellij)
+			echo mux
+			return 0
+			;;
+		esac
+		p=${f[1]}
+	done
+	echo other
+}
+
 # ===========================================================================
 # Plan
 # ===========================================================================
 NR_DEV="" NR_RX_ASK="" NR_TX=0 NR_TX_ASK="" NR_SECS=300
-NR_DRV="" NR_RX=0 NR_TXN=0 NR_NEW_RX="" NR_NEW_TX="" NR_GW="" NR_GW_OK=0 NR_PLANNED=0 NR_SNAP=""
+NR_DRV="" NR_RX=0 NR_TXN=0 NR_NEW_RX="" NR_NEW_TX="" NR_RXQ=0 NR_GW="" NR_GW_OK=0 NR_SSH="" NR_MARK="" NR_PLANNED=0
+NR_WINDOW=5 # seconds the plan measures
+NR_KLOG_BAD='rx data ring will be disabled|Number of rx queues changed|failed to apply new sizes|failed to (re-)?(allocate|create|activate)|[Cc]losing it'
 
 nicring_usage() {
 	cat <<EOF
 qzop --nic-ring [--dry-run] [--yes] [--rx N] [--tx [N]] [--dev IFACE] [--revert-after SECONDS]
 qzop --nic-ring --confirm | --revert | --verify
+(also: qzop --tune-kernel --nic-ring ..., qzop --tune-kernel --no-nic-ring = --revert)
 
-  Doubles the RX ring of a vmxnet3 NIC, only while the NIC counts packets it
-  had no buffer for ("pkts rx OOB" / "rx buf alloc fail" rising).
+  Doubles the RX ring of a vmxnet3 NIC on an Iran relay, only while the NIC
+  loses packets for want of a free buffer ("pkts rx OOB"). Nothing else in qzop
+  ever runs this by itself.
 
   --rx N               this size instead of twice the current one (at most the
-                       driver's maximum)
+                       driver's maximum). With 2 GiB of RAM or less, 4096 needs
+                       a full day at a confirmed 2048 that still loses packets
   --tx [N]             the TX ring too, only while "ring full" rises
   --revert-after S     seconds until the old rings come back (default $NR_SECS,
                        60 to 3600)
   --confirm            keep the new rings, also after a reboot. Run it from a NEW
                        SSH session: that proves the network still lets you in
   --revert             the old rings now (also after --confirm)
+  --verify             what is in effect, and the loss before and after
 
-  The NIC is reset for a moment (well under a second as a rule). The timer that
-  undoes the change is started before the change and survives losing SSH.
+  The NIC is reset for a moment, and with it every tunnel on this server: choose
+  a quiet hour. No service is restarted. The timer that undoes the change is
+  started before the change and survives losing SSH.
 EOF
 }
 
@@ -179,13 +460,13 @@ _nr_args() {
 		case "$1" in
 		--rx)
 			shift
-			[[ "${1:-}" =~ ^[0-9]+$ ]] || die "--rx needs a number" 2
-			NR_RX_ASK=$1
+			[[ "${1:-}" =~ ^[0-9]{1,5}$ ]] || die "--rx needs a number" 2
+			NR_RX_ASK=$((10#$1))
 			;;
 		--tx)
 			NR_TX=1
-			if [[ "${2:-}" =~ ^[0-9]+$ ]]; then
-				NR_TX_ASK=$2
+			if [[ "${2:-}" =~ ^[0-9]{1,5}$ ]]; then
+				NR_TX_ASK=$((10#$2))
 				shift
 			fi
 			;;
@@ -205,7 +486,7 @@ _nr_args() {
 			nicring_usage
 			exit 0
 			;;
-		*) die "--nic-ring: unknown option $1 (see qzop --nic-ring --help)" 2 ;;
+		*) die "--nic-ring: unknown option $1 (it does not mix with other modules' options; see qzop --nic-ring --help)" 2 ;;
 		esac
 		shift
 	done
@@ -220,12 +501,33 @@ _nr_driver() {
 _nr_pending() { [[ -f "$(nr_path "$NR_F_STATE")" ]]; }
 _nr_refuse() {
 	log_warn "nic-ring: $*"
+	# shellcheck disable=SC2034  # read by qz_module_run
+	QZ_MOD_NOOP="nothing was changed, for the reason above"
 	return 10
+}
+# A person decides about this, nobody else: --converge, --update, install.sh,
+# --apply and the guardian all set one of these.
+_nr_automatic() { ((QZ_CONVERGE)) || [[ -n "${QZOP_RUN_RESULT_FILE:-}${QZ_POST_VERIFY_HOOK:-}" ]]; }
+# RX queues the driver runs now. Not /sys: that keeps the old number.
+_nr_rxq() { run_to 5 ethtool -S "$1" 2>/dev/null | grep -c 'Rx Queue#' || true; }
+_nr_contig() { # RX TX QUEUES -> rc, reason
+	nr_contig_ok "$(($1 > $2 ? $1 : $2))" "$3" 2>/dev/null <"$QZOP_TEST_PROC/buddyinfo"
+}
+
+_nr_words() { # RX TX: what becomes of the rings
+	local a="RX ring $NR_RX -> $1" b="TX ring $NR_TXN -> $2"
+	[[ "$1" != "$NR_RX" ]] || a="RX ring stays $1"
+	[[ "$2" != "$NR_TXN" ]] || b="TX ring stays $2"
+	printf '%s, %s\n' "$a" "$b"
 }
 
 nicring_plan() {
-	NR_DEV="" NR_RX_ASK="" NR_TX=0 NR_TX_ASK=""
+	NR_DEV="" NR_RX_ASK="" NR_TX=0 NR_TX_ASK="" NR_PLANNED=0 NR_NEW_RX="" NR_NEW_TX=""
 	_nr_args "$@"
+	if _nr_automatic; then
+		_nr_refuse "never part of an automatic run"
+		return
+	fi
 	audit_collect 2 >/dev/null
 	[[ -n "$NR_DEV" ]] || NR_DEV=${DEFAULT_NIC:-}
 	printf '\n%s%s qzop %s - NIC ring plan (%s)%s\n' "$C_BOLD" "$QZ_HR" "$QZOP_VERSION" "$QZ_MOD_MODE" "$C_RESET"
@@ -250,29 +552,58 @@ nicring_plan() {
 		_nr_refuse "a change is waiting for you: qzop --nic-ring --confirm (keep) or --revert (undo)"
 		return
 	fi
-	local r rxmax txmax q avail c0 c1 up3 v why oob af full af_up=0 rx_up=0 tx_up=0 reason
+	if [[ -f "$(nr_path "$NR_F_FAILED")" ]]; then
+		_nr_refuse "at a boot, $NR_DEV did not come up with $(nr_meta rx <"$(nr_path "$NR_F_FAILED")") RX descriptors. To try again all the same, first: rm $NR_F_FAILED"
+		return
+	fi
+	if [[ "$(m_get role/detected)" != iran-relay || "$(m_get role/confidence)" == low ]]; then
+		_nr_refuse "only for Iran relays; this server looks like: ${M[role/detected]:-unknown}, confidence ${M[role/confidence]:-none} (qzop --role iran --nic-ring if that is wrong)"
+		return
+	fi
+
+	local r rxmax txmax q avail mem c0 c1 up3 v why oob af full af_up=0 rx_up=0 tx_up=0 reason rule at=0 krx=0 row
 	r=$(run_to 5 ethtool -g "$NR_DEV" 2>/dev/null | nr_rings) || {
 		_nr_refuse "the driver does not tell its ring sizes"
 		return
 	}
 	read -r NR_RX NR_TXN rxmax txmax <<<"$r"
+	rule=$(nr_path "$NR_F_RULE")
+	if [[ -f "$rule" && "$(nr_meta dev <"$rule")" == "$NR_DEV" ]]; then
+		at=$(nr_meta at <"$rule") krx=$(nr_meta rx <"$rule")
+	fi
+
+	# --- evidence ------------------------------------------------------------
 	c0=$(_kz_nic_now "$NR_DEV")
-	sleep "$KZ_NR_WINDOW"
+	nq_window 0 "$NR_DEV"
+	sleep "$NR_WINDOW"
+	nq_window 1
 	c1=$(_kz_nic_now "$NR_DEV")
 	read -r oob af full <<<"$c1"
-	local -a a0=() a1=("$oob" "$af" "$full") names=("no RX buffer (pkts rx OOB)" "RX buffer allocation failed" "TX ring full")
+	local -a a0=() a1=("$oob" "$af" "$full") names=("lost, no RX buffer (OOB)" "RX buffer allocation failed" "TX ring full (waits)")
 	read -r -a a0 <<<"$c0"
 	up3=$(_kz_now3)
-	printf '  %sEvidence%s %s (%s): RX ring %s of %s, TX ring %s of %s\n' "$C_BOLD" "$C_RESET" "$NR_DEV" "$NR_DRV" "$NR_RX" "$rxmax" "$NR_TXN" "$txmax"
+	NR_RXQ=${#W_NQ[@]}
+	((NR_RXQ)) || NR_RXQ=$(find "/sys/class/net/$NR_DEV/queues" -maxdepth 1 -name 'rx-*' 2>/dev/null | wc -l)
+	((NR_RXQ)) || NR_RXQ=1
+	printf '  %sEvidence%s %s (%s): RX ring %s of %s, TX ring %s of %s, %s RX queue(s)\n' "$C_BOLD" "$C_RESET" "$NR_DEV" "$NR_DRV" "$NR_RX" "$rxmax" "$NR_TXN" "$txmax" "$NR_RXQ"
 	for q in 0 1 2; do
-		IFS=$'\t' read -r v why <<<"$(kz_rate_judge "$((q + 7))" "$NR_DEV" "$((a1[q] - a0[q]))" "$KZ_NR_WINDOW" "$up3 ${a1[q]}" "$(kz_net_file)")"
-		printf '           %-28s %s%s\n' "${names[q]}:" "$why" "$([[ "$v" == raise ]] && echo "  <- rising")"
+		IFS=$'\t' read -r v why <<<"$(nr_loss_judge "$((q + 7))" "$NR_DEV" "$((a1[q] - a0[q]))" "$NR_WINDOW" "$up3 ${a1[q]}" "$(kz_net_file)" "${at:-0}")"
+		printf '           %-28s %s%s\n' "${names[q]}:" "$why" "$([[ "$v" == raise ]] && echo "  <- counts")"
 		if [[ "$v" == raise ]]; then
-			case "$q" in 0) rx_up=1 ;; 1) rx_up=1 af_up=1 ;; 2) tx_up=1 ;; esac
+			case "$q" in 0) rx_up=1 ;; 1) af_up=1 ;; 2) tx_up=1 ;; esac
 		fi
 	done
+	for row in "${W_NQ[@]}"; do printf '           %s\n' "$(nq_line "$row")"; done
+	if ((rx_up)); then
+		if [[ "$NQ_VERDICT" == none || "$NQ_VERDICT" == - || -z "$NQ_VERDICT" ]]; then
+			printf '  %s! which queue loses them is not known: none does right now%s\n' "$C_DIM" "$C_RESET"
+		else
+			printf '  %s! queue %s loses most of them: %s%s\n' "$C_DIM" "$NQ_HOT" "$(nq_text "$NQ_VERDICT")" "$C_RESET"
+		fi
+	fi
+
+	# --- decision ------------------------------------------------------------
 	((rx_up)) && NR_NEW_RX=$(nr_target "$NR_RX" "$rxmax" "$NR_RX_ASK") || NR_NEW_RX=""
-	NR_NEW_TX=""
 	if ((NR_TX && tx_up)); then
 		NR_NEW_TX=$(nr_target "$NR_TXN" "$txmax" "$NR_TX_ASK")
 	elif ((NR_TX)); then
@@ -281,48 +612,88 @@ nicring_plan() {
 		printf '  %s! "ring full" rises too: --tx would double the TX ring (measure RX alone first)%s\n' "$C_DIM" "$C_RESET"
 	fi
 	if [[ -z "$NR_NEW_RX$NR_NEW_TX" ]]; then
-		printf '  %s= nothing: %s%s\n' "$C_DIM" "$( ((rx_up)) && echo "the ring is at that size or at the driver's maximum" || echo "the NIC is not running out of buffers")" "$C_RESET"
+		if ((rx_up)); then why="the ring is at that size or at the driver's maximum"
+		elif ((af_up)); then why="receive buffers could not be allocated: a larger ring needs more memory, not less"
+		else why="the NIC is not running out of buffers"; fi
+		printf '  %s= nothing: %s%s\n' "$C_DIM" "$why" "$C_RESET"
 		return 10
 	fi
-	q=$(find "/sys/class/net/$NR_DEV/queues" -maxdepth 1 -name 'rx-*' 2>/dev/null | wc -l)
-	avail=$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)
-	if [[ -n "$NR_NEW_RX" ]]; then
-		if ! reason=$(nr_ram_ok "$((NR_NEW_RX - NR_RX))" "${q:-1}" "${avail:-0}" "$af_up"); then
-			_nr_refuse "not enough RAM for an RX ring of $NR_NEW_RX: $reason"
-			return
-		fi
-		printf '           RAM: %s\n' "$reason"
+	if [[ -n "$NR_NEW_RX" && "$NQ_VERDICT" == rps ]]; then
+		_nr_refuse "the CPU of queue $NQ_HOT has no time left: a larger ring would only lose the packets a moment later"
+		return
 	fi
+	mem=$(awk '/^MemTotal:/ { print $2 }' "$QZOP_TEST_PROC/meminfo")
+	avail=$(awk '/^MemAvailable:/ { print $2 }' "$QZOP_TEST_PROC/meminfo")
+	if ((${mem:-0} <= NR_SMALL)) && [[ -n "$NR_NEW_RX" ]] &&
+		! reason=$(nr_small_ok "$NR_NEW_RX" "$NR_RX" "$NR_RX_ASK" "${krx:-0}" "${at:-0}" "$EPOCHSECONDS"); then
+		_nr_refuse "$reason"
+		return
+	fi
+	# a TX descriptor pins less than an RX one, its data ring slot is as large
+	r=$((${NR_NEW_RX:-$NR_RX} - NR_RX + (${NR_NEW_TX:-$NR_TXN} - NR_TXN) / 8))
+	if ! reason=$(nr_ram_ok "$r" "$NR_RXQ" "${avail:-0}" "$af_up"); then
+		_nr_refuse "not enough RAM: $reason"
+		return
+	fi
+	printf '           RAM: %s\n' "$reason"
+	if ! reason=$(_nr_contig "${NR_NEW_RX:-0}" "${NR_NEW_TX:-0}" "$NR_RXQ"); then
+		_nr_refuse "the memory is too fragmented for these rings now: $reason. The driver would run with fewer queues. Later, or after a reboot"
+		return
+	fi
+	printf '           unbroken memory: %s\n' "$reason"
+	if run_to 5 ethtool -x "$NR_DEV" 2>/dev/null | nr_indir_custom "$NR_RXQ"; then
+		_nr_refuse "somebody spread the RX queues of $NR_DEV by hand (ethtool -X), and the driver forgets that at every reset"
+		return
+	fi
+
 	printf '\n  %sActions%s\n' "$C_BOLD" "$C_RESET"
 	printf '  %s~%s start a timer that puts rx %s, tx %s back in %s s, whatever happens to this session\n' "$C_YELLOW" "$C_RESET" "$NR_RX" "$NR_TXN" "$NR_SECS"
-	printf '  %s~%s %s: RX ring %s -> %s, TX ring %s -> %s (the driver resets the NIC for a moment)\n' "$C_YELLOW" "$C_RESET" "$NR_DEV" \
-		"$NR_RX" "${NR_NEW_RX:-$NR_RX}" "$NR_TXN" "${NR_NEW_TX:-$NR_TXN}"
-	printf '  %s~%s check link, rings, default route and gateway; undo at once if one is wrong\n' "$C_YELLOW" "$C_RESET"
+	printf '  %s~%s %s: %s (the driver resets the NIC for a moment: every tunnel here feels it)\n' "$C_YELLOW" "$C_RESET" "$NR_DEV" \
+		"$(_nr_words "${NR_NEW_RX:-$NR_RX}" "${NR_NEW_TX:-$NR_TXN}")"
+	printf '  %s~%s check link, rings, RX queues, the driver'\''s log, addresses, routes, gateway and sshd; undo at once if one is wrong\n' "$C_YELLOW" "$C_RESET"
 	printf '  %s! kept only after: qzop --nic-ring --confirm (from a new SSH session)%s\n' "$C_DIM" "$C_RESET"
 	NR_PLANNED=1
 	return 0
 }
-KZ_NR_WINDOW=5
 
-nicring_backup_roots() { printf 'auto\t%s\t-\n' "$NR_F_RULE"; }
+nicring_backup_roots() { printf 'auto\t%s\t-\n' "$NR_F_RULE" "$NR_F_BOOT" "$NR_F_BUNIT" "$NR_F_FAILED"; }
 nicring_rollback_scope() { printf 'netdev\tring\t%s\n' "$NR_DEV"; }
 
 # ===========================================================================
 # Apply
 # ===========================================================================
-_nr_write_script() { # DEV RX TX
+_nr_write_script() { # DEV RX TX: with the network of this moment
 	local s et
 	s=$(nr_path "$NR_F_SCRIPT")
 	et=$(command -v ethtool)
 	mkdir -p -- "${s%/*}"
 	nr_revert_script "$1" "$et" "$2" "$3" \
-		"$(run_to 5 ip -4 route show dev "$1" 2>/dev/null | nr_routes_clean)" \
-		"$(run_to 5 ip -6 route show dev "$1" 2>/dev/null | nr_routes_clean)" \
-		"$(run_to 5 ip -6 -o addr show dev "$1" scope global permanent 2>/dev/null | awk '{ print $4 }')" |
+		"$(run_to 5 ip -o addr show dev "$1" 2>/dev/null | nr_addrs)" \
+		"$(run_to 5 ip -4 route show table all dev "$1" 2>/dev/null | nr_routes_clean)" \
+		"$(run_to 5 ip -6 route show table all dev "$1" 2>/dev/null | nr_routes_clean)" \
+		"$(run_to 5 ip -4 rule show 2>/dev/null | nr_rules_clean)" \
+		"$(run_to 5 ip -6 rule show 2>/dev/null | nr_rules_clean)" |
 		qz_write_file "$s" 0700 || return 1
 	bash -n "$s"
 }
-_nr_run_script() { run_to 90 /bin/bash "$(nr_path "$NR_F_SCRIPT")"; }
+
+# The rings back, as a unit of its own: it ends whatever becomes of this shell
+_nr_run_script() {
+	local s log rc=0
+	s=$(nr_path "$NR_F_SCRIPT")
+	log=$(nr_path "$NR_F_LOG")
+	if has_systemd && have systemd-run; then
+		run_to 150 systemd-run --quiet --wait --collect --unit="qzop-nicring-now-$$-$RANDOM" \
+			-p StandardOutput="truncate:$log" -p StandardError="append:$log" /bin/bash "$s" || rc=$?
+	else
+		run_to 150 /bin/bash "$s" >"$log" 2>&1 || rc=$?
+	fi
+	if [[ -s "$log" ]]; then while IFS= read -r s; do log_info "${s#qzop-nicring: }"; done <"$log"; fi
+	rm -f -- "$log"
+	return "$rc"
+}
+_nr_net() { run_to 60 /bin/bash "$(nr_path "$NR_F_SCRIPT")" "$1" 2>&1; } # check|net
+
 _nr_disarm() {
 	run_to 20 systemctl stop "$NR_UNIT.timer" >/dev/null 2>&1 || true
 	run_to 20 systemctl reset-failed "$NR_UNIT.timer" "$NR_UNIT.service" >/dev/null 2>&1 || true
@@ -330,9 +701,98 @@ _nr_disarm() {
 }
 _nr_gw_up() { [[ -n "$1" ]] && run_to 6 ping -n -c 2 -i 0.3 -W 1 -I "$2" "$1" >/dev/null 2>&1; }
 
+# What the driver logged since the change: everything after our own line in the
+# kernel log (its clock and the system's drift apart over months)
+_nr_mark() {
+	NR_MARK="qzop-nicring: rings of $1 (run $$-$EPOCHSECONDS)"
+	{ printf '%s\n' "$NR_MARK" >/dev/kmsg; } 2>/dev/null || NR_MARK=""
+}
+_nr_klog() { # DEV -> the bad news; rc 1 = the log cannot be read
+	local l
+	[[ -n "$NR_MARK" ]] || return 1
+	l=$(run_to 5 dmesg 2>/dev/null | awk -v m="$NR_MARK" -v d=" $1: " 'index($0, m) { s = 1; print "-"; next } s && index($0, d)' || true)
+	[[ -n "$l" ]] || return 1
+	grep -E "$NR_KLOG_BAD" <<<"$l" || true
+}
+
+_nr_rx_packets() { # IFACE... -> sum
+	local i n=0
+	for i in "$@"; do
+		r_line "/sys/class/net/$i/statistics/rx_packets" 0
+		n=$((n + REPLY))
+	done
+	REPLY=$n
+}
+# One line per tunnel service: "tunnel UNIT PID IFACES LIVE". LIVE: packets came
+# out of its own TUN(s) in the last measurement (a service without one: it runs).
+_nr_tunnels() {
+	local unit pid ifs live i
+	# by name: systemctl prints properties in an order of its own
+	while read -r unit pid; do
+		[[ "$pid" =~ ^[1-9][0-9]*$ ]] || continue
+		ifs=$(ra_own_ifaces "$unit" | paste -sd, -)
+		live=0
+		[[ -n "$ifs" ]] || live=1
+		for i in ${ifs//,/ }; do
+			if ((${W_RX_PPS[$i]:-0} > 0)); then live=1; fi
+		done
+		printf 'tunnel\t%s\t%s\t%s\t%s\n' "$unit" "$pid" "${ifs:--}" "$live"
+	done < <(run_to 10 systemctl show 'backhaul*.service' 'rtun*.service' -p Id -p MainPID 2>/dev/null | nr_unit_pids)
+	return 0
+}
+# Do the tunnels that worked before the change work now? By exact unit and that
+# unit's own TUN; up to WAIT seconds. Prints what does not.
+_nr_tunnels_ok() { # STATE_FILE WAIT
+	local tag unit pid ifs live i bad="" now
+	local -A first=() ok=()
+	local -a units=() own
+	while IFS=$'\t' read -r tag unit pid ifs live; do
+		[[ "$tag" == tunnel && "$live" == 1 ]] || continue
+		units+=("$unit")
+		now=$(run_to 5 systemctl show -p MainPID --value "$unit" 2>/dev/null || true)
+		[[ "$now" == "$pid" ]] || log_warn "$unit has restarted since the change (pid $pid -> ${now:-none})"
+	done <"$1"
+	((${#units[@]})) || return 0
+	for ((i = 0; i <= $2; i++)); do
+		bad=""
+		for unit in "${units[@]}"; do
+			[[ -z "${ok[$unit]:-}" ]] || continue
+			if ! qz_svc_active "$unit"; then
+				bad+="${bad:+, }$unit is not running"
+				continue
+			fi
+			mapfile -t own < <(ra_own_ifaces "$unit")
+			if ! grep -q "^tunnel"$'\t'"$unit"$'\t'"[0-9]*"$'\t'"-" "$1"; then
+				_nr_rx_packets "${own[@]}"
+				[[ -n "${first[$unit]:-}" ]] || first[$unit]=$REPLY
+				if ((REPLY <= first[$unit])); then
+					bad+="${bad:+, }nothing comes in over $unit (${own[*]:-no TUN})"
+					continue
+				fi
+			fi
+			ok[$unit]=1
+		done
+		[[ -n "$bad" ]] || return 0
+		sleep 1
+	done
+	echo "$bad"
+	return 1
+}
+
+_nr_write_state() { # DEV RX TX
+	local up
+	read -r up _ </proc/uptime
+	{
+		printf '# qzop-ring: dev=%s rx=%s tx=%s snapshot=%s at=%s up=%s rxq=%s ssh=%s before_tx=%s before=%s until=%(%H:%M:%S)T\n' \
+			"$1" "$2" "$3" "${QZOP_LAST_SNAPSHOT:--}" "$EPOCHSECONDS" "${up//./}" "$NR_RXQ" "${NR_SSH// /,}" "$NR_TXN" "$NR_RX" "$NR_UNTIL"
+		printf '%s\n' "$NR_TUN"
+	} | qz_write_file "$(nr_path "$NR_F_STATE")" 0600
+}
+NR_UNTIL=0 NR_TUN=""
+
 # _nr_check DEV RX TX -> rc, says what is wrong
 _nr_check() {
-	local i got st
+	local i got="" st=0 n out=""
 	for ((i = 1; i <= 20; i++)); do
 		st=$(read_first_line "/sys/class/net/$1/carrier" 2>/dev/null || echo 0)
 		got=$(bk_ring_now "$1")
@@ -347,19 +807,54 @@ _nr_check() {
 		log_error "$1 has rings ${got:-?}, wanted $2 $3"
 		return 1
 	}
-	if [[ -n "$NR_GW" && -z "$(run_to 5 ip -4 route show default dev "$1" 2>/dev/null)" ]]; then
-		log_error "the default route over $1 is gone"
+	n=$(_nr_rxq "$1")
+	if ((${#W_NQ[@]} && n < NR_RXQ)); then
+		log_error "$1 runs ${n:-0} RX queue(s) now, $NR_RXQ before: no memory for the others"
 		return 1
+	fi
+	out=$(_nr_klog "$1") || log_warn "the kernel log cannot be read: whether the driver gave its data rings up is not known (dmesg | grep 'data ring')"
+	if [[ -n "$out" ]]; then
+		log_error "the driver could not set it up as before: ${out%%$'\n'*}"
+		return 1
+	fi
+	# the host's network manager goes first: it may still be at it
+	for ((i = 1; i <= 8; i++)); do
+		out=$(_nr_net check) && break
+		sleep 1
+	done
+	if ((i > 8)); then
+		log_warn "after the reset: ${out//$'\n'/; }"
+		_nr_net net >/dev/null || true
+		out=$(_nr_net check) || {
+			log_error "${out//$'\n'/; }"
+			return 1
+		}
+		log_ok "put back"
 	fi
 	if ((NR_GW_OK)); then
 		for ((i = 1; i <= 5; i++)); do
-			_nr_gw_up "$NR_GW" "$1" && return 0
+			_nr_gw_up "$NR_GW" "$1" && break
 			sleep 1
 		done
-		log_error "the gateway $NR_GW answered before the change and does not now"
+		if ((i > 5)); then
+			log_error "the gateway $NR_GW answered before the change and does not now"
+			return 1
+		fi
+	fi
+	out=$(gd_ssh_ports)
+	if ! gd_ssh_ok "$NR_SSH" "$out"; then
+		log_error "sshd listened on '$NR_SSH' before the change, '${out:-nothing}' now"
 		return 1
 	fi
 	return 0
+}
+
+# _nr_queues_left DEV WANTED: said once after the way back
+_nr_queues_left() {
+	local n
+	n=$(_nr_rxq "$1")
+	((n > 0 && $2 > 0 && n < $2)) || return 0
+	log_warn "$1 runs $n RX queue(s) of $2: the driver gave the others up for want of memory. They come back with a reboot, nothing else brings them back"
 }
 
 nicring_apply() {
@@ -368,44 +863,107 @@ nicring_apply() {
 		return 1
 	}
 	local rx=${NR_NEW_RX:-$NR_RX} tx=${NR_NEW_TX:-$NR_TXN} out
-	NR_SNAP=${QZOP_LAST_SNAPSHOT:-}
 	NR_GW=$(run_to 5 ip -4 route show default dev "$NR_DEV" 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "via") { print $(i + 1); exit } }')
 	NR_GW_OK=0
 	_nr_gw_up "$NR_GW" "$NR_DEV" && NR_GW_OK=1
+	NR_SSH=$(gd_ssh_ports)
+	NR_TUN=$(_nr_tunnels)
+	nq_record now "$NR_DEV"
 	_nr_disarm || true
 	_nr_write_script "$NR_DEV" "$NR_RX" "$NR_TXN" || {
 		log_error "could not write $NR_F_SCRIPT: nothing was changed"
 		return 1
 	}
-	printf '# qzop-ring: dev=%s rx=%s tx=%s snapshot=%s before_tx=%s before=%s until=%(%H:%M:%S)T\n' \
-		"$NR_DEV" "$rx" "$tx" "${NR_SNAP:--}" "$NR_TXN" "$NR_RX" "$((EPOCHSECONDS + NR_SECS))" |
-		qz_write_file "$(nr_path "$NR_F_STATE")" 0600
+	# the memory was looked at before the question and the snapshot
+	if ! out=$(_nr_contig "${NR_NEW_RX:-0}" "${NR_NEW_TX:-0}" "$NR_RXQ"); then
+		rm -f -- "$(nr_path "$NR_F_SCRIPT")"
+		log_error "the memory is too fragmented by now ($out): nothing was changed"
+		return 1
+	fi
+	NR_UNTIL=$((EPOCHSECONDS + NR_SECS))
+	_nr_write_state "$NR_DEV" "$rx" "$tx" || {
+		rm -f -- "$(nr_path "$NR_F_SCRIPT")"
+		log_error "could not write $NR_F_STATE: nothing was changed"
+		return 1
+	}
 	# first the way back, then the change
 	if ! out=$(run_to 20 systemd-run --quiet --collect --unit="$NR_UNIT" --description="qzop: put the rings of $NR_DEV back" \
 		--on-active="$NR_SECS" --timer-property=AccuracySec=1s /bin/bash "$(nr_path "$NR_F_SCRIPT")" 2>&1) ||
 		! qz_svc_active "$NR_UNIT.timer"; then
-		rm -f -- "$(nr_path "$NR_F_STATE")"
+		rm -f -- "$(nr_path "$NR_F_STATE")" "$(nr_path "$NR_F_SCRIPT")"
 		log_error "the timer that undoes the change did not start: nothing was changed (${out:-no message})"
 		return 1
 	fi
 	log_ok "$NR_UNIT.timer armed: rx $NR_RX, tx $NR_TXN come back in $NR_SECS s unless you confirm"
+	_nr_mark "$NR_DEV"
 	out=$(run_to 60 ethtool -G "$NR_DEV" rx "$rx" tx "$tx" 2>&1) || log_warn "ethtool -G: ${out:-failed}"
+	# a new SSH session is one from after this moment
+	_nr_write_state "$NR_DEV" "$rx" "$tx" || true
 	if ! _nr_check "$NR_DEV" "$rx" "$tx"; then
 		log_warn "putting the old rings back now"
-		if _nr_run_script; then _nr_disarm || true; else log_error "still not right: the timer tries again"; fi
+		if _nr_run_script; then
+			_nr_disarm || true
+			rm -f -- "$(nr_path "$NR_F_SCRIPT")"
+		else
+			log_error "still not right: the timer tries again"
+		fi
+		_nr_queues_left "$NR_DEV" "$NR_RXQ"
 		return 1
 	fi
-	log_ok "$NR_DEV: RX ring $NR_RX -> $rx, TX ring $NR_TXN -> $tx; link, routes$( ((NR_GW_OK)) && echo " and gateway") are fine"
+	nq_record now "$NR_DEV"
+	log_ok "$NR_DEV: $(_nr_words "$rx" "$tx"); link, $NR_RXQ RX queue(s), addresses, routes$( ((NR_GW_OK)) && echo ", gateway") and sshd are fine"
 	return 0
+}
+
+# nr_ring_restore DEV RX TX: for --revert and --rollback (lib/backup.sh). The
+# same script and the same independence from this shell as the timer has.
+nr_ring_restore() {
+	local s q=0 f rc=0
+	s=$(nr_path "$NR_F_SCRIPT")
+	f=$(nr_path "$NR_F_STATE")
+	[[ -f "$f" ]] || f=$(nr_path "$NR_F_RULE")
+	[[ ! -f "$f" ]] || q=$(nr_meta rxq <"$f")
+	# while unconfirmed, the script there knows the network from before the change
+	if [[ ! -f "$s" || ! -f "$(nr_path "$NR_F_STATE")" ]] || ! grep -qE "^dev=$1 .* rx=$2 tx=$3 " "$s"; then
+		_nr_write_script "$1" "$2" "$3" || return 1
+	fi
+	_nr_run_script || rc=1
+	[[ "$(bk_ring_now "$1")" == "$2 $3" ]] || rc=1
+	if ((rc == 0)); then
+		_nr_disarm || true
+		rm -f -- "$s" "$(nr_path "$NR_F_STATE")"
+	fi
+	_nr_queues_left "$1" "${q:-0}"
+	return "$rc"
 }
 
 # ===========================================================================
 # Verify / confirm / revert
 # ===========================================================================
+_nr_compare() { # DEV AT
+	local q b a hb ha how
+	if ! read -r q b a hb ha how < <(nq_compare "$1" "$2" "$EPOCHSECONDS" <"$QZOP_NQ_SAMPLES" 2>/dev/null); then
+		printf '  loss before and after: not known yet (the guardian takes a sample every half hour)\n'
+		return 0
+	fi
+	printf '  queue %s lost %s per million before (%s h%s), %s since (%s h)\n' "$q" "$b" "$hb" "$([[ "$how" == same ]] && echo ", same hours of the day")" "$a" "$ha"
+	if awk -v h="$ha" 'BEGIN { exit !(h < 20) }'; then
+		log_info "nic-ring: judge that after a full day"
+	elif ((a * 2 <= b)); then
+		log_ok "nic-ring: the loss at least halved"
+	else
+		log_warn "nic-ring: the loss did not halve: the ring was not the bottleneck. Undo: qzop --nic-ring --revert"
+	fi
+}
+
 nicring_verify() {
 	[[ "$QZ_MOD_MODE" == verify ]] && _nr_args "$@"
-	local f=$NR_F_STATE dev rx tx got c
+	local f=$NR_F_STATE dev rx tx got c n q at
 	printf '\n%s%s qzop %s - NIC ring verify%s\n' "$C_BOLD" "$QZ_HR" "$QZOP_VERSION" "$C_RESET"
+	if [[ -f "$(nr_path "$NR_F_FAILED")" ]]; then
+		log_error "nic-ring: at a boot the NIC did not come up with the ring size you confirmed; the old one is back (journalctl -t qzop-nicring; $NR_F_FAILED)"
+		return 1
+	fi
 	[[ -f "$(nr_path "$f")" ]] || f=$NR_F_RULE
 	if [[ ! -f "$(nr_path "$f")" ]]; then
 		log_info "qzop has not changed a NIC ring here"
@@ -414,21 +972,61 @@ nicring_verify() {
 	dev=$(nr_meta dev <"$(nr_path "$f")")
 	rx=$(nr_meta rx <"$(nr_path "$f")")
 	tx=$(nr_meta tx <"$(nr_path "$f")")
+	q=$(nr_meta rxq <"$(nr_path "$f")")
+	at=$(nr_meta at <"$(nr_path "$f")")
 	got=$(bk_ring_now "$dev")
 	c=$(_kz_nic_now "$dev")
+	n=$(_nr_rxq "$dev")
 	printf '  %s: rx/tx %s (wanted %s %s; before %s %s)\n' "$dev" "${got:-?}" "$rx" "$tx" \
 		"$(nr_meta before <"$(nr_path "$f")")" "$(nr_meta before_tx <"$(nr_path "$f")")"
 	read -r -a c <<<"$c"
-	printf '  no RX buffer %s, RX allocation failed %s, TX ring full %s (since boot)\n' "${c[0]:-?}" "${c[1]:-?}" "${c[2]:-?}"
+	printf '  no RX buffer %s, RX allocation failed %s, TX ring full %s (since the driver counts)\n' "${c[0]:-?}" "${c[1]:-?}" "${c[2]:-?}"
 	if [[ "$got" != "$rx $tx" ]]; then
 		log_error "nic-ring: the live rings differ"
+		return 1
+	fi
+	if ((n > 0 && n < ${q:-0})); then
+		log_error "nic-ring: $n RX queue(s), $q before the change"
 		return 1
 	fi
 	if [[ "$f" == "$NR_F_STATE" ]]; then
 		log_warn "NOT KEPT YET: the old rings come back at $(nr_meta until <"$(nr_path "$f")"). Open a NEW SSH session and run: qzop --nic-ring --confirm"
 	else
+		((${at:-0} == 0)) || _nr_compare "$dev" "$at"
 		log_ok "nic-ring: in effect and set at boot ($NR_F_RULE)"
 	fi
+	return 0
+}
+
+_nr_reload() {
+	[[ -z "$QZOP_NR_ROOT" ]] || return 0
+	if have udevadm; then run_to 10 udevadm control --reload >/dev/null 2>&1 || true; fi
+	if has_systemd; then run_to 60 systemctl daemon-reload >/dev/null 2>&1 || true; fi
+}
+_nr_rm_rule() {
+	rm -f -- "$(nr_path "$NR_F_RULE")" "$(nr_path "$NR_F_BOOT")" "$(nr_path "$NR_F_BUNIT")" "$(nr_path "$NR_F_FAILED")"
+	_nr_reload
+}
+
+# Does this session prove that SSH still lets people in? -> rc, reason
+_nr_session_ok() { # STATE_FILE
+	local how ticks up hz
+	read -r how ticks < <(nr_session "$$")
+	up=$(nr_meta up <"$1") # 1/100 s since boot
+	hz=$(getconf CLK_TCK 2>/dev/null || echo 100)
+	case "$how" in
+	mux)
+		echo "this runs inside tmux or screen, which outlives a lost connection. Log in again and run it there directly"
+		return 1
+		;;
+	ssh)
+		if ! is_uint "${ticks:-}" || ! is_uint "${up:-}" || ((ticks * 100 / hz <= up)); then
+			echo "this SSH connection was there before the change (a second session over a shared connection counts as the old one). Open a new one and run it there"
+			return 1
+		fi
+		;;
+	*) echo "not an SSH session: this does not prove that SSH still lets you in" ;;
+	esac
 	return 0
 }
 
@@ -436,11 +1034,26 @@ nicring_confirm() {
 	require_root "--nic-ring --confirm"
 	qz_enable_file_log
 	qz_lock_acquire
-	local s dev rx tx mac
+	local s dev rx tx mac why rule drv q before before_tx et out until
 	s=$(nr_path "$NR_F_STATE")
+	rule=$(nr_path "$NR_F_RULE")
 	[[ -f "$s" ]] || die "nothing to confirm: no ring change is waiting (or the timer has undone it already)" 1
-	dev=$(nr_meta dev <"$s") rx=$(nr_meta rx <"$s") tx=$(nr_meta tx <"$s")
-	# stop the timer first: a rule for rings that are about to go back is wrong
+	dev=$(nr_meta dev <"$s") rx=$(nr_meta rx <"$s") tx=$(nr_meta tx <"$s") q=$(nr_meta rxq <"$s") until=$(nr_meta until <"$s")
+
+	# --- while the timer still runs: is all as it was? -------------------------
+	why=$(_nr_session_ok "$s") || die "not kept: $why. The old rings come back at $until" 1
+	[[ -z "$why" ]] || log_warn "$why"
+	NR_SSH=$(nr_meta ssh <"$s")
+	NR_SSH=${NR_SSH//,/ }
+	out=$(gd_ssh_ports)
+	gd_ssh_ok "$NR_SSH" "$out" || die "not kept: sshd listened on '$NR_SSH' before the change, '${out:-nothing}' now. The old rings come back at $until" 1
+	out=$(_nr_net check) || die "not kept: ${out//$'\n'/; }. The old rings come back at $until" 1
+	out=$(_nr_rxq "$dev")
+	((out == 0 || out >= ${q:-0})) || die "not kept: $out RX queue(s), $q before the change. The old rings come back at $until" 1
+	log_info "checking the tunnels that worked before the change (up to 20 s)"
+	why=$(_nr_tunnels_ok "$s" 20) || die "not kept: ${why##*$'\n'}. The old rings come back at $until" 1
+
+	# --- keep it: the timer first, a rule for rings about to go back is wrong --
 	_nr_disarm || die "$NR_UNIT.timer could not be stopped: nothing was kept" 1
 	if qz_svc_active "$NR_UNIT.service"; then
 		die "the timer fired a moment ago and is undoing the change: nothing was kept" 1
@@ -450,23 +1063,41 @@ nicring_confirm() {
 		die "$dev no longer has rx $rx, tx $tx: nothing was kept" 1
 	fi
 	mac=$(read_first_line "/sys/class/net/$dev/address")
-	nr_rule "$dev" "$(_nr_driver "$dev")" "$mac" "$rx" "$tx" "$(nr_meta snapshot <"$s")" \
-		"$(nr_meta before_tx <"$s")" "$(nr_meta before <"$s")" "$(command -v ethtool)" |
-		qz_write_file "$(nr_path "$NR_F_RULE")" 0644
+	drv=$(_nr_driver "$dev")
+	et=$(command -v ethtool)
+	before=$(nr_meta before <"$s") before_tx=$(nr_meta before_tx <"$s")
+	# a second step (1024 -> 2048 -> 4096): "before" stays what it was before qzop
+	if [[ -f "$rule" && "$(nr_meta dev <"$rule")" == "$dev" ]]; then
+		before=$(nr_meta before <"$rule") before_tx=$(nr_meta before_tx <"$rule")
+	fi
+	if ! nr_boot_script "$mac" "$et" "$rx" "$tx" "$before" "$before_tx" | qz_write_file "$(nr_path "$NR_F_BOOT")" 0700 ||
+		! nr_boot_unit | qz_write_file "$(nr_path "$NR_F_BUNIT")" 0644 ||
+		! nr_rule "$dev" "$drv" "$mac" "$rx" "$tx" "$(nr_meta snapshot <"$s")" "$before_tx" "$before" "$et" "$(nr_meta at <"$s")" "${q:-0}" |
+		qz_write_file "$rule" 0644; then
+		log_error "could not write the files that keep it after a reboot: putting the old rings back"
+		_nr_run_script || true
+		die "nothing was kept" 1
+	fi
 	rm -f -- "$s" "$(nr_path "$NR_F_SCRIPT")"
-	if [[ -z "$QZOP_NR_ROOT" ]] && have udevadm; then run_to 10 udevadm control --reload >/dev/null 2>&1 || true; fi
+	_nr_reload
 	log_ok "$dev keeps RX ring $rx, TX ring $tx, also after a reboot ($NR_F_RULE). Undo: qzop --nic-ring --revert"
+	log_info "in a day: qzop --nic-ring --verify compares the loss with the days before"
 }
 
 nicring_revert() {
 	require_root "--nic-ring --revert"
 	qz_enable_file_log
 	qz_lock_acquire
-	local f roots scope
+	local f roots scope dev rx tx pending=1
 	f=$(nr_path "$NR_F_STATE")
 	if [[ ! -f "$f" ]]; then
+		pending=0
 		f=$(nr_path "$NR_F_RULE")
-		[[ -f "$f" ]] || die "nothing to undo: qzop has not changed a NIC ring here" 1
+		if [[ ! -f "$f" ]]; then
+			[[ ! -f "$(nr_path "$NR_F_FAILED")" ]] || _nr_rm_rule
+			log_ok "nothing to undo: qzop has not changed a NIC ring here (or it is undone already)"
+			return 0
+		fi
 		NR_DEV=$(nr_meta dev <"$f")
 		roots=$(mktemp)
 		scope=$(mktemp)
@@ -481,15 +1112,11 @@ nicring_revert() {
 		backup_create "nic-ring:revert" "$roots" "$scope" >/dev/null
 		rm -f -- "$roots" "$scope"
 	fi
-	# while unconfirmed, the script with the routes from before the change exists
-	if [[ ! -f "$(nr_path "$NR_F_SCRIPT")" ]]; then
-		_nr_write_script "$(nr_meta dev <"$f")" "$(nr_meta before <"$f")" "$(nr_meta before_tx <"$f")" || die "could not write $NR_F_SCRIPT" 1
-	fi
-	_nr_run_script || die "the old rings are not back (see above); $NR_UNIT.timer, if armed, tries again" 1
-	_nr_disarm || true
-	rm -f -- "$(nr_path "$NR_F_RULE")" "$(nr_path "$NR_F_STATE")" "$(nr_path "$NR_F_SCRIPT")"
-	if [[ -z "$QZOP_NR_ROOT" ]] && have udevadm; then run_to 10 udevadm control --reload >/dev/null 2>&1 || true; fi
-	log_ok "the rings are back to what they were"
+	dev=$(nr_meta dev <"$f") rx=$(nr_meta before <"$f") tx=$(nr_meta before_tx <"$f")
+	nr_ring_restore "$dev" "$rx" "$tx" || die "the old rings are not back (see above); $NR_UNIT.timer, if armed, tries again" 1
+	# an unconfirmed second step: what was kept before it stays kept
+	((pending)) || _nr_rm_rule
+	log_ok "$dev is back to RX ring $rx, TX ring $tx"
 }
 
 nicring_main() {
@@ -500,7 +1127,7 @@ nicring_main() {
 			nicring_confirm
 			return
 			;;
-		--revert)
+		--revert | --off)
 			nicring_revert
 			return
 			;;
@@ -508,3 +1135,30 @@ nicring_main() {
 	done
 	qz_module_run nicring "$@"
 }
+
+# qzop --tune-kernel --nic-ring | --no-nic-ring ...: this module alone, with a
+# snapshot and a timer of its own; the kernel module does not run. What to pass
+# to nicring_main is in NR_ARGV; rc 1 = not asked for.
+nicring_from_kernel() {
+	local a off=0 on=0
+	local -a rest=()
+	for a in "$@"; do
+		case "$a" in
+		--nic-ring) on=1 ;;
+		--no-nic-ring) off=1 ;;
+		*) rest+=("$a") ;;
+		esac
+	done
+	NR_ARGV=()
+	((on || off)) || return 1
+	((!(on && off))) || die "--nic-ring and --no-nic-ring: one of them" 2
+	if ((off)); then
+		for a in "${rest[@]}"; do [[ "$a" == --yes || "$a" == -y ]] || die "--no-nic-ring takes no other option ($a)" 2; done
+		NR_ARGV=(--revert)
+	else
+		NR_ARGV=("${rest[@]}")
+	fi
+	return 0
+}
+# shellcheck disable=SC2034  # read by the dispatcher (qzop)
+declare -ga NR_ARGV=()

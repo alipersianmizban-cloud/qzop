@@ -43,7 +43,7 @@ export QZOP_KZ_ROOT=$R QZOP_RA_ROOT=$R QZOP_DZ_ROOT=$R QZOP_GD_ROOT=$R
 export QZOP_BACKUP_ROOT=$T/backups QZOP_LOG_DIR=$T/log QZOP_LOCK_FILE=$T/lock QZOP_KSTATE_LOCK=$T/klock
 export QZOP_GD_STATE_DIR=$T/state QZOP_CONVERGE_STATE=$T/converge.env
 mkdir -p "$R/etc/sysctl.d" "$R/etc/qzop" "$R/etc/dnsmasq.d" "$R/etc/systemd/system" "$H" "$QZOP_LOG_DIR" "$QZOP_GD_STATE_DIR"
-for f in common metrics reassert profiler backup compare modules apply converge status; do
+for f in common metrics nicq reassert profiler backup compare modules apply converge status; do
 	# shellcheck source=/dev/null
 	source "$REPO/lib/$f.sh"
 done

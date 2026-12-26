@@ -1238,6 +1238,7 @@ guardian_tick_main() {
 		_gd_kernel_fast
 		((GD_DRY)) || kz_softnet_record
 		((GD_DRY)) || kz_net_record
+		((GD_DRY)) || nq_record
 	fi
 	AUDIT_SILENT=1
 	((GD_DRY)) || tm_guardian_begin
