@@ -664,7 +664,7 @@ tm_sec_dns() {
 		_tm_dns_answer upstream "$k" "$ms"
 	fi
 	v=""
-	read -r v <&"$ifd" || true
+	read -r v _ <&"$ifd" || true
 	exec {ifd}<&-
 	tm_put state.dns.intercepted "$v"
 	return 0

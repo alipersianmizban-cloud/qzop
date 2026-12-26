@@ -49,9 +49,12 @@ qz_module_register dns 3 --tune-dns ready "Smart local DNS cache (dnsmasq) + tra
 # answers falsely for one of these is the network, not a datacenter's resolver.
 : "${QZOP_DNS_PUBLIC:=1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4 9.9.9.10 149.112.112.10 94.140.14.140 94.140.14.141 208.67.222.222 208.67.220.220 4.2.2.1 4.2.2.2 4.2.2.3 4.2.2.4 64.6.64.6 64.6.65.6 77.88.8.8 77.88.8.1 76.76.2.0 76.76.10.0 185.222.222.222 45.11.45.11 2606:4700:4700::1111 2606:4700:4700::1001 2001:4860:4860::8888 2001:4860:4860::8844}"
 # An address no server can have (RFC 5737). When a DNS query to it is answered,
-# something on the way answers in place of every server.
+# something on the way answers in place of the servers. Such filters are often
+# selective: seen live, www.google.com (sent to SafeSearch) and api.telegram.org
+# (10.10.34.35) were answered, example.com was not. So names that get filtered.
 : "${QZOP_DNS_PROBE_ADDR:=192.0.2.1}"
-: "${QZOP_DNS_PROBE_FILE:=/run/qzop/dns-intercept}" # "EPOCH 0|1", the last result
+: "${QZOP_DNS_PROBE_DOMAINS:=www.google.com api.telegram.org www.youtube.com twitter.com}"
+: "${QZOP_DNS_PROBE_FILE:=/run/qzop/dns-intercept}" # the last result: "EPOCH 0 -" or "EPOCH 1 NAME ADDRESS"
 QZ_DNS_PROBE_AGE=2100 # s a tick uses it; the full verify measures it every 30 min
 
 DZ_F_CONF=/etc/dnsmasq.d/99-qzop-dns.conf
@@ -246,6 +249,40 @@ def main():
             print("%d %.1f %s" % (rc, ms, ",".join(ips) or "-"))
         except Exception:
             print("timeout")
+        return
+    if mode == "nowhere":  # nowhere SERVER TIMEOUT NAME... -> "NAME ADDRESS" | "timeout"
+        # one packet per name, all at once, one deadline for all of them: the
+        # first answer to any of them ends it. Nothing printed = nothing sent.
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sent = {}
+        for name in sys.argv[4:]:
+            tid, pkt = build(name)
+            while tid in sent:
+                tid, pkt = build(name)
+            try:
+                s.sendto(pkt, split_spec(sys.argv[2]))
+                sent[tid] = name
+            except OSError:
+                pass
+        end = time.monotonic() + float(sys.argv[3])
+        while sent:
+            left = end - time.monotonic()
+            if left <= 0:
+                print("timeout")
+                return
+            s.settimeout(left)
+            try:
+                data, _ = s.recvfrom(4096)
+            except OSError:
+                continue
+            tid = struct.unpack(">H", data[:2])[0] if len(data) >= 12 else -1
+            if tid in sent:
+                try:
+                    ips = parse(data, tid)[1]
+                except Exception:
+                    ips = []
+                print(sent[tid], ips[0] if ips else "-")
+                return
         return
     if mode == "alive":  # alive SERVER NAME TIMEOUT -> any reply at all counts
         for name, qt, qc in (("version.bind", 16, 3), (sys.argv[3], 1, 1)):
@@ -800,7 +837,7 @@ dz_select() {
 			if (fp) {
 				for (k = 1; k <= ne; k++) printf "pick\t%s\n", ex[k]
 				print "mode\tkeep"
-				print "why\tNOT healthy: no resolver gives unfalsified answers here, not even the public ones (DNS intercepted on the way). The current upstreams answer and are kept: another server would not help"
+				print "why\tNOT healthy: no resolver gives unfalsified answers here, not even the public ones (DNS filtered or intercepted on the way). The current upstreams answer and are kept: another server would not help"
 				exit
 			}
 		}
@@ -917,27 +954,41 @@ _dz_iran_here() {
 	grep -q '^# Evidence: .*Iran network rules' "$(dz_path "$DZ_F_CONF")" 2>/dev/null
 }
 
-# dz_intercepted MAX_AGE [save] -> 1 = a server that does not exist answered a
-# DNS query, 0 = it did not (one query, 1 s). Nothing = not asked: only an Iran
-# network has a reason to. A result younger than MAX_AGE s is used again; with
-# "save" a new one is kept for the next caller.
+# dz_nowhere -> "NAME ADDRESS" of the first answer from a server that does not
+# exist, "timeout" when none came within 1 s, nothing when it could not ask
+dz_nowhere() {
+	local -a names
+	read -r -a names <<<"$QZOP_DNS_PROBE_DOMAINS"
+	run_to 5 python3 -I -c "$(_dz_py_dns)" nowhere "$QZOP_DNS_PROBE_ADDR" 1 "${names[@]}" 2>/dev/null || true
+}
+
+# dz_intercepted MAX_AGE [save] -> "1 NAME ADDRESS" = a server that does not
+# exist answered for this name, "0 -" = for none of QZOP_DNS_PROBE_DOMAINS (one
+# packet each, 1 s for all). Nothing = not asked: only an Iran network has a
+# reason to. A result younger than MAX_AGE s is used again; with "save" a new
+# one is kept for the next caller.
 dz_intercepted() {
-	local at="" was="" r now=$EPOCHSECONDS
+	local at="" was="" what="" r now=$EPOCHSECONDS
 	have python3 && _dz_iran_here || return 0
-	{ read -r at was <"$QZOP_DNS_PROBE_FILE"; } 2>/dev/null || true
-	[[ "$was" == [01] ]] && is_uint "$at" || at=0 was=""
+	{ read -r at was what <"$QZOP_DNS_PROBE_FILE"; } 2>/dev/null || true
+	# no third field: an older qzop asked for a name that is not filtered
+	[[ "$was" == [01] && -n "$what" ]] && is_uint "$at" || at=0 was=""
 	if [[ -n "$was" ]] && ((now >= at && now - at < $1)); then
-		echo "$was"
+		echo "$was $what"
 		return 0
 	fi
-	r=$(dz_query "$QZOP_DNS_PROBE_ADDR" "$QZOP_DNS_TEST_DOMAIN" 1)
-	# one lost packet does not end a known interception
-	[[ "$r" != timeout || "$was" != 1 ]] || r=$(dz_query "$QZOP_DNS_PROBE_ADDR" "$QZOP_DNS_TEST_DOMAIN" 1)
-	if [[ "$r" == timeout ]]; then was=0; else was=1; fi
+	r=$(dz_nowhere)
+	# lost packets do not end a known interception: asked once more
+	[[ "$r" != timeout || "$was" != 1 ]] || r=$(dz_nowhere)
+	case "$r" in
+	"") return 0 ;;
+	timeout) was=0 what=- ;;
+	*) was=1 what=$r ;;
+	esac
 	if [[ "${2:-}" == save ]] && mkdir -p -- "${QZOP_DNS_PROBE_FILE%/*}" 2>/dev/null; then
-		echo "$now $was" | qz_write_file "$QZOP_DNS_PROBE_FILE" 0644 2>/dev/null || true
+		echo "$now $was $what" | qz_write_file "$QZOP_DNS_PROBE_FILE" 0644 2>/dev/null || true
 	fi
-	echo "$was"
+	echo "$was $what"
 }
 
 # dz_hit_judge RC1 RC2 MS1 MS2 L1 L2 F1 F2 -> "STATE<TAB>detail"
@@ -2647,9 +2698,11 @@ dns_verify() {
 		_dz_vrow "active upstreams" "${b_ups:-?}" "${live_ups%,}" OK "$tot_fail/$tot_sent retried/failed"
 	fi
 	# no FAIL: nothing on this server can change it
-	case "$(dz_intercepted 60 save)" in
-	1) _dz_vrow "DNS on the way out" "-" "intercepted" WARN "$QZOP_DNS_PROBE_ADDR answers, a server that does not exist: the network answers in place of every resolver, another upstream would not help. Blocked names get falsified answers on this relay; its clients are resolved at the exit" ;;
-	0) _dz_vrow "DNS on the way out" "-" "not intercepted" OK "$QZOP_DNS_PROBE_ADDR gives no answer, as it should" ;;
+	local icp iname iaddr
+	read -r icp iname iaddr <<<"$(dz_intercepted 60 save)"
+	case "$icp" in
+	1) _dz_vrow "DNS on the way out" "-" "intercepted" WARN "$QZOP_DNS_PROBE_ADDR, a server that does not exist, answers for $iname (${iaddr:--}): the network answers in place of the resolvers, at least for filtered names, and another upstream would not help. This relay gets falsified answers for them; its clients are resolved at the exit" ;;
+	0) _dz_vrow "DNS on the way out" "-" "not intercepted" OK "$QZOP_DNS_PROBE_ADDR, a server that does not exist, answers for none of: $QZOP_DNS_PROBE_DOMAINS" ;;
 	esac
 
 	# the system path

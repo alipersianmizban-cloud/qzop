@@ -346,13 +346,10 @@ gdver() { # TICKS MS1 MS2 INTERCEPTED -> "transactions restarts drift events fro
 		_gd_dns_answers() { return 0; }
 		_dz_dnsmasq_pid() { echo 4242; }
 		_dz_port53() { printf '127.0.0.1\tdnsmasq\t4242\n'; }
-		dz_query() {
-			if [[ "$1" == "$QZOP_DNS_PROBE_ADDR" ]]; then
-				echo x >>"$T/dv/asked"
-				((gdv_icp)) && echo "0 2.0 10.10.34.35" || echo timeout
-			else
-				echo "0 0.4 192.0.2.80"
-			fi
+		dz_query() { echo "0 0.4 192.0.2.80"; }
+		dz_nowhere() {
+			echo x >>"$T/dv/asked"
+			((gdv_icp)) && echo "api.telegram.org 10.10.34.35" || echo timeout
 		}
 		dz_hit_probe() { echo "3 $gdv_ms1 3 $gdv_ms2 90000 90214 40990 41000 41187"; }
 		_dz_stats_full() { printf 'source=chaos\ncache_size=10000\nlocal=900\nforwarded=100\nserver=8.8.8.8#53 sent=100 retried=0 failed=0\n'; }
@@ -377,7 +374,7 @@ gdver() { # TICKS MS1 MS2 INTERCEPTED -> "transactions restarts drift events fro
 }
 eq "dns: cache hit 5.1 -> 3.9 ms on a busy relay, 6 ticks: a warning, no drift, no repair, no freeze" "$(gdver 6 5.1 3.9 0)" "0 0 0 0 0 1 1"
 eq "dns: intercepted path, 6 ticks: a warning, nothing else; asked once" "$(gdver 6 5.1 0.4 1)" "0 0 0 0 0 1 1"
-yes_ "... it names the address and that no other upstream helps" grep -qE 'intercepted.*192\.0\.2\.1 answers.*another upstream would not help' "$T/dv/out"
+yes_ "... it names the evidence and that no other upstream helps" grep -qE 'intercepted.*192\.0\.2\.1.* answers for api\.telegram\.org \(10\.10\.34\.35\).*another upstream would not help' "$T/dv/out"
 eq "dns: a repeat that really was forwarded is still a drift" "$(gdver 2 38.0 21.5 0 | cut -d' ' -f1,3)" "1 1"
 eq "dns: first tick runs the full verify" "$(sed -n 1p "$T/dz/out")" 1:1
 eq "dns: next tick (3 min later) light check only, no SIGUSR1" "$(sed -n 2p "$T/dz/out")" 2:1

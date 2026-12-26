@@ -189,7 +189,7 @@
             "upstream_latency_ms": {"type": ["number", "null"]},
             "answered_without_waiting_pct": {"description": "from cache or stale cache, since dnsmasq started", "type": ["number", "null"]},
             "stale_pct": {"description": "the stale part of it", "type": ["number", "null"]},
-            "intercepted": {"description": "a DNS query to 192.0.2.1, an address no server has, was answered: the network answers in place of every resolver, so another upstream does not help. Measured about every 30 min; null = not asked (not an Iran network, no local cache, no python3, --quick)", "type": ["boolean", "null"]}
+            "intercepted": {"description": "192.0.2.1, an address no server has, answered a DNS query for one of a few names that are often filtered: the network answers in place of the resolvers, at least for such names, so another upstream does not help. Measured about every 30 min; null = not asked (not an Iran network, no local cache, no python3, --quick)", "type": ["boolean", "null"]}
           }},
         "ssh": {"type": "object",
           "required": ["failed_logins_per_hour", "failed_logins_sampled", "sample_hours", "source_count"],

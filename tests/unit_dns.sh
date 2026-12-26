@@ -94,8 +94,16 @@ def answer(q, rcode, ip):
     if an:
         body += b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4) + socket.inet_aton(ip)
     return h + body
+# a filter that is there for some names only and lets the rest pass (net01)
+SELECTIVE = {"www.google.com": "216.239.38.120", "api.telegram.org": "10.10.34.35"}
 def behave(kind, q):
     name, _ = qname(q)
+    if kind == "selective":
+        print("asked", name, flush=True)
+        return (0, SELECTIVE[name], 0) if name in SELECTIVE else (None, None, 0)
+    if kind == "silent":
+        print("silent", name, flush=True)
+        return None, None, 0
     if kind == "good": return 0, "93.184.216.34", 0
     if kind == "slow": return 0, "93.184.216.34", 0.03
     if kind == "poison": return 0, ("10.10.34.35" if name in BLOCKED else "93.184.216.34"), 0
@@ -109,8 +117,9 @@ def udp(port, kind):
         q, a = s.recvfrom(512)
         rc, ip, d = behave(kind, q)
         if d: time.sleep(d)
+        if rc is None: continue
         s.sendto(answer(q, rc, ip), a)
-ports = {"good": 25301, "slow": 25302, "poison": 25303, "bogon": 25304, "servfail": 25305, "refused": 25306}
+ports = {"good": 25301, "slow": 25302, "poison": 25303, "bogon": 25304, "servfail": 25305, "refused": 25306, "selective": 25307, "silent": 25308}
 for k, p in ports.items():
     threading.Thread(target=udp, args=(p, k), daemon=True).start()
 print("ready", flush=True)
@@ -130,6 +139,30 @@ eq "query good rcode" "${r%% *}" 0
 eq "query good ip" "${r##* }" "93.184.216.34"
 eq "query servfail" "$(dz_query "$L:25305" example.com 2 | awk '{print $1}')" 2
 eq "query dead -> timeout" "$(dz_query "$L:25399" example.com 1)" timeout
+
+# v2.2.0: a server that does not exist, played by a filter that answers for some
+# names only. One packet per name, one second for all.
+nowhere() { # PORT [NAMES] -> answer
+	(
+		# shellcheck disable=SC2030  # for this subshell only
+		QZOP_DNS_PROBE_ADDR=$L:$1 QZOP_DNS_PROBE_DOMAINS=${2:-$QZOP_DNS_PROBE_DOMAINS}
+		dz_nowhere
+	)
+}
+eq "selective filter: example.com passes" "$(dz_query "$L:25307" example.com 1)" timeout
+eq "selective filter: www.google.com is answered" "$(nowhere 25307 www.google.com)" "www.google.com 216.239.38.120"
+eq "selective filter: api.telegram.org is answered" "$(nowhere 25307 api.telegram.org)" "api.telegram.org 10.10.34.35"
+eq "selective filter: one answered name among silent ones is enough" "$(nowhere 25307 "example.com cloudflare.com api.telegram.org")" "api.telegram.org 10.10.34.35"
+yes_ "selective filter: seen with the names qzop asks for" grep -qE '^(www.google.com 216.239.38.120|api.telegram.org 10.10.34.35)$' <<<"$(nowhere 25307)"
+eq "selective filter: names it does not have: nothing seen" "$(nowhere 25307 "example.com cloudflare.com")" timeout
+yes_ "any reply counts, REFUSED too" grep -qE '^[a-z.]+ -$' <<<"$(nowhere 25306)"
+t0=${EPOCHREALTIME/[.,]/}
+eq "nobody there: timeout" "$(nowhere 25308)" timeout
+t0=$(((${EPOCHREALTIME/[.,]/} - t0) / 1000))
+yes_ "... after one second for all names together ($t0 ms)" test "$t0" -ge 950 -a "$t0" -lt 1900
+# shellcheck disable=SC2031
+eq "... one packet per name, no retry" "$(grep -c '^silent' "$T/fake.out")" "$(wc -w <<<"$QZOP_DNS_PROBE_DOMAINS")"
+eq "cannot send: not asked, which is not 'not intercepted'" "$(QZOP_DNS_PROBE_ADDR="[::1]:53" dz_nowhere)" ""
 
 # benchmark: 5 queries each, poisoning probe, dead server = blocked
 QZOP_DNS_BENCH_DOMAINS="a.example b.example" QZOP_DNS_POISON_DOMAINS="twitter.com youtube.com"
@@ -256,29 +289,32 @@ eq "intercepted relay: --tune-dns keeps its upstreams" "$(plan_up 0)" keep/8.8.8
 eq "intercepted relay: a repair (--keep-upstreams) is not refused" "$(plan_up 1)" keep/8.8.8.8//
 
 # --- v2.2.0: does a server that does not exist answer? -------------------------------
-icp() { # ROLE ANSWER [MAX_AGE] [save] -> result/queries sent
+icp() { # ROLE ANSWER [MAX_AGE] [save] -> result/times asked
 	(
 		# shellcheck disable=SC2030  # for this subshell only
 		QZOP_DNS_PROBE_FILE=$T/icp/state
 		m_set role/detected "$1"
 		m_set role/confidence high
 		: >"$T/icp.q"
-		dz_query() { echo "$1 $3" >>"$T/icp.q"; echo "$ans"; }
+		dz_nowhere() { echo x >>"$T/icp.q"; echo "$ans"; }
 		ans=$2
-		echo "$(dz_intercepted "${3:-0}" "${4:-}")/$(tr '\n' ',' <"$T/icp.q")"
+		echo "$(dz_intercepted "${3:-0}" "${4:-}")/$(wc -l <"$T/icp.q")"
 	)
 }
-eq "probe: 192.0.2.1 answers: intercepted" "$(icp iran-relay "0 2.1 10.10.34.35")" "1/192.0.2.1 1,"
-eq "probe: any reply counts, REFUSED too" "$(icp iran-relay "5 2.1 -")" "1/192.0.2.1 1,"
-eq "probe: times out: not intercepted, asked once" "$(icp iran-relay timeout)" "0/192.0.2.1 1,"
-no_ "probe: a reader leaves nothing behind" test -e "$T/icp"
-eq "probe: an exit does not ask" "$(icp kharej-exit "0 2.1 -")" /
-eq "probe: the guardian's result is saved" "$(icp iran-relay "0 2.1 -" 60 save)" "1/192.0.2.1 1,"
-eq "probe: ... and used again without a query" "$(icp iran-relay timeout 60 save)" 1/
-eq "probe: too old: asked again; one more time before a known interception is over" "$(icp iran-relay timeout 0 save)" "0/192.0.2.1 1,192.0.2.1 1,"
-echo "$((EPOCHSECONDS + 9999)) 1" >"$T/icp/state"
-eq "probe: a result from the future (clock set back) is not used" "$(icp iran-relay timeout 60)" "0/192.0.2.1 1,192.0.2.1 1,"
-eq "probe: role unknown, no record: not asked" "$(icp unknown "0 2.1 -")" /
+tg="api.telegram.org 10.10.34.35"
+eq "probe: 192.0.2.1 answers for a filtered name: intercepted" "$(icp iran-relay "$tg")" "1 $tg/1"
+eq "probe: times out: not intercepted, asked once" "$(icp iran-relay timeout)" "0 -/1"
+eq "probe: could not ask: unknown, not 'not intercepted'" "$(icp iran-relay "" 0 save)" /1
+no_ "probe: neither that nor a reader leaves anything behind" test -e "$T/icp/state"
+eq "probe: an exit does not ask" "$(icp kharej-exit "$tg")" /0
+eq "probe: the guardian's result is saved" "$(icp iran-relay "$tg" 60 save)" "1 $tg/1"
+eq "probe: ... and used again without a query" "$(icp iran-relay timeout 60 save)" "1 $tg/0"
+eq "probe: too old: asked again; one more time before a known interception is over" "$(icp iran-relay timeout 0 save)" "0 -/2"
+echo "$((EPOCHSECONDS + 9999)) 1 $tg" >"$T/icp/state"
+eq "probe: a result from the future (clock set back) is not used" "$(icp iran-relay timeout 60)" "0 -/2"
+echo "$EPOCHSECONDS 0" >"$T/icp/state"
+eq "probe: a result of the first version (asked for cloudflare.com only) is not used" "$(icp iran-relay "$tg" 60)" "1 $tg/1"
+eq "probe: role unknown, no record: not asked" "$(icp unknown "$tg")" /0
 
 # --- v1.0.3: unfiltered resolvers first on kharej exits ----------------------
 # CLY862105 / instance-istanbul-01: v1.0.2 picked 94.140.14.14 (AdGuard) and
