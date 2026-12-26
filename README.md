@@ -692,7 +692,10 @@ Since schema 1.3, `state.dns.intercepted` says whether the network answers DNS i
 place of every resolver (Iran networks; `null` elsewhere).
 
 Some numbers need care: `live_delta.cpu` leaves out what qzop itself used while it
-measured (counted as idle); `boot_cumulative.udp.top_sockets` counts since each
+measured: `idle_pct` counts it as idle and `qzop_self_pct` says how much it is.
+`cpus[].live_delta.idle_pct` and `rx_queues[].live_delta.cpu_idle_pct` come straight from
+the kernel, where qzop's use is not idle; their average + `qzop_self_pct` = `idle_pct`
+(to within the milliseconds between the two readings). `boot_cumulative.udp.top_sockets` counts since each
 socket was opened; the `log_*` counts of aborted TCP connections are lower
 bounds (the kernel limits its own messages); `dns.stale_answers` is read at most every 30
 minutes, because dnsmasq gives it only by writing to the journal.

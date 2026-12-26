@@ -260,14 +260,15 @@
       "required": ["cpu", "softnet", "tcp", "udp", "ip", "xray"],
       "properties": {
         "cpu": {"type": "object",
-          "required": ["user_pct", "system_pct", "iowait_pct", "softirq_pct", "steal_pct", "idle_pct", "busiest_ksoftirqd_pct"],
+          "required": ["user_pct", "system_pct", "iowait_pct", "softirq_pct", "steal_pct", "idle_pct", "qzop_self_pct", "busiest_ksoftirqd_pct"],
           "properties": {
             "user_pct": {"type": ["number", "null"]},
             "system_pct": {"type": ["number", "null"]},
             "iowait_pct": {"type": ["number", "null"]},
             "softirq_pct": {"type": ["number", "null"]},
             "steal_pct": {"type": ["number", "null"]},
-            "idle_pct": {"type": ["number", "null"]},
+            "idle_pct": {"description": "what qzop itself used while it measured counts as idle here: the average of cpus[].live_delta.idle_pct plus qzop_self_pct", "type": ["number", "null"]},
+            "qzop_self_pct": {"description": "of all CPUs together: used by qzop itself while it measured; contained in idle_pct, not in user_pct and system_pct", "type": ["number", "null"]},
             "busiest_ksoftirqd_pct": {"description": "of one core", "type": ["number", "null"]}
           }},
         "softnet": {"type": "object",
@@ -375,7 +376,7 @@
           "required": ["softirq_pct", "idle_pct", "softnet_packets", "softnet_dropped", "softnet_squeezed"],
           "properties": {
             "softirq_pct": {"type": ["number", "null"]},
-            "idle_pct": {"type": ["number", "null"]},
+            "idle_pct": {"description": "as the kernel counts it: what qzop itself used is not idle here", "type": ["number", "null"]},
             "softnet_packets": {"type": ["integer", "null"]},
             "softnet_dropped": {"type": ["integer", "null"]},
             "softnet_squeezed": {"type": ["integer", "null"]}
@@ -458,7 +459,7 @@
                 "no_descriptor": {"description": "packets lost because no receive buffer was free", "type": ["integer", "null"]},
                 "alloc_failed": {"type": ["integer", "null"]},
                 "cpu_softirq_pct": {"description": "of that CPU", "type": ["integer", "null"]},
-                "cpu_idle_pct": {"type": ["integer", "null"]},
+                "cpu_idle_pct": {"description": "as the kernel counts it: what qzop itself used is not idle here", "type": ["integer", "null"]},
                 "cpu_steal_pct": {"type": ["integer", "null"]}
               }},
             "recent": {"type": "object",

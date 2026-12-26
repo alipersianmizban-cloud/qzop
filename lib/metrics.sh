@@ -286,7 +286,7 @@ MX_WINDOW_HOOK="" # called with 0 / 1 where the window opens / closes
 MX_WINDOW_WORK="" # runs inside the window: its time is not added to the wait
 declare -gA MX_T0=() MX_IO0=() MX_UP0=() # pid -> CPU ticks, bytes, uptime where it was first read
 W_ELAPSED=0
-W_CPU_US=0 W_CPU_SY=0 W_CPU_WA=0 W_CPU_HI=0 W_CPU_SI=0 W_CPU_ST=0 W_CPU_ID=0
+W_CPU_US=0 W_CPU_SY=0 W_CPU_WA=0 W_CPU_HI=0 W_CPU_SI=0 W_CPU_ST=0 W_CPU_ID=0 W_CPU_SELF=0
 W_TCP_OUTSEGS=0 W_TCP_RETRANS=0 W_TCP_RETRANS_PCT=0
 W_LISTEN_OVF=0 W_LISTEN_DROPS=0
 W_NETRX_TOTAL=0 W_NETRX_MAXSHARE=0 W_NETRX_MAXCPU=""
@@ -315,6 +315,28 @@ _mx_own_ticks() {
 	read -r -a f <<<"${l##*) }"
 	REPLY="$((${f[11]:-0} + ${f[13]:-0})) $((${f[12]:-0} + ${f[14]:-0}))"
 }
+# mx_cpu_pct "CPU LINE" "CPU LINE" "OWN USER SYS TICKS" "OWN ..." (before, after)
+#   -> "user system iowait irq softirq steal idle self", % of all CPUs together
+# What qzop itself used in the window counts as idle: the numbers describe the
+# server, not the measurement. "self" is that part, so idle - self is what
+# /proc/stat's own per-CPU lines show on average.
+mx_cpu_pct() {
+	awk -v a="$1" -v b="$2" -v o0="$3" -v o1="$4" 'BEGIN {
+		na = split(a, x, " "); split(b, y, " ")
+		split(o0, p, " "); split(o1, q, " ")
+		u = q[1] - p[1]; s = q[2] - p[2]
+		if (u > y[2] - x[2]) u = y[2] - x[2]
+		if (s > y[4] - x[4]) s = y[4] - x[4]
+		if (u > 0) { y[2] -= u; y[5] += u; own += u }
+		if (s > 0) { y[4] -= s; y[5] += s; own += s }
+		for (i = 2; i <= 9; i++) { d[i] = (y[i] - x[i]); if (d[i] < 0) d[i] = 0; t += d[i] }
+		if (t <= 0) t = 1
+		printf "%.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f\n",
+			(d[2] + d[3]) * 100 / t, d[4] * 100 / t, d[6] * 100 / t,
+			d[7] * 100 / t, d[8] * 100 / t, d[9] * 100 / t, d[5] * 100 / t, own * 100 / t
+	}'
+}
+
 mx_window_sample() {
 	local secs=${1:-2}
 	shift || true
@@ -386,24 +408,7 @@ mx_window_sample() {
 
 	# --- CPU breakdown ----------------------------------------------------
 	# /proc/stat: user nice system idle iowait irq softirq steal [guest..]
-	# What qzop itself used in the window counts as idle: the numbers describe
-	# the server, not the measurement.
-	local cpu_line
-	cpu_line=$(awk -v a="$cpu0" -v b="$cpu1" -v o0="$own0" -v o1="$own1" 'BEGIN {
-		na = split(a, x, " "); split(b, y, " ")
-		split(o0, p, " "); split(o1, q, " ")
-		u = q[1] - p[1]; s = q[2] - p[2]
-		if (u > y[2] - x[2]) u = y[2] - x[2]
-		if (s > y[4] - x[4]) s = y[4] - x[4]
-		if (u > 0) { y[2] -= u; y[5] += u }
-		if (s > 0) { y[4] -= s; y[5] += s }
-		for (i = 2; i <= 9; i++) { d[i] = (y[i] - x[i]); if (d[i] < 0) d[i] = 0; t += d[i] }
-		if (t <= 0) t = 1
-		printf "%.1f %.1f %.1f %.1f %.1f %.1f %.1f\n",
-			(d[2] + d[3]) * 100 / t, d[4] * 100 / t, d[6] * 100 / t,
-			d[7] * 100 / t, d[8] * 100 / t, d[9] * 100 / t, d[5] * 100 / t
-	}')
-	read -r W_CPU_US W_CPU_SY W_CPU_WA W_CPU_HI W_CPU_SI W_CPU_ST W_CPU_ID <<<"$cpu_line"
+	read -r W_CPU_US W_CPU_SY W_CPU_WA W_CPU_HI W_CPU_SI W_CPU_ST W_CPU_ID W_CPU_SELF <<<"$(mx_cpu_pct "$cpu0" "$cpu1" "$own0" "$own1")"
 
 	# --- Interfaces ---------------------------------------------------------
 	W_RX_BPS=() W_TX_BPS=() W_RX_PPS=() W_TX_PPS=() W_RX_DROP=() W_TX_DROP=() W_RX_ERR=() W_TX_ERR=()

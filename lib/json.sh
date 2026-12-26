@@ -192,7 +192,8 @@ live_delta.cpu.system_pct|num|S|
 live_delta.cpu.iowait_pct|num|S|
 live_delta.cpu.softirq_pct|num|S|
 live_delta.cpu.steal_pct|num|S|
-live_delta.cpu.idle_pct|num|S|
+live_delta.cpu.idle_pct|num|S|what qzop itself used while it measured counts as idle here: the average of cpus[].live_delta.idle_pct plus qzop_self_pct
+live_delta.cpu.qzop_self_pct|num|S|of all CPUs together: used by qzop itself while it measured; contained in idle_pct, not in user_pct and system_pct
 live_delta.cpu.busiest_ksoftirqd_pct|num|S|of one core
 live_delta.softnet.packets|int|S|
 live_delta.softnet.dropped|int|S|
@@ -238,7 +239,7 @@ boot_cumulative.dns.stale_answers_at_unix|int|S|when stale_answers was read (at 
 cpus|list:64|S|
 cpus[].cpu|int|S|
 cpus[].live_delta.softirq_pct|num|S|
-cpus[].live_delta.idle_pct|num|S|
+cpus[].live_delta.idle_pct|num|S|as the kernel counts it: what qzop itself used is not idle here
 cpus[].live_delta.softnet_packets|int|S|
 cpus[].live_delta.softnet_dropped|int|S|
 cpus[].live_delta.softnet_squeezed|int|S|
@@ -292,7 +293,7 @@ interfaces[].rx_queues[].live_delta.packets_per_s|int|S|
 interfaces[].rx_queues[].live_delta.no_descriptor|int|S|packets lost because no receive buffer was free
 interfaces[].rx_queues[].live_delta.alloc_failed|int|S|
 interfaces[].rx_queues[].live_delta.cpu_softirq_pct|int|S|of that CPU
-interfaces[].rx_queues[].live_delta.cpu_idle_pct|int|S|
+interfaces[].rx_queues[].live_delta.cpu_idle_pct|int|S|as the kernel counts it: what qzop itself used is not idle here
 interfaces[].rx_queues[].live_delta.cpu_steal_pct|int|S|
 interfaces[].rx_queues[].recent.seconds|int|S|how far back the next two reach, at most 10 hours (the guardian takes a sample every 30 minutes)
 interfaces[].rx_queues[].recent.packets|int|S|

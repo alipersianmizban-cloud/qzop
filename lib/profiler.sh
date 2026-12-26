@@ -1083,6 +1083,7 @@ section_hardware() {
 	m_set cpu/softirq_pct "$W_CPU_SI"
 	m_set cpu/steal_pct "$W_CPU_ST"
 	m_set cpu/idle_pct "$W_CPU_ID"
+	m_set cpu/qzop_self_pct "$W_CPU_SELF"
 	st=OK
 	if fcmp "$W_CPU_ST" ">" 15; then
 		st=CRIT
@@ -2539,7 +2540,7 @@ section_score() {
 	fi
 	printf '\n  %sPrioritised findings%s\n' "$C_BOLD" "$C_RESET"
 	local n=0 cat pts sev title rec phase where
-	while IFS='|' read -r cat pts sev title rec phase; do
+	while IFS='|' read -r cat pts sev title rec phase _; do
 		n=$((n + 1))
 		case "$phase" in
 		2 | 3 | 4 | 5) where="Phase $phase" ;;

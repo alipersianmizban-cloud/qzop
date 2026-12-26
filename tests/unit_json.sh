@@ -69,6 +69,11 @@ eq "only known types" "$(js_fields | cut -d'|' -f2 | grep -vE '^((str|int|num|bo
 eq "scope is S or A, four columns" "$(js_fields | awk -F'|' 'NF != 4 || $3 !~ /^[SA]$/' || true)" ""
 eq "the version in the title" "$(j "$REPO/docs/schema/qzop-status-1.json" 'd["title"]')" "qzop.status $JS_SCHEMA_VERSION"
 no_ "the status document has no findings" grep -q '"findings"' "$REPO/docs/schema/qzop-status-1.json"
+# additive only: every field of the schema 1.2 that hosts already publish
+eq "nothing that schema 1.2 published is gone or has another type" "$(
+	js_fields | cut -d'|' -f1,2 | sort >"$T/now"
+	sort "$REPO/tests/fixtures/schema-1.2-fields.txt" | comm -23 - "$T/now"
+)" ""
 eq "the checker notices an unpublished field" "$(
 	echo '{"x": 1}' >"$T/x"
 	valid status "$T/x" 2>&1 | grep -c 'x: not in the schema' || true
@@ -354,6 +359,28 @@ eq "dns: no second dump" "$(wc -l <"$T/signals")" 1
 	_tm_stale_needed && echo yes
 ) >"$T/out" || true
 eq "dns: a reading of an earlier dnsmasq is not" "$(cat "$T/out")" yes
+
+# ---------------------------------------------------------------------------
+# Idle time: one total with, one without qzop's own use
+# ---------------------------------------------------------------------------
+# two CPUs, 2 s, 100 ticks/s: 400 ticks; qzop used 30 user + 10 system of them
+s0="cpu 1000 0 500 8000 10 0 90 0 0 0"
+s1="cpu 1100 0 560 8200 20 0 110 10 0 0"
+printf '@stat %s\n' "0
+cpu0 500 0 250 4000 5 0 45 0 0 0
+cpu1 500 0 250 4000 5 0 45 0 0 0" "1
+cpu0 560 0 290 4080 10 0 55 5 0 0
+cpu1 540 0 270 4120 10 0 55 5 0 0" >"$T/percpu"
+read -r us sy _ _ _ _ id self <<<"$(mx_cpu_pct "$s0" "$s1" "7 3" "37 13")"
+eq "cpu: idle has qzop's own use, user and system do not" "$us $sy $id $self" "17.5 12.5 60.0 10.0"
+{
+	tm_counters "" 2 <"$T/percpu"
+	printf 'live_delta.cpu.idle_pct\t%s\nlive_delta.cpu.qzop_self_pct\t%s\n' "$id" "$self"
+} | js_render status >"$T/doc"
+yes_ "cpu: valid" valid status "$T/doc"
+eq "cpu: the document's per-CPU average + qzop_self_pct = idle_pct" "$(j "$T/doc" '[[c["live_delta"]["idle_pct"] for c in d["cpus"]], abs(sum(c["live_delta"]["idle_pct"] for c in d["cpus"]) / len(d["cpus"]) + d["live_delta"]["cpu"]["qzop_self_pct"] - d["live_delta"]["cpu"]["idle_pct"]) < 0.15]')" "[[40.0, 60.0], True]"
+eq "cpu: qzop's children are never more than was used" "$(mx_cpu_pct "$s0" "$s1" "0 0" "900 900")" "0.0 0.0 2.5 0.0 5.0 2.5 90.0 40.0"
+eq "cpu: no window" "$(mx_cpu_pct "$s0" "$s0" "0 0" "0 0")" "0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0"
 
 # ---------------------------------------------------------------------------
 # Deadline, with a stubbed audit

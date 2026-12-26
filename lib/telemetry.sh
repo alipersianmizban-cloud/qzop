@@ -316,7 +316,7 @@ tm_sec_host() { # [M]
 	tm_m state.cpu.load5 cpu/load5
 	tm_m state.cpu.load15 cpu/load15
 	tm_m state.cpu.load1_per_core cpu/load_ratio1
-	for v in user system iowait softirq steal idle; do tm_m "live_delta.cpu.${v}_pct" "cpu/${v}_pct"; done
+	for v in user system iowait softirq steal idle qzop_self; do tm_m "live_delta.cpu.${v}_pct" "cpu/${v}_pct"; done
 	tm_m live_delta.cpu.busiest_ksoftirqd_pct cpu/ksoftirqd_max_pct
 	_tm_kb state.memory.total_bytes "${M[mem/total_kb]-}"
 	_tm_kb state.memory.available_bytes "${M[mem/available_kb]-}"
