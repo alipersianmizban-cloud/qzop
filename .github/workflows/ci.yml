@@ -17,6 +17,8 @@ jobs:
           shellcheck -x -s bash qzop install.sh lib/*.sh modules/*.sh tests/*.sh
       - name: bash -n
         run: for f in qzop install.sh lib/*.sh modules/*.sh tests/*.sh; do bash -n "$f"; done
+      - name: commands that go wrong on the fleet's systems (sort -t, sysctl)
+        run: tests/lint_static.sh
 
   unit:
     needs: lint

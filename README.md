@@ -788,6 +788,7 @@ check). New files a module creates must contain `qzop` in their name.
 
 ```bash
 shellcheck -x -s bash qzop install.sh lib/*.sh modules/*.sh tests/*.sh
+tests/lint_static.sh       # command lines that go wrong on the fleet's systems (sort -t, sysctl --system)
 sudo tests/unit_kernel.sh  # pure calculations, boot-order simulation, mocked /proc/sys, udev text
 tests/unit_dns.sh          # fake resolvers (Iran poisoning, SERVFAIL, dead), selection, dnsmasq stats, mocked x-ui.db
 tests/unit_tunnels.sh      # PMTU search vs a scripted ping, mtu math, TOML patching, planning gates, IDLE-BURNING
