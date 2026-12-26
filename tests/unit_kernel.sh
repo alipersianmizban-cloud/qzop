@@ -160,6 +160,56 @@ eq "boot winner somaxconn" "${KZ_BOOT_VAL[net.core.somaxconn]}" 65535
 eq "boot winner rmem_max (vendor file wins)" "${KZ_BOOT_VAL[net.core.rmem_max]}" 1
 eq "boot winner source" "${KZ_BOOT_SRC[net.core.rmem_max]#"$R"}" /usr/lib/sysctl.d/99-zz-vendor.conf:1
 
+# --- /etc/sysctl.conf: read at boot only through a link in sysctl.d ---------------
+# 24.04 links it as 99-sysctl.conf. 26.04 does not, and systemd-sysctl never
+# reads the file itself: a setting that is only there is gone after a reboot.
+B=$T/boot
+export QZOP_KZ_ROOT=$B QZOP_PROC_SYS=$T/bproc
+mkdir -p "$B/etc/sysctl.d" "$B/usr/lib/sysctl.d" "$B/run/sysctl.d"
+for k in net/ipv4/ip_forward net/ipv4/tcp_keepalive_time net/core/somaxconn vm/overcommit_memory net/ipv4/conf/eth0/rp_filter kernel/sysrq; do
+	mkdir -p "$T/bproc/${k%/*}"
+	echo 0 >"$T/bproc/$k"
+done
+boot_files() { kz_sysctl_files "" | sed "s|$B||" | tr '\n' ' '; }
+lost() { # what the WARN says, after the simulation the plan and the verify make
+	kz_boot_simulate ""
+	kz_sysctl_lost "$B/etc/sysctl.d/99-qzop-net.conf" | kz_lost_text
+}
+printf 'net.core.somaxconn = 65535\n' >"$B/etc/sysctl.d/99-qzop-net.conf"
+printf 'net.ipv4.ip_forward = 1\nnet.core.somaxconn = 128\n' >"$B/etc/sysctl.conf"
+conf_sum=$(sha256sum <"$B/etc/sysctl.conf")
+ln -s ../sysctl.conf "$B/etc/sysctl.d/99-sysctl.conf"
+eq "24.04 (linked): /etc/sysctl.conf is read, last" "$(boot_files)" "/etc/sysctl.d/99-qzop-net.conf /etc/sysctl.d/99-sysctl.conf /etc/sysctl.conf "
+kz_boot_simulate ""
+eq "24.04: and wins" "${KZ_BOOT_VAL[net.core.somaxconn]}/${KZ_BOOT_VAL[net.ipv4.ip_forward]:-}" 128/1
+eq "24.04: no warning" "$(lost)" ""
+eq "24.04: its line that undoes ours is a conflict" "$(kz_find_conflicts "$B/etc/sysctl.d/99-qzop-net.conf" | cut -f2,3)" $'2\tnet.core.somaxconn'
+ln -sfn /dev/null "$B/etc/sysctl.d/99-sysctl.conf"
+eq "24.04, link masked by the admin: not read" "$(boot_files | grep -c '/etc/sysctl.conf' || true)" 0
+rm "$B/etc/sysctl.d/99-sysctl.conf"
+eq "26.04 (no link): not in the boot order" "$(boot_files)" "/etc/sysctl.d/99-qzop-net.conf "
+kz_boot_simulate ""
+eq "26.04: the simulation ignores its values" "${KZ_BOOT_VAL[net.core.somaxconn]}/${KZ_BOOT_VAL[net.ipv4.ip_forward]:-unset}" 65535/unset
+eq "26.04: a line there is no boot conflict, so it is not edited" "$(kz_find_conflicts "$B/etc/sysctl.d/99-qzop-net.conf")" ""
+yes_ "26.04: ip_forward only there: a warning names it" grep -q '^1 setting(s) only in /etc/sysctl.conf.*: net.ipv4.ip_forward = 1$' <<<"$(lost)"
+echo 65535 >"$T/bproc/net/core/somaxconn"
+KZ_V_FAIL=0 KZ_V_WARN=0
+_kz_v_sysctl >"$T/out"
+eq "... and the verify counts it as a warning, not as a failure" "$KZ_V_FAIL/$KZ_V_WARN" 0/1
+yes_ "... and names it" grep -q 'WARN.*net.ipv4.ip_forward = 1' "$T/out"
+printf 'net.ipv4.ip_forward=1\n' >"$B/etc/sysctl.d/60-admin.conf"
+eq "26.04: the same setting in sysctl.d as well: no warning" "$(lost)" ""
+printf 'net.ipv4.ip_forward=0\n' >"$B/etc/sysctl.d/60-admin.conf"
+yes_ "26.04: another value there: the warning says which one wins" grep -q 'ip_forward = 1 (at boot 0 from .*/60-admin.conf)' <<<"$(lost)"
+rm "$B/etc/sysctl.d/60-admin.conf"
+eq "the file itself is never changed" "$(sha256sum <"$B/etc/sysctl.conf")" "$conf_sum"
+printf 'net.ipv4.conf.*.rp_filter = 2\n-net.ipv4.conf.all.rp_filter\n' >"$B/usr/lib/sysctl.d/50-default.conf"
+printf 'net.ipv4.conf.eth0.rp_filter = 2\nnet.ipv4.tcp_tw_recycle = 1\nvm/overcommit_memory = 1\n# kernel.sysrq = 1\n' >"$B/etc/sysctl.conf"
+eq "26.04: a pattern covers it, a key this kernel lacks and a comment do not count" "$(lost | sed 's/.*: //')" "vm.overcommit_memory = 1"
+rm "$B/etc/sysctl.conf"
+eq "26.04 without the file: nothing" "$(boot_files)$(lost)" "/usr/lib/sysctl.d/50-default.conf /etc/sysctl.d/99-qzop-net.conf "
+export QZOP_KZ_ROOT=$R
+
 # --- mocked /proc/sys -----------------------------------------------------------
 P=$T/proc
 mkdir -p "$P/net/core" "$P/net/ipv4" "$P/fs"

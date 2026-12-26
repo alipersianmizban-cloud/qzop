@@ -375,10 +375,53 @@ kz_sysctl_files() {
 	if ((${#list[@]})); then
 		printf '%s\n' "${list[@]}" | LC_ALL=C sort -t $'\t' -k1,1 | cut -f2
 	fi
-	# procps `sysctl --system` reads /etc/sysctl.conf last (Debian also links
-	# it as 99-sysctl.conf, which sorts after 99-qzop-net.conf): it always wins.
-	[[ -f "$QZOP_KZ_ROOT/etc/sysctl.conf" ]] && printf '%s\n' "$QZOP_KZ_ROOT/etc/sysctl.conf"
+	# /etc/sysctl.conf is no part of sysctl.d. Ubuntu 24.04 links it there
+	# (99-sysctl.conf, after 99-qzop-net.conf) and `sysctl -p` reads it as well:
+	# it wins. Ubuntu 26.04 has no such link: nothing reads it at boot.
+	[[ -f "$QZOP_KZ_ROOT/etc/sysctl.conf" ]] || return 0
+	for f in "${list[@]#*$'\t'}"; do
+		if [[ -L "$f" && "$f" -ef "$QZOP_KZ_ROOT/etc/sysctl.conf" ]]; then
+			printf '%s\n' "$QZOP_KZ_ROOT/etc/sysctl.conf"
+			break
+		fi
+	done
 	return 0
+}
+
+# kz_sysctl_lost OURS (after kz_boot_simulate with the same file)
+#   -> "key<TAB>value<TAB>value at boot<TAB>its file"
+# for every line of an /etc/sysctl.conf that nothing reads at boot and that no
+# loaded file replaces: in effect now perhaps (sysctl -p), gone with the next
+# reboot. No file = none sets the key. What qzop manages is not lost. A linked
+# sysctl.conf wins the simulation, so none of its lines ever shows here.
+kz_sysctl_lost() {
+	local conf=$QZOP_KZ_ROOT/etc/sysctl.conf k v g src
+	local -A want=()
+	[[ -f "$conf" ]] || return 0
+	while IFS=$'\t' read -r _ _ k v; do want[$k]=$v; done < <(_kz_parse_sysctl "$conf")
+	for k in "${!want[@]}"; do
+		v=${want[$k]} src=${KZ_BOOT_SRC[$k]:-}
+		[[ "${KZ_BOOT_VAL[$k]:-}" != "$v" && "${src%:*}" != "$1" ]] || continue
+		# a key this kernel does not have is no loss (conntrack may load later)
+		[[ "$k" == *'*'* || "$k" == net.netfilter.* || -e "$(kz_sys_path "$k")" ]] || continue
+		if [[ -z "$src" ]]; then
+			for g in "${!KZ_BOOT_VAL[@]}"; do
+				# shellcheck disable=SC2053  # a pattern, as systemd-sysctl has them
+				[[ "$g" == *'*'* && "$k" == $g && "${KZ_BOOT_VAL[$g]}" == "$v" ]] && continue 2
+			done
+		fi
+		printf '%s\t%s\t%s\t%s\n' "$k" "$v" "${KZ_BOOT_VAL[$k]:--}" "${src%:*}"
+	done | LC_ALL=C sort
+	return 0
+}
+
+# kz_lost_text < kz_sysctl_lost -> one sentence, nothing for no line
+kz_lost_text() {
+	awk -F'\t' '
+		{ s = s (NR > 1 ? ", " : "") $1 " = " $2 ($4 == "" ? "" : " (at boot " $3 " from " $4 ")") }
+		END {
+			if (NR) printf "%d setting(s) only in /etc/sysctl.conf, which this system does not read at boot: they do not survive a reboot. Put what you need into /etc/sysctl.d/60-admin.conf: %s\n", NR, s
+		}'
 }
 
 # kz_boot_assignments [VIRTUAL_OURS] -> every assignment, in boot order
@@ -516,6 +559,7 @@ declare -gA KZ_FILE=()       # path -> rendered content ("" = not managed)
 declare -ga KZ_FILE_ORDER=()
 declare -ga KZ_CONFLICTS=()  # "file<TAB>line<TAB>key<TAB>value<TAB>ours"
 declare -ga KZ_NOTES=()
+KZ_LOST="" # kz_lost_text: settings the next reboot takes away
 declare -ga KZ_UNITS=() KZ_PIDS=()
 declare -gA KZ_UNIT_BEFORE=() KZ_PID_BEFORE=() KZ_PID_NAME=() KZ_RPS_BEFORE=()
 KZ_PLANNED=0 KZ_WINDOW=3 KZ_RATE_OPT="" KZ_RPS_FORCE=0
@@ -529,7 +573,7 @@ KZ_PAM_SOFT=1024 KZ_SD_SOFT=1024
 _kz_reset() {
 	KZ_KEYS=() KZ_T=() KZ_WHY=() KZ_BEFORE=() KZ_STATE=() KZ_PREFIX=()
 	KZ_TXQ=() KZ_TXQ_BEFORE=() KZ_TXQ_WHY=() KZ_QD_BEFORE=() KZ_QDISC_IFACES=() KZ_QDISC_SKIP=() KZ_QDISC_REFUSED=()
-	KZ_FILE=() KZ_FILE_ORDER=() KZ_CONFLICTS=() KZ_NOTES=()
+	KZ_FILE=() KZ_FILE_ORDER=() KZ_CONFLICTS=() KZ_NOTES=() KZ_LOST=""
 	KZ_RES_BEFORE="" KZ_RES_FOREIGN=""
 	KZ_UNITS=() KZ_PIDS=() KZ_UNIT_BEFORE=() KZ_PID_BEFORE=() KZ_PID_NAME=() KZ_RPS_BEFORE=()
 	KZ_PAM_SOFT=$KZ_SOFT_FLOOR KZ_SD_SOFT=$KZ_SOFT_FLOOR
@@ -1866,6 +1910,8 @@ kernel_plan() {
 	while IFS= read -r c; do
 		[[ -n "$c" ]] && KZ_CONFLICTS+=("$c")
 	done < <(kz_find_conflicts "$tmp")
+	kz_boot_simulate "$tmp"
+	KZ_LOST=$(kz_sysctl_lost "$tmp" | kz_lost_text)
 	rm -f -- "$tmp"
 
 	KZ_PLANNED=1
@@ -1993,6 +2039,7 @@ _kz_print_plan() {
 	for s in "${KZ_NOTES[@]}"; do
 		printf '  %sNOTE%s %s\n' "$C_CYAN" "$C_RESET" "$s"
 	done
+	[[ -z "$KZ_LOST" ]] || printf '  %sWARN%s %s\n' "$C_YELLOW" "$C_RESET" "$KZ_LOST"
 	printf '\n'
 	return 0
 }
@@ -2263,6 +2310,9 @@ _kz_v_sysctl() {
 			_kz_vrow "$(_kz_dk "$k")" "$before" "$live" "$b" OK
 		fi
 	done < <(_kz_parse_sysctl "$f")
+	# the admin's own settings; a warning, qzop does not edit that file
+	k=$(kz_sysctl_lost "$f" | kz_lost_text)
+	[[ -z "$k" ]] || _kz_vrow "/etc/sysctl.conf" "-" "not read at boot" "NO" WARN "$k"
 	local locked
 	locked=$(sed -n 's/^# qzop-locked: *//p' "$f" 2>/dev/null | head -n1)
 	for k in $locked; do

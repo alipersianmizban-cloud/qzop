@@ -276,9 +276,13 @@ Safety properties:
   loads the drop-ins, and `udevadm control --reload` loads the rules without re-triggering devices.
   qdiscs are replaced only when they are kernel defaults. An admin's `htb`/`tbf`/`cake` is left alone.
 - **Boot-order aware.** Every `sysctl.d` directory is simulated in boot order, plus
-  `/etc/sysctl.conf`, which `procps` applies last. A line that would undo the
+  `/etc/sysctl.conf` where a `sysctl.d` entry links to it (Ubuntu 24.04's
+  `99-sysctl.conf`; there it wins). A line that would undo the
   tuning at the next boot is commented out (`# qzop-disabled …`) when it is in
   an admin file under `/etc`; rollback restores it. Conflicts in package files are reported.
+  Ubuntu 26.04 has no such link and never reads `/etc/sysctl.conf` at boot: qzop leaves
+  the file alone and a WARN names the settings that are only there and so do not
+  survive a reboot (for example `net.ipv4.ip_forward`). Put those into `/etc/sysctl.d/60-admin.conf`.
 - **Closed-loop verify** reads the kernel back (`/proc/sys`, `tc qdisc show`,
   `tx_queue_len`, `rps_cpus`, `systemctl show`, `/proc/<pid>/limits`) and prints
   a Before / Live / Boot table. A failure triggers an automatic rollback.

@@ -20,9 +20,10 @@ T0=$(mktemp /tmp/qzop-smoke.XXXXXX)
 # Ubuntu 26.04 ships no /etc/sysctl.conf (procps defaults live in
 # /usr/lib/sysctl.d): the phases below that need an admin file get a
 # stand-in, removed again at exit
-SYSCTL_CONF_MADE=0
+SYSCTL_CONF_MADE=0 SYSCTL_LINK_MADE=0
 cleanup() {
 	rm -f -- "$T0" "$T0.out" "$T0.sysctl" "$T0.rc" "$T0.bad" "$T0.ping" "$T0.audit" "$T0.status"
+	((SYSCTL_LINK_MADE)) && rm -f -- /etc/sysctl.d/99-sysctl.conf
 	((SYSCTL_CONF_MADE)) && rm -f -- /etc/sysctl.conf
 	[[ "$(type -t bh_teardown)" == function ]] && bh_teardown
 	return 0
@@ -133,6 +134,18 @@ else
 	cp -p /etc/sysctl.conf "$T0.sysctl"
 	printf 'net.core.somaxconn = 4096\n' >>/etc/sysctl.conf # an admin line that would undo us at boot
 	conf_sha=$(sha256sum /etc/sysctl.conf | awk '{print $1}')
+	if [[ ! /etc/sysctl.d/99-sysctl.conf -ef /etc/sysctl.conf ]]; then
+		# 26.04: nothing reads the file at boot. A setting that is only there is
+		# reported and the file is not edited ...
+		printf 'kernel.panic = 12\n' >>/etc/sysctl.conf
+		conf_sha=$(sha256sum /etc/sysctl.conf | awk '{print $1}')
+		"$QZ" --tune-kernel --dry-run --window 1 >"$T0.out" 2>&1 || bad "kernel dry-run failed: $(tail -3 "$T0.out")"
+		grep -q 'WARN.*only in /etc/sysctl.conf.*kernel.panic = 12' "$T0.out" && ! grep -q '/etc/sysctl.conf:' "$T0.out" &&
+			ok "unlinked /etc/sysctl.conf: a warning names the lost key, no boot conflict"
+		# ... with 24.04's link it is read, and wins
+		ln -s ../sysctl.conf /etc/sysctl.d/99-sysctl.conf
+		SYSCTL_LINK_MADE=1
+	fi
 	touch "$T0"
 	"$QZ" --tune-kernel --dry-run --window 1 >"$T0.out" 2>&1 || bad "kernel dry-run failed: $(tail -3 "$T0.out")"
 	grep -q 'Phase 2 kernel plan' "$T0.out" && [[ ! -e "$KF" ]] &&
@@ -191,6 +204,8 @@ else
 	fi
 	# leave the host exactly as we found it
 	cat "$T0.sysctl" >/etc/sysctl.conf
+	((!SYSCTL_LINK_MADE)) || rm -f -- /etc/sysctl.d/99-sysctl.conf
+	SYSCTL_LINK_MADE=0
 fi
 
 # ---------------------------------------------------------------------------

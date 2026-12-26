@@ -224,6 +224,7 @@ _cv_rows_kernel() {
 	else
 		_cv_row kernel "kernel, limits" ok "${#KZ_KEYS[@]} settings as saved$( ((locked)) && echo ", $locked of them the host's (container)")"
 	fi
+	[[ -z "$KZ_LOST" ]] || _cv_row kernel "/etc/sysctl.conf" warning "$KZ_LOST"
 	while IFS= read -r i; do
 		[[ -n "$i" ]] || continue
 		n=$(ra_fq_nodes "$i" | ra_fq_min)
@@ -473,6 +474,7 @@ _cv_table() { # dry|run
 			todo) c=$C_YELLOW label="would change" ;;
 			converged) c=$C_GREEN ;;
 			failed) c=$C_RED ;;
+			warning) c=$C_YELLOW ;;
 			esac
 			printf '  %-10s %-26s %s%-12s%s %s\n' "$([[ "$st" == "$prev" ]] || echo "$st")" "$name" "$c" "$label" "$C_RESET" "$d"
 			prev=$st
