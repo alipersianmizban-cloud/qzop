@@ -363,10 +363,64 @@ if [[ $EUID -eq 0 ]]; then
 qzop-nicring: missing on lo: rule 7777: from 192.0.2.77 lookup 200
 qzop-nicring: missing on lo: route 192.0.2.88 via 192.0.2.77
 rc 1"
+	# a driver without memory: the device is closed, tells the old sizes, and
+	# opens again only with a ring of 256
+	mkdir -p "$T/ip" "$T/sys/e0" "$T/proc/sys/vm"
+	cat >"$T/ip/ip" <<EOF
+#!/bin/bash
+[[ "\$*" == "link set dev e0 up" ]] || exit 0
+read -r rx _ <"$ET/e0.ring"
+((rx <= \$(cat "$T/fits"))) || exit 2
+echo 1 >"$T/sys/e0/carrier"
+echo 0x1003 >"$T/sys/e0/flags"
+EOF
+	chmod +x "$T/ip/ip"
+	QZOP_TEST_SYSNET=$T/sys nr_revert_script e0 "$T/bin/ethtool" 1024 512 "" "" "" "" "" >"$T/revert3.sh"
+	closed() { # RING FITS -> rc of the script
+		local rc=0
+		rm -f "$T/sys/e0/carrier" "$T/proc/sys/vm"/*
+		echo 0x1002 >"$T/sys/e0/flags"
+		echo "$1 512 4096 4096" >"$ET/e0.ring"
+		echo "$2" >"$T/fits"
+		: >"$T/nr/run/qzop-nicring.state"
+		env -i PATH="$T/ip:/usr/sbin:/usr/bin:/sbin:/bin" bash "$T/revert3.sh" >"$T/out" 2>&1 || rc=$?
+		echo "$rc $(cut -d' ' -f1 "$ET/e0.ring") $(cat "$T/sys/e0/carrier" 2>/dev/null || echo closed) $(ls "$T/nr/run")"
+	}
+	eq "closed device, right sizes, memory there: opened, done" "$(closed 1024 1024)" "0 1024 1 "
+	eq "closed device: no memory for 1024: smaller rings until it opens, rc 2" "$(closed 1024 256)" "2 256 1 "
+	yes_ "... memory was freed and compacted first" test -s "$T/proc/sys/vm/compact_memory" -a -s "$T/proc/sys/vm/drop_caches"
+	yes_ "... and it says so" grep -q 'only with rings 256 512' "$T/out"
+	eq "closed device that never opens: not done, the state stays for the timer" "$(sed -i 's/n <= 40/n <= 4/' "$T/revert3.sh" && closed 1024 0 | cut -d' ' -f1,3-)" "1 closed qzop-nicring.state
+qzop-nicring.state.lock"
+	rm -f "$T/nr/run"/*
 	eq "boot script: the NIC is up: nothing to do" "$("${E[@]}" "$T/boot.sh")" "qzop-nicring: lo is up with rings 1024 512 (wanted 2048 512)"
 	nr_boot_script 02:de:ad:be:ef:01 "$T/bin/ethtool" 2048 512 1024 512 0 >"$T/boot.sh"
 	eq "boot script: no such NIC (another machine's image)" "$("${E[@]}" "$T/boot.sh")" "qzop-nicring: no network interface with the address 02:de:ad:be:ef:01"
 fi
+
+# ---------------------------------------------------------------------------
+# --revert of a kept change: the udev rule goes unless the rings are not back
+# ---------------------------------------------------------------------------
+rv() ( # RC of the way back -> rc of --revert, what is left in /etc
+	require_root() { :; }
+	qz_enable_file_log() { :; }
+	qz_lock_acquire() { :; }
+	bk_collect_roots() { :; }
+	backup_create() { :; }
+	_nr_reload() { :; }
+	nr_ring_restore() { return "$back"; }
+	back=$1 rc=0
+	export QZOP_NR_ROOT=$T/rv
+	mkdir -p "$T/rv/etc/udev/rules.d" "$T/rv/run"
+	nr_meta() { cat >/dev/null; case "$1" in dev) echo lo ;; before) echo 1024 ;; *) echo 512 ;; esac; }
+	: >"$(nr_path "$NR_F_RULE")"
+	(nicring_revert) >"$T/out" 2>&1 || rc=$?
+	echo "$rc $(ls "$T/rv/etc/udev/rules.d")"
+)
+eq "--revert: the old rings, no rule" "$(rv 0)" "0 "
+eq "--revert with no memory for the old rings: no rule either, a reboot sets them" "$(rv 2)" "1 "
+yes_ "... and it says so" grep -q 'The next reboot sets them' "$T/out"
+eq "--revert that did not work: the rule stays, so it can be tried again" "$(rv 1)" "1 99-qzop-nicring.rules"
 
 # ---------------------------------------------------------------------------
 # Rollback: one change per interface, not one reset for RX and one for TX

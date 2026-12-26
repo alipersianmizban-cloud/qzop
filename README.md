@@ -364,6 +364,10 @@ sudo qzop --nic-ring --verify    # a day later: the loss before and after
    (`/etc/udev/rules.d/99-qzop-nicring.rules`). `qzop-nicring-boot.service` then
    watches the NIC: if it is not up after a minute, the old size returns and the rule is
    switched off.
+5. If the driver closed the NIC because there is no memory even for the old rings,
+   the way back frees and compacts memory and, after three attempts, asks for
+   smaller rings (down to 128) until the link is up: a small ring loses packets, no
+   link loses the server. qzop says so; the old size returns with a reboot.
 
 `--nic-ring --revert`, `--rollback` and `--uninstall --purge` restore the old
 rings, with the same script and another NIC reset. A plain `--uninstall` removes

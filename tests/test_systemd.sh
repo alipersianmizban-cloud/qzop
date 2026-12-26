@@ -1448,7 +1448,7 @@ t_converge() {
 	"$BIN" --converge --yes >"$T/out" 2>&1 || bad "record for the new commit: rc $?"
 	strict_noop "update to the commit that is installed" "$BIN" --update --from "$T/new.tar.gz"
 	"$BIN" --status --json >"$T/j" 2>"$T/err" || bad "status --json: rc $?"
-	must "JSON: commit and converge result" [ "$(jd "$T/j" '[d["schema_version"], d["qzop_commit"], d["converge"]["result"], d["converge"]["current"], d["converge"]["failed_steps"]]')" == "['1.1', '$(rgit rev-parse HEAD)', 'ok', True, []]" ]
+	must "JSON: commit and converge result" [ "$(jd "$T/j" '[d["schema_version"], d["qzop_commit"], d["converge"]["result"], d["converge"]["current"], d["converge"]["failed_steps"]]')" == "['1.2', '$(rgit rev-parse HEAD)', 'ok', True, []]" ]
 
 	# (3) other evidence than at the first run: what is saved stays
 	n=$(saved net.core.rmem_max)
