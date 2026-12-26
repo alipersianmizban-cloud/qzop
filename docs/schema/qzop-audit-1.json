@@ -1,5 +1,5 @@
 {"$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "qzop.audit 1.2",
+  "title": "qzop.audit 1.3",
   "type": "object",
   "required": ["schema", "schema_version", "qzop_version", "qzop_commit", "qzop_ref", "generated_at", "generated_at_unix", "source", "refresh_interval_s", "window_s", "duration_ms", "complete", "errors", "truncated", "converge", "host", "health", "config", "state", "live_delta", "boot_cumulative", "cpus", "interfaces", "tunnels", "findings", "audit"],
   "properties": {
@@ -186,7 +186,7 @@
             "used_pct": {"type": ["number", "null"]}
           }},
         "dns": {"type": "object",
-          "required": ["service_active", "resolv_conf_ok", "cache_answers", "cache_latency_ms", "upstream", "upstream_answers", "upstream_latency_ms", "answered_without_waiting_pct", "stale_pct"],
+          "required": ["service_active", "resolv_conf_ok", "cache_answers", "cache_latency_ms", "upstream", "upstream_answers", "upstream_latency_ms", "answered_without_waiting_pct", "stale_pct", "intercepted"],
           "properties": {
             "service_active": {"type": ["boolean", "null"]},
             "resolv_conf_ok": {"description": "the first nameserver is the local cache", "type": ["boolean", "null"]},
@@ -196,7 +196,8 @@
             "upstream_answers": {"type": ["boolean", "null"]},
             "upstream_latency_ms": {"type": ["number", "null"]},
             "answered_without_waiting_pct": {"description": "from cache or stale cache, since dnsmasq started", "type": ["number", "null"]},
-            "stale_pct": {"description": "the stale part of it", "type": ["number", "null"]}
+            "stale_pct": {"description": "the stale part of it", "type": ["number", "null"]},
+            "intercepted": {"description": "a DNS query to 192.0.2.1, an address no server has, was answered: the network answers in place of every resolver, so another upstream does not help. Measured about every 30 min; null = not asked (not an Iran network, no local cache, no python3, --quick)", "type": ["boolean", "null"]}
           }},
         "ssh": {"type": "object",
           "required": ["failed_logins_per_hour", "failed_logins_sampled", "sample_hours", "source_count"],

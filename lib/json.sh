@@ -26,7 +26,7 @@
 [[ -n "${_QZOP_JSON_LOADED:-}" ]] && return 0
 _QZOP_JSON_LOADED=1
 
-JS_SCHEMA_VERSION="1.2"
+JS_SCHEMA_VERSION="1.3"
 : "${JS_MAX_BYTES:=65536}"
 
 # PATH | TYPE | SCOPE | DESCRIPTION
@@ -156,6 +156,7 @@ state.dns.upstream_answers|bool|S|
 state.dns.upstream_latency_ms|num|S|
 state.dns.answered_without_waiting_pct|num|S|from cache or stale cache, since dnsmasq started
 state.dns.stale_pct|num|S|the stale part of it
+state.dns.intercepted|bool|S|a DNS query to 192.0.2.1, an address no server has, was answered: the network answers in place of every resolver, so another upstream does not help. Measured about every 30 min; null = not asked (not an Iran network, no local cache, no python3, --quick)
 state.ssh.failed_logins_per_hour|num|S|from btmp, over at most the last 24 hours
 state.ssh.failed_logins_sampled|int|S|
 state.ssh.sample_hours|num|S|

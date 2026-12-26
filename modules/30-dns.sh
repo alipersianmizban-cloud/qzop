@@ -45,6 +45,14 @@ qz_module_register dns 3 --tune-dns ready "Smart local DNS cache (dnsmasq) + tra
 # users ask for). Kharej exits use them only when no unfiltered resolver is
 # healthy. Quad9 9.9.9.10 / AdGuard 94.140.14.140 are their unfiltered twins.
 : "${QZOP_DNS_FILTERING:=9.9.9.9 149.112.112.112 9.9.9.11 149.112.112.11 94.140.14.14 94.140.15.15 94.140.14.15 94.140.15.16 1.1.1.2 1.0.0.2 1.1.1.3 1.0.0.3 208.67.222.123 208.67.220.123 185.228.168.9 185.228.169.9 185.228.168.168 76.76.2.1 76.76.2.2}"
+# Anycast resolvers of the public DNS services, whoever configured them: what
+# answers falsely for one of these is the network, not a datacenter's resolver.
+: "${QZOP_DNS_PUBLIC:=1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4 9.9.9.10 149.112.112.10 94.140.14.140 94.140.14.141 208.67.222.222 208.67.220.220 4.2.2.1 4.2.2.2 4.2.2.3 4.2.2.4 64.6.64.6 64.6.65.6 77.88.8.8 77.88.8.1 76.76.2.0 76.76.10.0 185.222.222.222 45.11.45.11 2606:4700:4700::1111 2606:4700:4700::1001 2001:4860:4860::8888 2001:4860:4860::8844}"
+# An address no server can have (RFC 5737). When a DNS query to it is answered,
+# something on the way answers in place of every server.
+: "${QZOP_DNS_PROBE_ADDR:=192.0.2.1}"
+: "${QZOP_DNS_PROBE_FILE:=/run/qzop/dns-intercept}" # "EPOCH 0|1", the last result
+QZ_DNS_PROBE_AGE=2100 # s a tick uses it; the full verify measures it every 30 min
 
 DZ_F_CONF=/etc/dnsmasq.d/99-qzop-dns.conf
 DZ_F_RESOLVED=/etc/systemd/resolved.conf.d/99-qzop-dns.conf
@@ -726,6 +734,11 @@ dz_nowait() {
 # last resort: used only when no unfiltered resolver is healthy, and the
 # current upstreams are not kept while one of them filters and an
 # unfiltered one is healthy.
+# "public" is decided by the address: qzop's own upstreams and resolv.conf's
+# servers arrive as "current", and 8.8.8.8 stays a public resolver there. On an
+# Iran network a poisoned one is no candidate. Where nothing clean answers at
+# all, upstreams in use that do answer are kept as they are: the other servers
+# give the same answers, a change would only flush the cache.
 # TSV: spec kind sent ok timeout servfail refused other median avg jitter poison poison_ip tcp
 # Output lines:
 #   verdict <spec> <healthy|poisoned|blocked|errors|slow> <detail>
@@ -734,15 +747,19 @@ dz_nowait() {
 #   why <text>
 dz_select() {
 	local iran=$1 existing=${2:-} filtering=${3-$QZOP_DNS_FILTERING}
-	awk -F'\t' -v iran="$iran" -v existing="$existing" -v filtering="$filtering" '
+	awk -F'\t' -v iran="$iran" -v existing="$existing" -v filtering="$filtering" \
+		-v public="$QZOP_DNS_CANDIDATES $QZOP_DNS_PUBLIC $QZOP_DNS_FILTERING" '
+	BEGIN { k = split(public, w, " "); while (k > 0) ispub[w[k--]] = 1 }
 	function healthy(i) { return ok[i] == sent[i] && sent[i] > 0 }
+	function answers(i) { return sent[i] > 0 && ok[i] >= sent[i] - 1 && sf[i] == 0 && rf[i] == 0 }
 	# for KEEPING current upstreams: one lost UDP packet is not a reason to
 	# rewrite the config and restart the cache (idempotent re-runs)
-	function nearly(i) { return sent[i] > 0 && ok[i] >= sent[i] - 1 && sf[i] == 0 && rf[i] == 0 && (pz[i] == "-" || (iran == 1 && kind[i] == "current")) }
+	function nearly(i) { return answers(i) && (pz[i] == "-" || (iran == 1 && kind[i] == "current")) }
 	{
 		n++; spec[n] = $1; kind[n] = $2; sent[n] = $3 + 0; ok[n] = $4 + 0; to[n] = $5 + 0
 		sf[n] = $6 + 0; rf[n] = $7 + 0; oth[n] = $8 + 0; med[n] = $9 + 0; jit[n] = $11 + 0
 		pz[n] = $12; pip[n] = $13; tcp[n] = $14; idx[$1] = n
+		if ($1 in ispub) kind[n] = "public"
 	}
 	END {
 		nf = split(filtering, fl, " ")
@@ -772,6 +789,21 @@ dz_select() {
 		if (iran == 1 && cp < 2)
 			for (i = 1; i <= n; i++)
 				if (verdict[i] == "poisoned" && kind[i] == "current") cand[++c] = i
+		ne = split(existing, ex, " ")
+		if (iran == 1 && cp == 0) {
+			fp = 0 # poisoned public ones among those in use, all of which answer
+			for (k = 1; k <= ne; k++) {
+				i = idx[ex[k]]
+				if (!i || !answers(i)) { fp = 0; break }
+				if (pz[i] != "-" && kind[i] == "public") fp++
+			}
+			if (fp) {
+				for (k = 1; k <= ne; k++) printf "pick\t%s\n", ex[k]
+				print "mode\tkeep"
+				print "why\tNOT healthy: no resolver gives unfalsified answers here, not even the public ones (DNS intercepted on the way). The current upstreams answer and are kept: another server would not help"
+				exit
+			}
+		}
 		if (c == 0) {
 			print "mode\tnone"
 			if (iran == 1)
@@ -793,18 +825,19 @@ dz_select() {
 		# and are not clearly slower than the best candidate (idempotent re-runs).
 		# The band is wide on purpose: a 3-query median jitters by 10+ ms, and
 		# upstream speed only matters on a cache miss.
-		ne = split(existing, ex, " ")
 		keep = (ne > 0)
-		worst = 0
+		worst = 0; fp = 0
 		for (k = 1; k <= ne; k++) {
 			i = idx[ex[k]]
 			if (!i || !nearly(i) || (filt[i] && unf > 0)) { keep = 0; break }
 			if (med[i] > worst) worst = med[i]
+			if (pz[i] != "-") fp++
 		}
 		if (keep && (worst <= best * 2 || worst - best <= 30)) {
 			for (k = 1; k <= ne; k++) printf "pick\t%s\n", ex[k]
 			print "mode\tkeep"
-			printf "why\tcurrent upstreams still healthy (worst median %.1f ms vs best %.1f ms)\n", worst, best
+			printf "why\tcurrent upstreams still %s (worst median %.1f ms vs best %.1f ms)\n", \
+				(fp ? "answer, " fp " of " ne " with falsified answers for blocked names" : "healthy"), worst, best
 			exit
 		}
 		np = 0; pub = 0
@@ -871,6 +904,41 @@ dz_stats_complete() { grep -Eq 'server [^ ]+: queries sent'; }
 
 # Value of KEY from dz_parse_stats output
 dz_stat() { awk -F= -v k="$1" '$1 == k { print $2; exit }' <<<"$2"; }
+
+# An Iran network: what the audit made of this server, else what an earlier run
+# recorded in the config
+_dz_iran_here() {
+	if [[ "$(m_get role/confidence)" != low ]]; then
+		case "$(m_get role/detected)" in
+		iran-relay) return 0 ;;
+		kharej-exit) return 1 ;;
+		esac
+	fi
+	grep -q '^# Evidence: .*Iran network rules' "$(dz_path "$DZ_F_CONF")" 2>/dev/null
+}
+
+# dz_intercepted MAX_AGE [save] -> 1 = a server that does not exist answered a
+# DNS query, 0 = it did not (one query, 1 s). Nothing = not asked: only an Iran
+# network has a reason to. A result younger than MAX_AGE s is used again; with
+# "save" a new one is kept for the next caller.
+dz_intercepted() {
+	local at="" was="" r now=$EPOCHSECONDS
+	have python3 && _dz_iran_here || return 0
+	{ read -r at was <"$QZOP_DNS_PROBE_FILE"; } 2>/dev/null || true
+	[[ "$was" == [01] ]] && is_uint "$at" || at=0 was=""
+	if [[ -n "$was" ]] && ((now >= at && now - at < $1)); then
+		echo "$was"
+		return 0
+	fi
+	r=$(dz_query "$QZOP_DNS_PROBE_ADDR" "$QZOP_DNS_TEST_DOMAIN" 1)
+	# one lost packet does not end a known interception
+	[[ "$r" != timeout || "$was" != 1 ]] || r=$(dz_query "$QZOP_DNS_PROBE_ADDR" "$QZOP_DNS_TEST_DOMAIN" 1)
+	if [[ "$r" == timeout ]]; then was=0; else was=1; fi
+	if [[ "${2:-}" == save ]] && mkdir -p -- "${QZOP_DNS_PROBE_FILE%/*}" 2>/dev/null; then
+		echo "$now $was" | qz_write_file "$QZOP_DNS_PROBE_FILE" 0644 2>/dev/null || true
+	fi
+	echo "$was"
+}
 
 # dz_hit_judge RC1 RC2 MS1 MS2 L1 L2 F1 F2 -> "STATE<TAB>detail"
 # Was the repeat of a never-asked name answered from the cache? Counters are
@@ -1399,7 +1467,7 @@ _dz_plan_upstreams() {
 			DZ_PICKS=("${cur[@]}")
 			DZ_MODE=keep
 			DZ_WHY="current upstreams kept (--keep-upstreams; all still healthy)"
-		elif ((${#cur[@]})); then
+		elif ((${#cur[@]})) && [[ "$DZ_MODE" != keep ]]; then
 			_dz_note "--keep-upstreams: a current upstream is not healthy now (or filters while an unfiltered one is healthy), normal selection used"
 		fi
 	fi
@@ -2575,6 +2643,11 @@ dns_verify() {
 	else
 		_dz_vrow "active upstreams" "${b_ups:-?}" "${live_ups%,}" OK "$tot_fail/$tot_sent retried/failed"
 	fi
+	# no FAIL: nothing on this server can change it
+	case "$(dz_intercepted 60 save)" in
+	1) _dz_vrow "DNS on the way out" "-" "intercepted" WARN "$QZOP_DNS_PROBE_ADDR answers, a server that does not exist: the network answers in place of every resolver, another upstream would not help. Blocked names get falsified answers on this relay; its clients are resolved at the exit" ;;
+	0) _dz_vrow "DNS on the way out" "-" "not intercepted" OK "$QZOP_DNS_PROBE_ADDR gives no answer, as it should" ;;
+	esac
 
 	# the system path
 	local first

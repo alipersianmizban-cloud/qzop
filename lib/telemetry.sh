@@ -36,6 +36,7 @@ TM_STALE_EVERY=1800             # s between two readings (each writes to the jou
 TM_BTMP_MAX=5000                # newest btmp records looked at
 
 TM_FD=1 TM_KIND=status TM_NET=1
+TM_SAVE=0 # 1 = the guardian: it may keep a measurement for its next tick
 declare -ga TM_SAMPLE=("" "")
 declare -ga TM_RECS=()
 
@@ -610,7 +611,7 @@ _tm_dns_pct() { # LOCAL FORWARDED STALE
 _tm_dns_stale_on() { [[ -n "$(_dz_conf_val use-stale-cache "$(dz_path "$DZ_F_CONF")" 2>/dev/null)" ]]; }
 
 tm_sec_dns() {
-	local k v first="" st l f u r fd="" ms saved
+	local k v first="" st l f u r fd="" ifd ms saved
 	local -a ns=()
 	while read -r k v _; do [[ "$k" == nameserver && -n "$v" ]] && ns+=("$v"); done 2>/dev/null </etc/resolv.conf || true
 	first=${ns[0]:-}
@@ -636,6 +637,8 @@ tm_sec_dns() {
 		tm_put boot_cumulative.dns.counted_from service_start
 		tm_put boot_cumulative.dns.service_start_unix "$TM_DNS_START"
 	fi
+	# beside the other questions: it takes 1 s where nobody answers
+	((TM_NET)) && exec {ifd}< <(if ((TM_SAVE)); then dz_intercepted "$QZ_DNS_PROBE_AGE" save; else dz_intercepted "$QZ_DNS_PROBE_AGE"; fi)
 	if ((TM_NET)) && [[ -n "$u" ]]; then exec {fd}< <(dz_query "$u" "$QZOP_DNS_TEST_DOMAIN" 2); fi
 	st=$(dz_chaos_stats || true)
 	l=$(dz_stat local "$st") f=$(dz_stat forwarded "$st")
@@ -660,6 +663,10 @@ tm_sec_dns() {
 		tm_put state.dns.upstream "$u"
 		_tm_dns_answer upstream "$k" "$ms"
 	fi
+	v=""
+	read -r v <&"$ifd" || true
+	exec {ifd}<&-
+	tm_put state.dns.intercepted "$v"
 	return 0
 }
 _tm_dns_answer() { # cache|upstream RCODE|timeout MS
@@ -1252,7 +1259,7 @@ tm_guardian_write() {
 		export LC_ALL=C
 		{
 			printf '%s\n' "${TM_RECS[@]}"
-			TM_FD=1 TM_KIND=status TM_NET=1
+			TM_FD=1 TM_KIND=status TM_NET=1 TM_SAVE=1
 			for s in config guardian dns; do
 				tm_need "$s"
 				tm_sec "$s"
@@ -1275,4 +1282,4 @@ tm_guardian_write() {
 	return 0
 }
 # Without a guardian nobody refreshes it: an old file is worse than none
-tm_guardian_forget() { rm -f -- "$QZOP_STATUS_FILE" "$QZOP_STALE_FILE" 2>/dev/null || true; }
+tm_guardian_forget() { rm -f -- "$QZOP_STATUS_FILE" "$QZOP_STALE_FILE" "${QZOP_DNS_PROBE_FILE:-/run/qzop/dns-intercept}" 2>/dev/null || true; }

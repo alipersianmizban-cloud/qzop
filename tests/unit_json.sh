@@ -313,6 +313,22 @@ dns_stubs() {
 	tm_sec_dns_stale
 ) | js_render status >"$T/doc"
 yes_ "dns: valid" valid status "$T/doc"
+eq "dns: not an Iran network: interception not asked" "$(j "$T/doc" 'd["state"]["dns"]["intercepted"]')" None
+intercepted() { # ANSWER OF 192.0.2.1 [TM_SAVE] -> state.dns.intercepted
+	(
+		dns_stubs
+		QZOP_DNS_PROBE_FILE=$T/run/icp ans=$1 TM_FD=1 TM_SAVE=${2:-0}
+		m_set role/detected iran-relay
+		dz_query() { if [[ "$1" == 192.0.2.1 && "$3" == 1 ]]; then echo "$ans"; else echo "0 0.4 192.0.2.80"; fi; }
+		tm_sec_dns
+	) | js_render status >"$T/doc2"
+	valid status "$T/doc2" || echo "BROKEN: schema" >&2
+	j "$T/doc2" 'd["state"]["dns"]["intercepted"]'
+}
+eq "dns: intercepted true / false" "$(intercepted "0 2.0 10.10.34.35") $(intercepted timeout)" "True False"
+no_ "dns: a live document writes nothing" test -e "$T/run/icp"
+eq "dns: the guardian's own does" "$(intercepted "0 2.0 10.10.34.35" 1) $(cut -d' ' -f2 "$T/run/icp")" "True 1"
+rm -f "$T/run/icp"
 eq "dns: share, stale, latencies" "$(j "$T/doc" '[d["state"]["dns"][k] for k in ("answered_without_waiting_pct", "stale_pct", "cache_latency_ms", "upstream_latency_ms", "upstream")] + [d["boot_cumulative"]["dns"]["stale_answers"], d["boot_cumulative"]["dns"]["counted_from"]]')" \
 	"[95.0, 5.0, 0.4, 41.5, '192.0.2.1', 50, 'service_start']"
 eq "dns: both answered" "$(j "$T/doc" '[d["state"]["dns"]["cache_answers"], d["state"]["dns"]["upstream_answers"]]')" "[True, True]"

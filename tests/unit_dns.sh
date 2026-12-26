@@ -212,6 +212,74 @@ so=$(dz_select 0 "" <<<"$syn2")
 eq "too slow (>3x best and >best+50ms) not picked" "$(awk -F'\t' '$1 == "pick" { printf "%s ", $2 }' <<<"$so")" "1.1.1.1 "
 QZOP_DNS_FILTERING=$QZOP_DNS_FILTERING_SAVE
 
+# --- v2.2.0: "public" is the address, not the label -------------------------------
+# On a relay whose DNS is intercepted, 8.8.8.8 is qzop's own upstream (label
+# "current") and answers falsely for blocked names, like every other server.
+sel() { awk -F'\t' -v t="$1" '$1 == t { printf "%s%s", (n++ ? " " : ""), $2 }' <<<"$so"; }
+all=$(
+	row 8.8.8.8 current 5 0 5.0 5.0 1.0 iran-filter
+	row 1.1.1.1 public 5 0 5.1 5.1 1.0 iran-filter
+	row 9.9.9.9 public 5 0 4.0 4.0 1.0 iran-filter
+)
+so=$(dz_select 1 "8.8.8.8" <<<"$all")
+eq "iran, all poisoned: the current set stays (no change, no restart)" "$(sel mode)/$(sel pick)" keep/8.8.8.8
+yes_ "... and is not called healthy" grep -q '^why.NOT healthy: .*intercepted' <<<"$so"
+eq "... its verdict neither" "$(awk -F'\t' '$1 == "verdict" && $2 == "8.8.8.8" { print $3 }' <<<"$so")" poisoned
+so=$(dz_select 1 "" <<<"$all")
+eq "iran, all poisoned, no cache by qzop yet: DNS left alone" "$(sel mode)/$(sel pick)" none/
+so=$(dz_select 1 "8.8.8.8" <<<"$all"$'\n'"$(row 1.0.0.1 public 5 0 30.0 30.0 1.0 -)")
+eq "iran: a clean resolver replaces the poisoned public one" "$(sel mode)/$(sel pick)" public/1.0.0.1
+dcp=$(
+	row 10.202.10.202 current 5 0 2.0 2.0 1.0 iran-filter
+	row 8.8.8.8 current 5 0 5.0 5.0 1.0 iran-filter
+)
+so=$(dz_select 1 "10.202.10.202" <<<"$dcp")
+eq "iran: a poisoned datacenter resolver in use is still kept" "$(sel mode)/$(sel pick)" keep/10.202.10.202
+yes_ "... and the reason says so" grep -q 'still answer, 1 of 1 with falsified answers' <<<"$so"
+so=$(dz_select 1 "" <<<"$dcp")
+eq "iran: ... and still chosen when nothing is clean, 8.8.8.8 from resolv.conf is not" "$(sel mode)/$(sel pick)" existing/10.202.10.202
+so=$(dz_select 1 "8.8.8.8" <<<"$(row 8.8.8.8 current 0 5 0 0 0 -)"$'\n'"$(row 1.1.1.1 public 5 0 5 5 1 iran-filter)")
+eq "iran: current upstream dead, the rest poisoned: left alone as before" "$(sel mode)" none
+# the same through the plan, as the guardian's repairs run it
+plan_up() { # KEEP_UP -> mode, picks, "nothing to do" reason, notes
+	(
+		_dz_our_upstreams() { echo 8.8.8.8; }
+		m_set role/detected iran-relay
+		m_set role/confidence high
+		declare -A DZ_VERDICT=() DZ_VDETAIL=()
+		DZ_BENCH=$all DZ_KEEP_UP=$1 DZ_PICKS=() DZ_NOTES=() DZ_SKIP_ALL="" DZ_IRAN=0
+		_dz_plan_upstreams
+		echo "$DZ_MODE/${DZ_PICKS[*]}/$DZ_SKIP_ALL/${DZ_NOTES[*]}"
+	)
+}
+eq "intercepted relay: --tune-dns keeps its upstreams" "$(plan_up 0)" keep/8.8.8.8//
+eq "intercepted relay: a repair (--keep-upstreams) is not refused" "$(plan_up 1)" keep/8.8.8.8//
+
+# --- v2.2.0: does a server that does not exist answer? -------------------------------
+icp() { # ROLE ANSWER [MAX_AGE] [save] -> result/queries sent
+	(
+		# shellcheck disable=SC2030  # for this subshell only
+		QZOP_DNS_PROBE_FILE=$T/icp/state
+		m_set role/detected "$1"
+		m_set role/confidence high
+		: >"$T/icp.q"
+		dz_query() { echo "$1 $3" >>"$T/icp.q"; echo "$ans"; }
+		ans=$2
+		echo "$(dz_intercepted "${3:-0}" "${4:-}")/$(tr '\n' ',' <"$T/icp.q")"
+	)
+}
+eq "probe: 192.0.2.1 answers: intercepted" "$(icp iran-relay "0 2.1 10.10.34.35")" "1/192.0.2.1 1,"
+eq "probe: any reply counts, REFUSED too" "$(icp iran-relay "5 2.1 -")" "1/192.0.2.1 1,"
+eq "probe: times out: not intercepted, asked once" "$(icp iran-relay timeout)" "0/192.0.2.1 1,"
+no_ "probe: a reader leaves nothing behind" test -e "$T/icp"
+eq "probe: an exit does not ask" "$(icp kharej-exit "0 2.1 -")" /
+eq "probe: the guardian's result is saved" "$(icp iran-relay "0 2.1 -" 60 save)" "1/192.0.2.1 1,"
+eq "probe: ... and used again without a query" "$(icp iran-relay timeout 60 save)" 1/
+eq "probe: too old: asked again; one more time before a known interception is over" "$(icp iran-relay timeout 0 save)" "0/192.0.2.1 1,192.0.2.1 1,"
+echo "$((EPOCHSECONDS + 9999)) 1" >"$T/icp/state"
+eq "probe: a result from the future (clock set back) is not used" "$(icp iran-relay timeout 60)" "0/192.0.2.1 1,192.0.2.1 1,"
+eq "probe: role unknown, no record: not asked" "$(icp unknown "0 2.1 -")" /
+
 # --- v1.0.3: unfiltered resolvers first on kharej exits ----------------------
 # CLY862105 / instance-istanbul-01: v1.0.2 picked 94.140.14.14 (AdGuard) and
 # 9.9.9.9 (Quad9, 41 ms vs 7 ms on 1.1.1.1); they NXDOMAIN domains users ask for

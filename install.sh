@@ -305,7 +305,7 @@ uninstall() {
 		removed=1
 	done
 	((removed)) && ok "qzop-guardian / qzop-logrotate timers removed"
-	rm -f -- /run/qzop/status.json /run/qzop/dns-stale.tsv /var/lib/qzop/converge.env
+	rm -f -- /run/qzop/status.json /run/qzop/dns-stale.tsv /run/qzop/dns-intercept /var/lib/qzop/converge.env
 	remove_hooks
 	remove_nicring
 	if have systemctl && [[ -d /run/systemd/system ]]; then systemctl daemon-reload >/dev/null 2>&1 || true; fi
