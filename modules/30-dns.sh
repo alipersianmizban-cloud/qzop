@@ -946,32 +946,35 @@ dz_intercepted() {
 # fastest repeat). F unmoved proves the cache answered, however slow the vCPU
 # was (steal, softirq bursts: 3-9 ms seen live). On a busy exit xray's own
 # lookups move F inside the same window (200+/s): there latency decides, and a
-# repeat well below the miss but over the bar is a warning, not a drift.
+# repeat of up to 20 ms while L rose is a warning, not a drift. The first query
+# is no yardstick: where the network answers in place of the upstream, a miss
+# takes 1-8 ms, too.
 dz_hit_judge() {
 	local rc1=$1 rc2=$2 ms1=$3 ms2=$4 l1=$5 l2=$6 f1=$7 f2=$8
 	if [[ "$rc2" != "$rc1" ]] || ! is_num "$ms2"; then
-		printf 'FAIL\tthe repeat got "%s %s", the miss "%s"\n' "$rc2" "$ms2" "$rc1"
+		printf 'FAIL\tthe repeat got "%s %s", the first query "%s %s"\n' "$rc2" "$ms2" "$rc1" "$ms1"
 		return 0
 	fi
+	local took="first query ${ms1:-?} ms, repeat $ms2 ms"
 	if is_uint "$l1" && is_uint "$l2" && is_uint "$f1" && is_uint "$f2"; then
 		if ((l2 <= l1)); then
-			printf 'FAIL\tthe repeat was not answered from the cache (answered locally +0)\n'
+			printf 'FAIL\tthe repeat was not answered from the cache (answered locally +0; %s)\n' "$took"
 		elif ((f2 == f1)); then
-			printf 'OK\tanswered locally +%d, forwarded +0%s\n' "$((l2 - l1))" "$(fcmp "$ms2" ">" 3 && echo " (slow answer: CPU busy/steal)")"
+			printf 'OK\tanswered locally +%d, forwarded +0; %s%s\n' "$((l2 - l1))" "$took" "$(fcmp "$ms2" ">" 3 && echo " (slow answer: CPU busy/steal)")"
 		elif fcmp "$ms2" ">" 3; then
-			if is_num "$ms1" && fcmp "$ms2" "<=" 20 && fcmp "$ms1" ">" "$(fcalc 2 "$ms2" "*" 2)"; then
-				printf 'WARN\tbusy: %s ms is slow for a cache answer but far below the miss (%s ms): CPU busy/steal\n' "$ms2" "$ms1"
+			if fcmp "$ms2" "<=" 20; then
+				printf 'WARN\tbusy: %s: slow for a cache answer, but answered locally +%d (forwarded +%d by live traffic): CPU busy/steal\n' "$took" "$((l2 - l1))" "$((f2 - f1))"
 			else
-				printf 'FAIL\tthe repeat took %s ms: forwarded, not from the cache\n' "$ms2"
+				printf 'FAIL\tforwarded, not from the cache (%s)\n' "$took"
 			fi
 		else
-			printf 'OK\tbusy: answered locally +%d, forwarded +%d by live traffic in the window (miss %s ms)\n' \
-				"$((l2 - l1))" "$((f2 - f1))" "${ms1:-?}"
+			printf 'OK\tbusy: answered locally +%d, forwarded +%d by live traffic in the window; %s\n' \
+				"$((l2 - l1))" "$((f2 - f1))" "$took"
 		fi
 	elif fcmp "$ms2" "<=" 2; then
-		printf 'OK\tno stats available: judged by latency\n'
+		printf 'OK\tno stats available: judged by latency (%s)\n' "$took"
 	else
-		printf 'FAIL\tthe repeat was not answered from the cache\n'
+		printf 'FAIL\tthe repeat was not answered from the cache (no stats available; %s)\n' "$took"
 	fi
 	return 0
 }

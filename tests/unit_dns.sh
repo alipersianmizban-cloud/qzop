@@ -862,7 +862,16 @@ yes_ "plan: a truly unknown 127.0.0.1:53 owner is still left alone" grep -q 'ano
 # --- v1.0.5: jittery vCPUs, cut-off statistics, local liveness --------------
 eq "hit: forwarded +0 proves the cache, however slow (steal)" "$(judge 3 3 41.2 8.1 100 105 50 50)" OK
 eq "hit: busy, 8 ms repeat far below the 60 ms miss: warning, no drift" "$(judge 3 3 60.0 8.1 100 105 50 58)" WARN
-eq "hit: busy, 8 ms repeat like the 9 ms miss: forwarded" "$(judge 3 3 9.0 8.1 100 105 50 58)" FAIL
+eq "hit: busy, 8 ms repeat like the 9 ms miss: warning (v2.2.0; was a drift)" "$(judge 3 3 9.0 8.1 100 105 50 58)" WARN
+# behind an intercepted path a miss takes 1-8 ms as well: no yardstick
+eq "hit: busy, 5.1 -> 3.9 ms" "$(judge 3 3 5.1 3.9 90000 90214 41000 41187)" WARN
+eq "hit: busy, 2.0 -> 6.6 ms" "$(judge 3 3 2.0 6.6 90000 90214 41000 41187)" WARN
+eq "hit: 20 ms is the limit" "$(judge 3 3 2.0 20.0 100 105 50 58)$(judge 3 3 2.0 20.1 100 105 50 58)" WARNFAIL
+eq "hit: fast enough, but the local counter did not move" "$(judge 3 3 5.1 3.9 100 100 50 58)" FAIL
+for a in "3 3 38.0 21.5 90000 90214 41000 41188" "3 3 38.0 21.5 90000 90214 41000 41000" "3 3 38.0 21.5 9 9 5 6" "3 3 38.0 21.5 9 12 5 6" "3 3 38.0 1.5 9 12 5 6"; do
+	# shellcheck disable=SC2086
+	yes_ "hit: the detail has both latencies ($a)" grep -qE 'first query 38.0 ms, repeat (21.5|1.5) ms' <<<"$(dz_hit_judge $a)"
+done
 full=$'time 1766500000\ncache size 25000, 0/120 cache insertions re-used unexpired cache entries.\nqueries forwarded 40, queries answered locally 90\nserver 8.8.4.4#53: queries sent 40, retried 1, failed 0'
 python3 -I "$T/fakedns.py" >"$T/fake2.out" 2>&1 &
 FAKE_PID=$!

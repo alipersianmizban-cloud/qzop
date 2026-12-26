@@ -332,6 +332,53 @@ eq "dns: not running at all: restarted in the same tick" "$(gdns 0 0 0 0 1 1)" "
 eq "dns: start job queued (boot, network-online.target): left to systemd" "$(gdns 0 0 1 0 1 5)" "0 0 0"
 eq "dns: verify fails with every upstream dead, 6 ticks: no txn, no freeze" "$(gdns 1 1 0 1 0 6)" "0 0 0"
 eq "dns: a real drift is still healed after its confirming tick" "$(gdns 1 1 0 1 1 2)" "0 1 0"
+# v2.2.0: the real verify on every tick, on a busy relay with intercepted DNS:
+# only what it measures is made up
+gdver() { # TICKS MS1 MS2 INTERCEPTED -> "transactions restarts drift events frozen streak queries to 192.0.2.1 warnings"
+	(
+		QZOP_DZ_ROOT="$T/dv" QZOP_DNS_PROBE_FILE=$T/dv/intercept
+		rm -rf "$T/dv" && mkdir -p "$T/dv/etc/dnsmasq.d"
+		printf '# Evidence: x; cache-size 10000 (y); Iran network rules applied\n# qzop-before: dns_ms=1 cache=none upstreams=8.8.8.8 xui=none\n# qzop-upstreams: 8.8.8.8\n# qzop-cache: 10000\n# qzop-xui: none\ncache-size=10000\n' >"$T/dv$DZ_F_CONF"
+		printf 'nameserver 127.0.0.1\n' >"$T/dv$DZ_RESOLV"
+		: >"$T/dv/did" && : >"$T/dv/asked"
+		gdv_ms1=$2 gdv_ms2=$3 gdv_icp=$4
+		qz_svc_active() { return 0; }
+		_gd_dns_answers() { return 0; }
+		_dz_dnsmasq_pid() { echo 4242; }
+		_dz_port53() { printf '127.0.0.1\tdnsmasq\t4242\n'; }
+		dz_query() {
+			if [[ "$1" == "$QZOP_DNS_PROBE_ADDR" ]]; then
+				echo x >>"$T/dv/asked"
+				((gdv_icp)) && echo "0 2.0 10.10.34.35" || echo timeout
+			else
+				echo "0 0.4 192.0.2.80"
+			fi
+		}
+		dz_hit_probe() { echo "3 $gdv_ms1 3 $gdv_ms2 90000 90214 40990 41000 41187"; }
+		_dz_stats_full() { printf 'source=chaos\ncache_size=10000\nlocal=900\nforwarded=100\nserver=8.8.8.8#53 sent=100 retried=0 failed=0\n'; }
+		_dz_hostname() { return 1; }
+		_dz_saturation() { echo 0; }
+		run_to() { [[ "$2" == getent ]] || { shift; "$@"; }; }
+		_gd_dns_reachable() { return 0; }
+		_gd_txn() { echo txn >>"$T/dv/did"; return 1; }
+		qz_svc() { echo restart >>"$T/dv/did"; }
+		QZOP_GUARD_DNS_BENCH=999999999 QZOP_GUARD_DNS_VERIFY=0
+		m_set role/detected unknown
+		reset_state 7000000
+		gd_x_set dns.bench at 7000000
+		gd_event() { [[ "$2" != detect ]] || echo drift >>"$T/dv/did"; }
+		for ((i = 0; i < $1; i++)); do
+			_gd_check_dns >/dev/null 2>&1
+			GD_NOW=$((GD_NOW + 180))
+		done
+		dns_verify >"$T/dv/out" 2>&1 || true
+		echo "$(for w in txn restart drift; do grep -cx "$w" "$T/dv/did" || true; done | tr '\n' ' ')${GD_FROZEN[dns]:-0} ${GD_STREAK[dns]:-0} $(wc -l <"$T/dv/asked") $(grep -cE ' WARN( |$)' "$T/dv/out" || true)"
+	)
+}
+eq "dns: cache hit 5.1 -> 3.9 ms on a busy relay, 6 ticks: a warning, no drift, no repair, no freeze" "$(gdver 6 5.1 3.9 0)" "0 0 0 0 0 1 1"
+eq "dns: intercepted path, 6 ticks: a warning, nothing else; asked once" "$(gdver 6 5.1 0.4 1)" "0 0 0 0 0 1 1"
+yes_ "... it names the address and that no other upstream helps" grep -qE 'intercepted.*192\.0\.2\.1 answers.*another upstream would not help' "$T/dv/out"
+eq "dns: a repeat that really was forwarded is still a drift" "$(gdver 2 38.0 21.5 0 | cut -d' ' -f1,3)" "1 1"
 eq "dns: first tick runs the full verify" "$(sed -n 1p "$T/dz/out")" 1:1
 eq "dns: next tick (3 min later) light check only, no SIGUSR1" "$(sed -n 2p "$T/dz/out")" 2:1
 eq "dns: resolv.conf drift seen by the light check -> full verify at once" "$(sed -n 3p "$T/dz/out")" 3:2
