@@ -210,6 +210,47 @@ rm "$B/etc/sysctl.conf"
 eq "26.04 without the file: nothing" "$(boot_files)$(lost)" "/usr/lib/sysctl.d/50-default.conf /etc/sysctl.d/99-qzop-net.conf "
 export QZOP_KZ_ROOT=$R
 
+# --- netdev_budget: a CPU without time to spare gets no longer softirq turns ------
+printf 'some avg10=70.00 avg60=69.00 avg300=67.50 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n' >"$T/psi"
+eq "PSI: the 5-minute average of 'some'" "$(QZOP_KZ_PSI=$T/psi kz_psi_cpu)" 67.50
+eq "PSI: not in this kernel" "$(QZOP_KZ_PSI=$T/none kz_psi_cpu)" ""
+yes_ "headroom: idle, short queue" kz_cpu_headroom 60 0 0.5 10
+no_ "no headroom: load 2.0 per CPU, although 15% idle" kz_cpu_headroom 15 0 2.0
+no_ "no headroom: tasks wait half of the time" kz_cpu_headroom 40 0 0.9 50
+yes_ "headroom: the relay (load 1.0, PSI 24%)" kz_cpu_headroom 57 0 1.0 24
+yes_ "not measured: no reason to refuse" kz_cpu_headroom "" "" "" ""
+printf 'b 90000 80000 100 3\nb 90180 80180 400 3\nc 1 1 1 0\n' >"$T/sn"
+eq "drops: since the oldest sample of this boot" "$(kz_softnet_lost 0 "b 91000 81000 402 10" "$T/sn")" 7
+eq "drops: none since then" "$(kz_softnet_lost 0 "b 91000 81000 402 3" "$T/sn")" 0
+eq "drops: in the window, no samples yet" "$(kz_softnet_lost 4 "b 91000 81000 402 9" "$T/none")" 4
+budget() { # IDLE LOAD/CPU DROPS SQUEEZES [SAVED] -> planned budget/usecs + notes
+	(
+		# shellcheck disable=SC2030  # for this subshell only
+		export QZOP_KZ_ROOT=$T/bud QZOP_PROC_SYS=$T/budproc QZOP_KZ_PSI=/dev/null
+		mkdir -p "$T/bud/etc/sysctl.d" "$T/budproc/net/core"
+		echo 1000 >"$T/budproc/net/core/netdev_max_backlog"
+		echo 300 >"$T/budproc/net/core/netdev_budget"
+		echo 2000 >"$T/budproc/net/core/netdev_budget_usecs"
+		: >"$T/bud/etc/sysctl.d/99-qzop-net.conf"
+		[[ -z "${5:-}" ]] || printf 'net.core.netdev_budget = %s\nnet.core.netdev_budget_usecs = 8000\n' "$5" >"$T/bud/etc/sysctl.d/99-qzop-net.conf"
+		_kz_reset
+		KZ_TIER=3 KZ_WINDOW=3 KZ_CPUS=2
+		m_set kernel/softnet_drop_window "$3"
+		m_set kernel/softnet_squeeze_window "$4"
+		m_set cpu/idle_pct "$1"
+		m_set cpu/steal_pct 0
+		m_set cpu/load_ratio5 "$2"
+		_kz_softnet_now() { echo "b 100000 90000 10 0"; }
+		_kz_plan_queues
+		echo "${KZ_T[net.core.netdev_budget]:-}/${KZ_T[net.core.netdev_budget_usecs]:-} ${KZ_NOTES[*]:-}"
+	)
+}
+yes_ "2 vCPU, load 2.9, nothing dropped: left alone, with the reason" grep -q '^/ netdev_budget left alone: .*load per CPU 2.9, and no packet was dropped$' <<<"$(budget 15 2.9 0 9)"
+eq "headroom, same squeezes: raised" "$(budget 60 0.5 0 9)" "600/8000 "
+eq "load 2.9, but packets really dropped: raised" "$(budget 15 2.9 6 9)" "600/8000 "
+eq "load 2.9, saved by an earlier run: kept" "$(budget 15 2.9 0 9 600)" "600/8000 "
+eq "... also when it is another value" "$(budget 15 2.9 0 0 900)" "900/8000 "
+
 # --- mocked /proc/sys -----------------------------------------------------------
 P=$T/proc
 mkdir -p "$P/net/core" "$P/net/ipv4" "$P/fs"
@@ -217,6 +258,7 @@ printf '4096\n' >"$P/net/core/somaxconn"
 printf '4096\t131072\t6291456\n' >"$P/net/ipv4/tcp_rmem"
 printf '65535\n' >"$P/net/core/netdev_max_backlog"
 printf '9223372036854775807\n' >"$P/fs/file-max"
+# shellcheck disable=SC2031  # the earlier one was in a subshell on purpose
 export QZOP_PROC_SYS=$P
 _kz_reset
 eq "live value, tabs normalised" "$(kz_live net.ipv4.tcp_rmem)" "4096 131072 6291456"

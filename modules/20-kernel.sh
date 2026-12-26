@@ -559,6 +559,7 @@ declare -gA KZ_FILE=()       # path -> rendered content ("" = not managed)
 declare -ga KZ_FILE_ORDER=()
 declare -ga KZ_CONFLICTS=()  # "file<TAB>line<TAB>key<TAB>value<TAB>ours"
 declare -ga KZ_NOTES=()
+KZ_BUDGET_WHY="" # why netdev_budget is not raised although it runs out
 KZ_LOST="" # kz_lost_text: settings the next reboot takes away
 declare -ga KZ_UNITS=() KZ_PIDS=()
 declare -gA KZ_UNIT_BEFORE=() KZ_PID_BEFORE=() KZ_PID_NAME=() KZ_RPS_BEFORE=()
@@ -573,7 +574,7 @@ KZ_PAM_SOFT=1024 KZ_SD_SOFT=1024
 _kz_reset() {
 	KZ_KEYS=() KZ_T=() KZ_WHY=() KZ_BEFORE=() KZ_STATE=() KZ_PREFIX=()
 	KZ_TXQ=() KZ_TXQ_BEFORE=() KZ_TXQ_WHY=() KZ_QD_BEFORE=() KZ_QDISC_IFACES=() KZ_QDISC_SKIP=() KZ_QDISC_REFUSED=()
-	KZ_FILE=() KZ_FILE_ORDER=() KZ_CONFLICTS=() KZ_NOTES=() KZ_LOST=""
+	KZ_FILE=() KZ_FILE_ORDER=() KZ_CONFLICTS=() KZ_NOTES=() KZ_LOST="" KZ_BUDGET_WHY=""
 	KZ_RES_BEFORE="" KZ_RES_FOREIGN=""
 	KZ_UNITS=() KZ_PIDS=() KZ_UNIT_BEFORE=() KZ_PID_BEFORE=() KZ_PID_NAME=() KZ_RPS_BEFORE=()
 	KZ_PAM_SOFT=$KZ_SOFT_FLOOR KZ_SD_SOFT=$KZ_SOFT_FLOOR
@@ -1287,16 +1288,20 @@ _kz_plan_queues() {
 	# netdev_budget: how often softirq stopped with packets still waiting
 	# (time_squeeze), as a rate over the best evidence there is: this window,
 	# the busiest stretch between two guardian ticks, the average since boot.
-	local rate why saved saved_us head=1
+	local rate why saved saved_us busy lost
 	IFS=$'\t' read -r rate why <<<"$(kz_squeeze_judge "$sq" "$KZ_WINDOW" "$(_kz_softnet_now)" "$(kz_softnet_file)")"
 	saved=$(_kz_saved net.core.netdev_budget)
 	saved_us=$(_kz_saved net.core.netdev_budget_usecs)
-	kz_cpu_headroom "$(m_get cpu/idle_pct)" "$(m_get cpu/steal_pct)" || head=0
-	if [[ "$rate" == raise ]] && ((!head)) && [[ -z "$saved" ]]; then
-		# a longer softirq turn takes its time from the tunnel/xray processes
-		_kz_note "netdev_budget left alone: $why, but the CPU has no headroom for longer softirq turns (idle $(m_get cpu/idle_pct)%, steal $(m_get cpu/steal_pct)%)"
+	busy=$(kz_cpu_busy "$(m_get cpu/idle_pct)" "$(m_get cpu/steal_pct)" "$(m_get cpu/load_ratio5)" "$(kz_psi_cpu)")
+	lost=$(kz_softnet_lost "$drops" "$(_kz_softnet_now)" "$(kz_softnet_file)")
+	if [[ "$rate" == raise && -n "$busy" && -z "$saved" ]] && ((lost == 0)); then
+		# a longer softirq turn takes its time from the tunnel/xray processes,
+		# and nothing was lost: what waits is picked up in the next turn
+		KZ_BUDGET_WHY="$busy, and no packet was dropped"
+		_kz_note "netdev_budget left alone: $why, but the CPU has no headroom for longer softirq turns: $KZ_BUDGET_WHY"
 	elif [[ "$rate" == raise || -n "$saved" ]]; then
 		[[ "$rate" == raise ]] || why="kept from an earlier run ($why now)"
+		((lost == 0)) || why+=", $lost packet(s) dropped lately"
 		cur=$(kz_live net.core.netdev_budget || echo 300)
 		if [[ -n "$saved" ]]; then t=$saved; else t=$(kz_max "$cur" 600); fi
 		_kz_want net.core.netdev_budget "$t" "softirq ran out of budget: $why"
@@ -1361,11 +1366,35 @@ kz_squeeze_judge() {
 		}' "$f"
 }
 
-# kz_cpu_headroom IDLE_PCT STEAL_PCT -> rc 0 when softirq may take longer turns
-kz_cpu_headroom() {
-	is_num "${1:-}" || return 0 # not measured: no reason to refuse
-	fcmp "$1" ">=" 10 && fcmp "${2:-0}" "<" 15
+# kz_softnet_lost WINDOW_DROPS "BOOT EPOCH UPTIME SQ DROPS" FILE -> packets the
+# per-CPU backlog dropped in the window or since the oldest sample of this boot
+kz_softnet_lost() {
+	local f=$3
+	[[ -r "$f" ]] || f=/dev/null
+	awk -v w="$1" -v now="$2" '
+		BEGIN { split(now, n, " ") }
+		first == "" && NF >= 5 && $1 == n[1] { first = $5 + 0 }
+		END { d = (first == "") ? 0 : n[5] - first; print (d > w + 0 ? d : w + 0) }' "$f"
 }
+
+KZ_BUSY_LOAD=2 # load5 per CPU, and
+KZ_BUSY_PSI=50 # % of the last 5 min in which a task waited for a CPU
+: "${QZOP_KZ_PSI:=/proc/pressure/cpu}"
+kz_psi_cpu() { sed -n 's/^some .*avg300=\([0-9.]*\).*/\1/p' "$QZOP_KZ_PSI" 2>/dev/null || true; }
+
+# kz_cpu_busy IDLE_PCT STEAL_PCT [LOAD_PER_CPU] [PSI_PCT] -> why softirq should
+# not take longer turns, nothing when it may. Idle time alone misleads: a CPU
+# whose tasks queue all the time still shows some between two of them. What was
+# not measured is no reason to refuse.
+kz_cpu_busy() {
+	local why=""
+	if is_num "${1:-}" && fcmp "$1" "<" 10; then why+=", idle $1%"; fi
+	if is_num "${2:-}" && fcmp "$2" ">=" 15; then why+=", steal $2%"; fi
+	if is_num "${3:-}" && fcmp "$3" ">=" "$KZ_BUSY_LOAD"; then why+=", load per CPU $3"; fi
+	if is_num "${4:-}" && fcmp "$4" ">=" "$KZ_BUSY_PSI"; then why+=", tasks wait for a CPU $4% of the time"; fi
+	printf '%s' "${why#, }"
+}
+kz_cpu_headroom() { [[ -z "$(kz_cpu_busy "$@")" ]]; } # same arguments -> rc 0 = has headroom
 
 _kz_plan_conntrack() {
 	local cur cnt pct t hb drops

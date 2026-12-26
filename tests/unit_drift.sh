@@ -300,6 +300,7 @@ quiet() { # IDLE SQUEEZES -> planned budget/usecs + notes
 		m_set cpu/idle_pct "$1"
 		m_set cpu/steal_pct 0
 		_kz_softnet_now() { echo "b 100000 90000 10 0"; }
+		QZOP_KZ_PSI=/dev/null # not this machine's
 		_kz_plan_queues
 		echo "${KZ_T[net.core.netdev_budget]:-}/${KZ_T[net.core.netdev_budget_usecs]:-} ${KZ_NOTES[*]:-}"
 	)

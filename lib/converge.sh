@@ -224,6 +224,7 @@ _cv_rows_kernel() {
 	else
 		_cv_row kernel "kernel, limits" ok "${#KZ_KEYS[@]} settings as saved$( ((locked)) && echo ", $locked of them the host's (container)")"
 	fi
+	[[ -z "$KZ_BUDGET_WHY" ]] || _cv_row kernel "softirq budget" ok "stays as it is: $KZ_BUDGET_WHY"
 	[[ -z "$KZ_LOST" ]] || _cv_row kernel "/etc/sysctl.conf" warning "$KZ_LOST"
 	while IFS= read -r i; do
 		[[ -n "$i" ]] || continue
