@@ -585,7 +585,7 @@ converge_main() {
 	QZ_CONVERGE=1 QZ_MOD_MODE="dry-run"
 
 	printf '%sqzop %s --converge%s%s\n' "$C_BOLD" "$QZOP_VERSION" "$C_RESET" "$( ((dry)) && echo ' (dry run: nothing is changed)')"
-	log_info "comparing this host with what qzop $QZOP_VERSION sets up (read-only, about 10 s) ..."
+	log_info "comparing this host with what qzop $QZOP_VERSION sets up (read-only; about 10 s, up to a minute on a busy server) ..."
 	for step in "${CV_STEPS[@]}"; do
 		_cv_plan "$step"
 		need=$((need + CV_NEED[$step]))

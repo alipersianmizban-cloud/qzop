@@ -238,8 +238,11 @@ kz_txq_target() {
 }
 
 kz_norm() {
+	# no fork: the guardian's verify needs this hundreds of times per tick
 	local v=${1//$'\t'/ }
-	tr -s ' ' <<<"$v" | sed 's/^ //; s/ $//'
+	while [[ "$v" == *'  '* ]]; do v=${v//  / }; done
+	v=${v# }
+	printf '%s\n' "${v% }"
 }
 
 # kz_ports_canon TOKENS... -> the kernel's canonical form of a port set
