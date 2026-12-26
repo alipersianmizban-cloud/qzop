@@ -72,12 +72,14 @@ m_set() {
 }
 m_get() { printf '%s' "${M[$1]-}"; }
 
-# finding CATEGORY POINTS SEVERITY "title" "recommendation" "phase"
+# finding CODE CATEGORY POINTS SEVERITY "title" "recommendation" "phase"
+# CODE names the kind of finding in the JSON documents: monitoring matches on
+# it, so it never changes. The title may.
 finding() {
-	local cat=$1 pts=$2 sev=$3 title=${4//|//} rec=${5//|//} phase=${6:-}
+	local code=$1 cat=$2 pts=$3 sev=$4 title=${5//|//} rec=${6//|//} phase=${7:-}
 	# the phase is its own field: drop a trailing " - Phase N" from the text
 	[[ "$rec" =~ ^(.*[^[:space:]])[[:space:]]+-[[:space:]]+Phase[[:space:]][0-9/]+$ ]] && rec=${BASH_REMATCH[1]}
-	FINDINGS+=("$cat|$pts|$sev|$title|$rec|$phase")
+	FINDINGS+=("$cat|$pts|$sev|$title|$rec|$phase|$code")
 }
 
 # ---------------------------------------------------------------------------
@@ -1066,11 +1068,11 @@ section_hardware() {
 	m_set cpu/load_ratio15 "$r15"
 	if fcmp "$r5" ">" 2.0; then
 		st=CRIT
-		finding compute 12 CRIT "CPU oversubscribed: load5/core = $r5 (load $la5 on $EFFECTIVE_CPUS vCPU)" \
+		finding cpu_load compute 12 CRIT "CPU oversubscribed: load5/core = $r5 (load $la5 on $EFFECTIVE_CPUS vCPU)" \
 			"Reduce tunnel/process count or upgrade vCPU; check idle-burning tunnels in section 6" "audit"
 	elif fcmp "$r5" ">" 1.0; then
 		st=WARN
-		finding compute 6 WARN "CPU saturated: load5/core = $r5 (load $la5 on $EFFECTIVE_CPUS vCPU)" \
+		finding cpu_load compute 6 WARN "CPU saturated: load5/core = $r5 (load $la5 on $EFFECTIVE_CPUS vCPU)" \
 			"Run queue exceeds cores: latency for every tunnel rises; consolidate tunnels or add vCPU" "audit"
 	fi
 	rpt_kv "Load avg (1/5/15)" "$la1 $la5 $la15  $QZ_ARROW per-core $r1 $r5 $r15" "$st"
@@ -1087,21 +1089,21 @@ section_hardware() {
 	st=OK
 	if fcmp "$W_CPU_ST" ">" 15; then
 		st=CRIT
-		finding compute 10 CRIT "CPU steal ${W_CPU_ST}%: hypervisor is starving this VM" \
+		finding cpu_steal compute 10 CRIT "CPU steal ${W_CPU_ST}%: hypervisor is starving this VM" \
 			"Noisy-neighbour/oversold host: no sysctl fixes this; move to a better plan/provider" "provider"
 	elif fcmp "$W_CPU_ST" ">" 5; then
 		st=WARN
-		finding compute 5 WARN "CPU steal ${W_CPU_ST}% (>5%)" \
+		finding cpu_steal compute 5 WARN "CPU steal ${W_CPU_ST}% (>5%)" \
 			"Host contention adds jitter to every tunnel; monitor with qzop --status, consider migration" "provider"
 	elif fcmp "$W_CPU_ST" ">" 2; then
 		st=INFO
-		finding compute 2 INFO "CPU steal ${W_CPU_ST}% (>2%)" "Keep watching steal during peak hours" "audit"
+		finding cpu_steal compute 2 INFO "CPU steal ${W_CPU_ST}% (>2%)" "Keep watching steal during peak hours" "audit"
 	fi
 	rpt_kv "CPU (${W_ELAPSED}s window)" "us ${W_CPU_US}%  sy ${W_CPU_SY}%  wa ${W_CPU_WA}%  si ${W_CPU_SI}%  st ${W_CPU_ST}%  id ${W_CPU_ID}%" "$st"
 	if fcmp "$W_CPU_WA" ">" 20; then
-		finding compute 4 WARN "High iowait ${W_CPU_WA}%" "Check disk-heavy logging (xray access log, journald) - qzop --tune-disk" "4"
+		finding cpu_iowait compute 4 WARN "High iowait ${W_CPU_WA}%" "Check disk-heavy logging (xray access log, journald) - qzop --tune-disk" "4"
 	elif fcmp "$W_CPU_WA" ">" 10; then
-		finding compute 2 INFO "Elevated iowait ${W_CPU_WA}%" "Check log volume - qzop --tune-disk" "4"
+		finding cpu_iowait compute 2 INFO "Elevated iowait ${W_CPU_WA}%" "Check log volume - qzop --tune-disk" "4"
 	fi
 	if fcmp "$W_CPU_SY" ">" 40; then
 		rpt_note "High sy% usually means packet copying / syscalls (TUN tunnels, many small writes)."
@@ -1120,18 +1122,18 @@ section_hardware() {
 	st=OK
 	if fcmp "$maxk" ">" 80; then
 		st=CRIT
-		finding compute 6 CRIT "ksoftirqd saturated: $maxk_name at ${maxk}% of a core" \
+		finding ksoftirqd_busy compute 6 CRIT "ksoftirqd saturated: $maxk_name at ${maxk}% of a core" \
 			"Packet processing is CPU-bound on one core: enable RPS/RFS and check NIC queues - Phase 2" "2"
 	elif fcmp "$maxk" ">" 40; then
 		st=WARN
-		finding compute 3 WARN "ksoftirqd busy: $maxk_name at ${maxk}% of a core" \
+		finding ksoftirqd_busy compute 3 WARN "ksoftirqd busy: $maxk_name at ${maxk}% of a core" \
 			"Softirq backlog spilling to ksoftirqd: consider RPS/RFS - Phase 2" "2"
 	fi
 	rpt_kv "ksoftirqd (max thread)" "${maxk}%${maxk_name:+ ($maxk_name)}" "$st"
 	st=OK
 	if ((cpus > 1)) && fcmp "$W_NETRX_MAXSHARE" ">" 80 && ((W_NETRX_TOTAL > 2000)); then
 		st=WARN
-		finding compute 3 WARN "NET_RX softirq imbalance: ${W_NETRX_MAXSHARE}% on $W_NETRX_MAXCPU" \
+		finding softirq_imbalance compute 3 WARN "NET_RX softirq imbalance: ${W_NETRX_MAXSHARE}% on $W_NETRX_MAXCPU" \
 			"Single-queue NIC funnels all packets to one core: RPS/RFS spreading - Phase 2" "2"
 	fi
 	m_set cpu/netrx_softirqs_window "$W_NETRX_TOTAL"
@@ -1175,11 +1177,11 @@ section_memory() {
 
 	if fcmp "$apct" "<" 10; then
 		st=CRIT
-		finding compute 10 CRIT "Memory nearly exhausted: only ${apct}% available" \
+		finding memory_low compute 10 CRIT "Memory nearly exhausted: only ${apct}% available" \
 			"Find RSS hogs in section 6 (xray/backhaul); add RAM or swap - Phase 5" "5"
 	elif fcmp "$apct" "<" 20; then
 		st=WARN
-		finding compute 5 WARN "Low available memory: ${apct}%" "Review per-process RSS; plan swap/zram - Phase 5" "5"
+		finding memory_low compute 5 WARN "Low available memory: ${apct}%" "Review per-process RSS; plan swap/zram - Phase 5" "5"
 	fi
 	! _text || rpt_kv "RAM" "total $(human_bytes $((total * 1024))), used $(human_bytes $((used * 1024))), available $(human_bytes $((avail * 1024))) (${apct}%)" "$st"
 
@@ -1187,7 +1189,7 @@ section_memory() {
 	if ((stotal == 0)); then
 		if ((total < 2 * 1024 * 1024)); then
 			st=WARN
-			finding compute 2 WARN "No swap on a <2 GiB host" "A small swapfile/zram prevents OOM-kills of tunnels during spikes - qzop --tune-disk" "4"
+			finding swap_missing compute 2 WARN "No swap on a <2 GiB host" "A small swapfile/zram prevents OOM-kills of tunnels during spikes - qzop --tune-disk" "4"
 		else
 			st=INFO
 		fi
@@ -1195,14 +1197,14 @@ section_memory() {
 	else
 		if fcmp "$spct" ">" 50; then
 			st=WARN
-			finding compute 3 WARN "Swap ${spct}% used" "Active swapping adds latency; check memory pressure - Phase 5" "5"
+			finding swap_used compute 3 WARN "Swap ${spct}% used" "Active swapping adds latency; check memory pressure - Phase 5" "5"
 		fi
 		! _text || rpt_kv "Swap" "total $(human_bytes $((stotal * 1024))), used $(human_bytes $((sused * 1024))) (${spct}%), swappiness $swappiness" "$st"
 	fi
 	st=OK
 	if is_uint "${oom:-}" && ((oom > 0)); then
 		st=WARN
-		finding compute 4 WARN "$oom OOM-kill(s) since boot" "Check 'journalctl -k | grep -i oom' for which tunnel died" "audit"
+		finding oom_kill compute 4 WARN "$oom OOM-kill(s) since boot" "Check 'journalctl -k | grep -i oom' for which tunnel died" "audit"
 	fi
 	rpt_kv "OOM kills since boot" "${oom:-unknown}" "$st"
 }
@@ -1232,19 +1234,19 @@ section_disk() {
 	m_set disk/root_inode_pct "$ipct"
 	if ((pct >= 90)); then
 		st=CRIT
-		finding disk 10 CRIT "Root filesystem ${pct}% full" "Free space now: journald vacuum / log cleanup - qzop --tune-disk" "4"
+		finding root_fs_full disk 10 CRIT "Root filesystem ${pct}% full" "Free space now: journald vacuum / log cleanup - qzop --tune-disk" "4"
 	elif ((pct >= 80)); then
 		st=WARN
-		finding disk 5 WARN "Root filesystem ${pct}% full" "Cap journald and rotate logs - qzop --tune-disk" "4"
+		finding root_fs_full disk 5 WARN "Root filesystem ${pct}% full" "Cap journald and rotate logs - qzop --tune-disk" "4"
 	fi
 	! _text || rpt_kv "/ usage" "${pct}% of $(human_bytes "${size:-0}") ($(human_bytes "${avail:-0}") free)" "$st"
 	st=OK
 	if ((ipct >= 90)); then
 		st=CRIT
-		finding disk 6 CRIT "Inodes ${ipct}% used on /" "Many tiny files (logs/sessions): clean up - Phase 5" "5"
+		finding root_inodes_full disk 6 CRIT "Inodes ${ipct}% used on /" "Many tiny files (logs/sessions): clean up - Phase 5" "5"
 	elif ((ipct >= 80)); then
 		st=WARN
-		finding disk 3 WARN "Inodes ${ipct}% used on /" "Investigate small-file growth - Phase 5" "5"
+		finding root_inodes_full disk 3 WARN "Inodes ${ipct}% used on /" "Investigate small-file growth - Phase 5" "5"
 	fi
 	rpt_kv "/ inodes" "${ipct}%" "$st"
 
@@ -1272,7 +1274,7 @@ section_disk() {
 	st=OK
 	if ((jbytes > 1073741824)) || { ((size > 0)) && ((jbytes * 10 > size)); }; then
 		st=WARN
-		finding disk 3 WARN "journald uses $(human_bytes "$jbytes")" "Set SystemMaxUse (e.g. 200M) - qzop --tune-disk" "4"
+		finding journald_size disk 3 WARN "journald uses $(human_bytes "$jbytes")" "Set SystemMaxUse (e.g. 200M) - qzop --tune-disk" "4"
 	fi
 	! _text || rpt_kv "journald" "$(human_bytes "$jbytes") (SystemMaxUse=${jmax:-default})" "$st"
 
@@ -1287,7 +1289,7 @@ section_disk() {
 	st=OK
 	if ((total_log > 2147483648)); then
 		st=WARN
-		finding disk 2 WARN "/var/log holds $(human_bytes "$total_log")" "Tighten logrotate for xray/backhaul logs - qzop --tune-disk" "4"
+		finding var_log_size disk 2 WARN "/var/log holds $(human_bytes "$total_log")" "Tighten logrotate for xray/backhaul logs - qzop --tune-disk" "4"
 	fi
 	! _text || rpt_kv "/var/log total" "$(human_bytes "$total_log")" "$st"
 	local i=0
@@ -1472,7 +1474,7 @@ section_kernel() {
 	if [[ "$cc" != bbr* ]]; then
 		if [[ "$bbr_avail" == yes ]]; then
 			st=WARN
-			finding kernel 4 WARN "Congestion control is '$cc' (BBR available)" \
+			finding congestion_control kernel 4 WARN "Congestion control is '$cc' (BBR available)" \
 				"BBR handles lossy Iran<->Kharej paths far better than cubic - Phase 2" "2"
 		else
 			st=INFO
@@ -1482,13 +1484,13 @@ section_kernel() {
 	st=OK
 	if [[ "$qdisc" == pfifo_fast ]]; then
 		st=WARN
-		finding kernel 2 WARN "default_qdisc is pfifo_fast" "Use fq (pacing for BBR) or fq_codel - Phase 2" "2"
+		finding default_qdisc kernel 2 WARN "default_qdisc is pfifo_fast" "Use fq (pacing for BBR) or fq_codel - Phase 2" "2"
 	fi
 	rpt_kv "default_qdisc" "$qdisc" "$st"
 	st=OK
 	if [[ "$ssai" == 1 ]]; then
 		st=WARN
-		finding kernel 2 WARN "tcp_slow_start_after_idle=1" \
+		finding tcp_slow_start_after_idle kernel 2 WARN "tcp_slow_start_after_idle=1" \
 			"Long-lived tunnel sockets collapse cwnd after every idle gap; set 0 - Phase 2" "2"
 	fi
 	rpt_kv "tcp_slow_start_after_idle" "$ssai" "$st"
@@ -1497,7 +1499,7 @@ section_kernel() {
 	st=OK
 	if [[ "$mtup" == 0 ]] && ((${#BH_IDS[@]} > 0 || ${#TUN_IFACES[@]} > 0)); then
 		st=WARN
-		finding kernel 2 WARN "tcp_mtu_probing=0 on a tunnel host" \
+		finding tcp_mtu_probing kernel 2 WARN "tcp_mtu_probing=0 on a tunnel host" \
 			"Enable PLPMTUD (1) to survive ICMP-filtered paths (PMTU black holes) - Phase 2" "2"
 	fi
 	rpt_kv "tcp_mtu_probing" "$mtup" "$st"
@@ -1510,7 +1512,7 @@ section_kernel() {
 	st=OK
 	if ((W_SOFTNET_DROP > 0)); then
 		st=WARN
-		finding kernel 3 WARN "Per-CPU backlog dropped $W_SOFTNET_DROP packet(s) in ${W_ELAPSED}s" \
+		finding softnet_drops kernel 3 WARN "Per-CPU backlog dropped $W_SOFTNET_DROP packet(s) in ${W_ELAPSED}s" \
 			"netdev_max_backlog too small for the packet rate - Phase 2" "2"
 	fi
 	rpt_kv "netdev_max_backlog" "${M[kernel/netdev_max_backlog]-}  (window: backlog drops $W_SOFTNET_DROP, budget squeezes $W_SOFTNET_SQUEEZE)" "$st"
@@ -1539,7 +1541,7 @@ section_rtt_bdp() {
 	local st=OK
 	if is_uint "$rmem_max_v" && fcmp "$rmem_max_v" "<" "$bdp100"; then
 		st=WARN
-		finding kernel 2 WARN "tcp_rmem max $(human_bytes "$rmem_max_v") < BDP $(human_bytes "$bdp100") (100 Mbit/s @ p90 RTT ${p90}ms)" \
+		finding tcp_buffers_small kernel 2 WARN "tcp_rmem max $(human_bytes "$rmem_max_v") < BDP $(human_bytes "$bdp100") (100 Mbit/s @ p90 RTT ${p90}ms)" \
 			"Single flows are window-limited on long paths; size buffers from measured RTT - Phase 2" "2"
 	fi
 	! _text || rpt_kv "Socket RTT (n=$n)" "p50 ${p50} ms, p90 ${p90} ms  $QZ_ARROW BDP@100Mbit $(human_bytes "$bdp100")" "$st"
@@ -1563,10 +1565,10 @@ section_conntrack() {
 	m_set kernel/conntrack_pct "$pct"
 	if fcmp "$pct" ">" 90; then
 		st=CRIT
-		finding kernel 6 CRIT "conntrack table ${pct}% full ($cnt/$mx)" "New flows will be dropped: raise nf_conntrack_max/hashsize - Phase 2" "2"
+		finding conntrack_full kernel 6 CRIT "conntrack table ${pct}% full ($cnt/$mx)" "New flows will be dropped: raise nf_conntrack_max/hashsize - Phase 2" "2"
 	elif fcmp "$pct" ">" 70; then
 		st=WARN
-		finding kernel 3 WARN "conntrack table ${pct}% full ($cnt/$mx)" "Raise nf_conntrack_max before peak hours - Phase 2" "2"
+		finding conntrack_full kernel 3 WARN "conntrack table ${pct}% full ($cnt/$mx)" "Raise nf_conntrack_max before peak hours - Phase 2" "2"
 	fi
 	rpt_kv "nf_conntrack" "$cnt / $mx (${pct}%)" "$st"
 
@@ -1594,7 +1596,7 @@ section_conntrack() {
 		st=OK
 		if ((drop + edrop > 0)); then
 			st=WARN
-			finding kernel 2 WARN "conntrack dropped $((drop + edrop)) flow(s) since boot" "Table overflowed at some point - Phase 2" "2"
+			finding conntrack_drops kernel 2 WARN "conntrack dropped $((drop + edrop)) flow(s) since boot" "Table overflowed at some point - Phase 2" "2"
 		fi
 		rpt_kv "conntrack drops (boot)" "drop $drop, early_drop $edrop, insert_failed $ifail" "$st"
 	fi
@@ -1641,11 +1643,11 @@ section_sockets() {
 	read -r _ pressure _ <<<"$tcpmem"
 	if is_uint "$tw" && is_uint "$twmax" && ((twmax > 0)) && ((tw * 100 / twmax > 80)); then
 		st=WARN
-		finding kernel 2 WARN "TIME_WAIT $tw is >80% of tcp_max_tw_buckets ($twmax)" "Short-lived connection churn: tune tw buckets/port range - Phase 2" "2"
+		finding time_wait_full kernel 2 WARN "TIME_WAIT $tw is >80% of tcp_max_tw_buckets ($twmax)" "Short-lived connection churn: tune tw buckets/port range - Phase 2" "2"
 	fi
 	if is_uint "$orphan" && is_uint "$omax" && ((omax > 0)) && ((orphan * 100 / omax > 50)); then
 		st=WARN
-		finding kernel 2 WARN "Orphaned sockets $orphan >50% of tcp_max_orphans ($omax)" "Kernel will start resetting connections - Phase 2" "2"
+		finding orphans_high kernel 2 WARN "Orphaned sockets $orphan >50% of tcp_max_orphans ($omax)" "Kernel will start resetting connections - Phase 2" "2"
 	fi
 	rpt_kv "tw / orphan limits" "tcp_max_tw_buckets $twmax, tcp_max_orphans $omax" "$st"
 	# TCPAbortOnMemory counts two unrelated things; only the kernel log says
@@ -1660,7 +1662,7 @@ section_sockets() {
 	st=OK
 	if is_uint "$pressure" && ((pressure > 0 && sk_mem > pressure)); then
 		st=CRIT
-		finding kernel 4 CRIT "TCP memory pressure: $sk_mem pages > tcp_mem pressure $pressure" "Kernel is shrinking socket buffers: raise tcp_mem - Phase 2" "2"
+		finding tcp_memory_pressure kernel 4 CRIT "TCP memory pressure: $sk_mem pages > tcp_mem pressure $pressure" "Kernel is shrinking socket buffers: raise tcp_mem - Phase 2" "2"
 	fi
 	m_set sockets/tcp_mem_limits "$tcpmem"
 	rpt_kv "TCP memory" "$sk_mem pages (tcp_mem: $tcpmem)" "$st"
@@ -1683,7 +1685,7 @@ section_sockets() {
 	st=OK
 	if ((W_LISTEN_OVF > 0)); then
 		st=CRIT
-		finding kernel 5 CRIT "Accept queue overflowing NOW ($W_LISTEN_OVF in ${W_ELAPSED}s)" \
+		finding accept_queue_overflow kernel 5 CRIT "Accept queue overflowing NOW ($W_LISTEN_OVF in ${W_ELAPSED}s)" \
 			"Listener can't accept fast enough: raise somaxconn/backlog, check CPU - Phase 2" "2"
 	elif ((ovf_boot > 0)); then
 		st=INFO
@@ -1693,10 +1695,10 @@ section_sockets() {
 	if ((W_TCP_OUTSEGS > 1000)); then
 		if fcmp "$W_TCP_RETRANS_PCT" ">" 5; then
 			st=CRIT
-			finding kernel 4 CRIT "TCP retransmissions ${W_TCP_RETRANS_PCT}% in window" "Lossy path/congestion: BBR + fq strongly advised - Phase 2" "2"
+			finding tcp_retransmissions kernel 4 CRIT "TCP retransmissions ${W_TCP_RETRANS_PCT}% in window" "Lossy path/congestion: BBR + fq strongly advised - Phase 2" "2"
 		elif fcmp "$W_TCP_RETRANS_PCT" ">" 2; then
 			st=WARN
-			finding kernel 2 WARN "TCP retransmissions ${W_TCP_RETRANS_PCT}% in window" "Path loss detected: BBR + fq advised - Phase 2" "2"
+			finding tcp_retransmissions kernel 2 WARN "TCP retransmissions ${W_TCP_RETRANS_PCT}% in window" "Path loss detected: BBR + fq advised - Phase 2" "2"
 		fi
 	fi
 	rpt_kv "TCP retransmits" "window ${W_TCP_RETRANS_PCT}% of $W_TCP_OUTSEGS segs, boot ${rt_boot_pct}%" "$st"
@@ -1716,7 +1718,7 @@ section_fds() {
 	m_set fds/shell_ulimit_n "$sh_ulimit"
 	if is_uint "$alloc" && is_uint "$fmax" && ((fmax > 0)) && ((alloc * 100 / fmax > 70)); then
 		st=WARN
-		finding kernel 3 WARN "System file handles $alloc/$fmax (>70%)" "Raise fs.file-max - Phase 2" "2"
+		finding file_handles_high kernel 3 WARN "System file handles $alloc/$fmax (>70%)" "Raise fs.file-max - Phase 2" "2"
 	fi
 	rpt_kv "File handles" "$alloc allocated / file-max $fmax, nr_open $nropen" "$st"
 	rpt_kv "ulimit -n (this shell)" "$sh_ulimit"
@@ -1735,11 +1737,11 @@ section_fds() {
 			pct=$((open * 100 / limit))
 			if ((pct > 70)); then
 				st=CRIT
-				finding kernel 4 CRIT "$name (pid $pid) uses $open/$limit FDs (${pct}%)" \
+				finding process_fds_high kernel 4 CRIT "$name (pid $pid) uses $open/$limit FDs (${pct}%)" \
 					"Raise LimitNOFILE for its unit before it hits EMFILE - Phase 2" "2"
 			elif ((limit < 65536)) && ((open > 1000)); then
 				st=WARN
-				finding kernel 2 WARN "$name (pid $pid) LimitNOFILE=$limit with $open open" \
+				finding process_fd_limit_low kernel 2 WARN "$name (pid $pid) LimitNOFILE=$limit with $open open" \
 					"Set LimitNOFILE=1048576 via a unit drop-in - Phase 2" "2"
 			fi
 		fi
@@ -1859,29 +1861,29 @@ section_nic() {
 			dpct=$REPLY
 			if [[ "$kind" == tun ]] && ((txd > 0)); then
 				# TUN TX = kernel -> tunnel process: its queue overflowed.
-				finding tunnels 3 WARN "$i TUN queue overflow: $txd packet(s) dropped in ${W_ELAPSED}s (${dpct}%)" \
+				finding tun_queue_overflow tunnels 3 WARN "$i TUN queue overflow: $txd packet(s) dropped in ${W_ELAPSED}s (${dpct}%)" \
 					"The tunnel process is not draining its TUN fd (see section 6 verdict); raise txqueuelen only if it is busy, not stalled" "audit"
 			elif fcmp "$dpct" ">" 1; then
-				finding tunnels 4 CRIT "$i dropping packets NOW: $wd in ${W_ELAPSED}s (${dpct}%)" \
+				finding interface_drops tunnels 4 CRIT "$i dropping packets NOW: $wd in ${W_ELAPSED}s (${dpct}%)" \
 					"Check txqueuelen / ring buffers / CPU (softirq) - Phase 2" "2"
 			else
-				finding tunnels 2 WARN "$i dropped $wd packet(s) in ${W_ELAPSED}s (${dpct}%)" \
+				finding interface_drops tunnels 2 WARN "$i dropped $wd packet(s) in ${W_ELAPSED}s (${dpct}%)" \
 					"Watch with qzop --status; raise txqueuelen/rings if persistent - Phase 2" "2"
 			fi
 		fi
 		if ((rxe + txe > 0)); then
-			finding tunnels 2 WARN "$i interface errors in window ($((rxe + txe)))" "Check driver/link; for TUN: userspace reader too slow" "audit"
+			finding interface_errors tunnels 2 WARN "$i interface errors in window ($((rxe + txe)))" "Check driver/link; for TUN: userspace reader too slow" "audit"
 		fi
 		local tp=$((rxp + txp)) td=$((rxdt + txdt))
 		if ((tp > 10000)) && ((td * 100 > tp)); then
-			finding tunnels 1 INFO "$i since-boot drop ratio $(fpct "$td" "$tp")%" "Historical drops; correlate with peak hours" "audit"
+			finding interface_drops_since_boot tunnels 1 INFO "$i since-boot drop ratio $(fpct "$td" "$tp")%" "Historical drops; correlate with peak hours" "audit"
 		fi
 
 		# MTU sanity for raw-IP encapsulation
 		local oh
 		oh=$(encap_overhead "$kind")
 		if [[ -n "$oh" ]] && is_uint "$mtu" && ((mtu + oh > DEFAULT_MTU)); then
-			finding tunnels 3 WARN "$i ($kind) MTU $mtu + ${oh}B overhead > underlay MTU $DEFAULT_MTU" \
+			finding interface_mtu_too_large tunnels 3 WARN "$i ($kind) MTU $mtu + ${oh}B overhead > underlay MTU $DEFAULT_MTU" \
 				"Inner packets will fragment or black-hole: set MTU <= $((DEFAULT_MTU - oh)) - qzop --tune-tunnels" "4"
 			m_set "$k/mtu_risk" "yes"
 		fi
@@ -1905,17 +1907,17 @@ _nic_queues() {
 		done
 	fi
 	if ((${#W_NQ[@]} < rxq)); then
-		finding tunnels 2 WARN "$nic runs ${#W_NQ[@]} of its $rxq RX queues: the driver gave the others up for want of memory" \
+		finding rx_queues_missing tunnels 2 WARN "$nic runs ${#W_NQ[@]} of its $rxq RX queues: the driver gave the others up for want of memory" \
 			"They come back with a reboot, nothing else brings them back" "audit"
 	fi
 	case "$NQ_VERDICT" in
 	none) return 0 ;;
 	ring)
-		finding tunnels 1 INFO "RX queue $NQ_HOT of $nic loses packets: $(nq_text ring)" \
+		finding rx_queue_loss tunnels 1 INFO "RX queue $NQ_HOT of $nic loses packets: $(nq_text ring)" \
 			"Opt-in, on Iran relays, at a quiet hour: qzop --nic-ring --dry-run" "2"
 		;;
 	*)
-		finding tunnels 1 INFO "RX queue $NQ_HOT of $nic loses packets: $(nq_text "$NQ_VERDICT")" \
+		finding rx_queue_loss tunnels 1 INFO "RX queue $NQ_HOT of $nic loses packets: $(nq_text "$NQ_VERDICT")" \
 			"A larger RX ring does not help here" "audit"
 		;;
 	esac
@@ -1946,7 +1948,7 @@ section_nic_driver() {
 	st=OK
 	if [[ "$drv" == e1000* && "${M[system/virtualization]-}" == vmware ]]; then
 		st=WARN
-		finding tunnels 2 WARN "Emulated $drv NIC on VMware" "Ask provider for vmxnet3 (paravirtual, multiqueue)" "provider"
+		finding emulated_nic tunnels 2 WARN "Emulated $drv NIC on VMware" "Ask provider for vmxnet3 (paravirtual, multiqueue)" "provider"
 	fi
 	rpt_kv "Driver / speed" "${drv:-unknown} / $speed" "$st"
 	st=OK
@@ -2066,7 +2068,7 @@ section_pmtu() {
 			rpt_kv "PMTU $QZ_ARROW $t" "ICMP filtered (cannot measure; PLPMTUD advised)" INFO
 		elif is_uint "$res" && ((res < DEFAULT_MTU)); then
 			rpt_kv "PMTU $QZ_ARROW $t" "$res (< NIC MTU $DEFAULT_MTU)" WARN
-			finding tunnels 3 WARN "Path MTU to $t is $res (< NIC MTU $DEFAULT_MTU)" \
+			finding path_mtu_low tunnels 3 WARN "Path MTU to $t is $res (< NIC MTU $DEFAULT_MTU)" \
 				"Size tunnel MTU/MSS to the path, enable tcp_mtu_probing - qzop --tune-kernel / --tune-tunnels" "4"
 		else
 			rpt_kv "PMTU $QZ_ARROW $t" "$res" OK
@@ -2234,20 +2236,20 @@ section_dns() {
 	m_set dns/best_public "${best_pub:-none}"
 
 	if [[ "$sys_med" == fail ]]; then
-		finding dns 12 CRIT "System resolver ${sys:-none} is not answering" \
+		finding resolver_down dns 12 CRIT "System resolver ${sys:-none} is not answering" \
 			"Every new outbound connection that needs DNS stalls: local cache with reachable upstreams - Phase 3" "3"
 	elif ((sys_med > 300)); then
-		finding dns 8 CRIT "System resolver slow: median ${sys_med} ms" "Deploy local dnsmasq cache with fastest upstreams - Phase 3" "3"
+		finding resolver_slow dns 8 CRIT "System resolver slow: median ${sys_med} ms" "Deploy local dnsmasq cache with fastest upstreams - Phase 3" "3"
 	elif ((sys_med > 100)); then
-		finding dns 4 WARN "System resolver median ${sys_med} ms (>100 ms)" "Local caching resolver recommended - Phase 3" "3"
+		finding resolver_slow dns 4 WARN "System resolver median ${sys_med} ms (>100 ms)" "Local caching resolver recommended - Phase 3" "3"
 	fi
 	if [[ "$sys_med" != fail && -n "$best_pub" ]] && ((sys_med - best_ms > 50 && sys_med > 2 * best_ms)); then
-		finding dns 2 INFO "$best_pub answers in ${best_ms} ms vs system ${sys_med} ms" "Use measured-fastest upstreams - Phase 3" "3"
+		finding resolver_faster_available dns 2 INFO "$best_pub answers in ${best_ms} ms vs system ${sys_med} ms" "Use measured-fastest upstreams - Phase 3" "3"
 	fi
 	if [[ "$listener" == none && "${M[xui/installed]-}" == yes ]]; then
 		case "$sys" in
 		127.* | ::1) : ;;
-		*) finding dns 2 WARN "No local DNS cache on an xray host" "xray resolves per connection: local dnsmasq cache - Phase 3" "3" ;;
+		*) finding dns_cache_missing dns 2 WARN "No local DNS cache on an xray host" "xray resolves per connection: local dnsmasq cache - Phase 3" "3" ;;
 		esac
 	fi
 	return 0
@@ -2269,7 +2271,7 @@ section_xui() {
 		st=INFO
 	elif [[ "$act" != active && "$act" != running ]]; then
 		st=CRIT
-		finding tunnels 6 CRIT "x-ui service is '$act'" "Check 'journalctl -u x-ui -n 100'" "audit"
+		finding xui_down tunnels 6 CRIT "x-ui service is '$act'" "Check 'journalctl -u x-ui -n 100'" "audit"
 	fi
 	rpt_kv "x-ui service" "$act (enabled: ${M[xui/service_enabled]-})" "$st"
 	! _text || rpt_kv "x-ui LimitNOFILE" "${M[xui/limit_nofile]-}" "$([[ "${M[xui/limit_nofile]-}" =~ ^[0-9]+$ ]] && ((${M[xui/limit_nofile]-} < 65536)) && echo WARN)"
@@ -2282,7 +2284,7 @@ section_xui() {
 
 	local pid c rss io estab
 	if ((${#XRAY_PIDS[@]} == 0)); then
-		[[ "$act" == active ]] && finding tunnels 6 CRIT "x-ui is active but no xray process runs" "xray crashed or failed to start: check panel logs" "audit"
+		[[ "$act" == active ]] && finding xray_down tunnels 6 CRIT "x-ui is active but no xray process runs" "xray crashed or failed to start: check panel logs" "audit"
 		! _text || rpt_kv "xray process" "not running" "$([[ "$act" == active ]] && echo CRIT || echo WARN)"
 	fi
 	for pid in "${XRAY_PIDS[@]}"; do
@@ -2320,7 +2322,7 @@ section_xui() {
 	! _text || rpt_kv "xray dns block" "${dns:-?}${dns:+ ${M[xray/dns_servers]-}}" "$([[ "$srv" == none ]] && echo OK || echo "$js")"
 	rpt_kv "freedom domainStrategy" "${fs:-?} ($jd)" "$js"
 	if [[ "$js" == WARN ]]; then
-		finding dns 3 WARN "xray resolves with its own DNS client (dns block ${srv:-none}, freedom ${fs:-AsIs})" \
+		finding xray_own_dns dns 3 WARN "xray resolves with its own DNS client (dns block ${srv:-none}, freedom ${fs:-AsIs})" \
 			"Remove the dns block / set freedom AsIs so xray dials through /etc/resolv.conf -> local dnsmasq cache - Phase 3" "3"
 	fi
 	rpt_kv "routing domainStrategy" "${M[xray/routing_strategy]-}"
@@ -2330,7 +2332,7 @@ section_xui() {
 	st=OK
 	if [[ "$ll" == debug || "$ll" == info ]]; then
 		st=WARN
-		finding disk 2 WARN "xray loglevel '$ll'" "Use 'warning' on busy nodes (CPU + disk) - Phase 3" "3"
+		finding xray_loglevel disk 2 WARN "xray loglevel '$ll'" "Use 'warning' on busy nodes (CPU + disk) - Phase 3" "3"
 	fi
 	rpt_kv "log level / access log" "$ll / ${acc:-none}" "$st"
 	if [[ -n "$acc" && "$acc" != none && -f "$acc" ]]; then
@@ -2338,7 +2340,7 @@ section_xui() {
 		asz=$(stat -c %s "$acc" 2>/dev/null || echo 0)
 		m_set xray/access_log_bytes "$asz"
 		if ((asz > 524288000)); then
-			finding disk 2 WARN "xray access log is $(human_bytes "$asz")" "Rotate/disable access log - qzop --tune-disk" "4"
+			finding xray_access_log_size disk 2 WARN "xray access log is $(human_bytes "$asz")" "Rotate/disable access log - qzop --tune-disk" "4"
 		fi
 		! _text || rpt_kv "access log size" "$(human_bytes "$asz")"
 	fi
@@ -2394,50 +2396,50 @@ section_backhaul() {
 		verdict="UNKNOWN" st=INFO
 		if [[ "$act" == failed ]]; then
 			verdict="FAILED" st=CRIT
-			finding tunnels 6 CRIT "Backhaul $id is FAILED" "Check 'journalctl -u $id -n 50'; fix config or disable the unit" "audit"
+			finding backhaul_failed tunnels 6 CRIT "Backhaul $id is FAILED" "Check 'journalctl -u $id -n 50'; fix config or disable the unit" "audit"
 		elif [[ "$act" == activating || "${BH[$id/sub]:-}" == auto-restart ]] || { is_uint "$rst" && ((rst >= 5)); }; then
 			verdict="CRASH-LOOP" st=CRIT
-			finding tunnels 4 CRIT "Backhaul $id is restart-looping (NRestarts=$rst)" "Peer unreachable or bad config: each restart drops every user on it" "audit"
+			finding backhaul_restart_loop tunnels 4 CRIT "Backhaul $id is restart-looping (NRestarts=$rst)" "Peer unreachable or bad config: each restart drops every user on it" "audit"
 		elif [[ "$act" == active || "$act" == running ]]; then
 			local io_i
 			r_round "$io"
 			io_i=$REPLY
 			if ((txdrop > 0 && txbytes == 0)); then
 				verdict="STALLED" st=CRIT
-				finding tunnels 6 CRIT "Backhaul $id is STALLED: kernel queued traffic for ${ifs// /,} but the process read nothing ($txdrop drops in ${W_ELAPSED}s)" \
+				finding backhaul_stalled tunnels 6 CRIT "Backhaul $id is STALLED: kernel queued traffic for ${ifs// /,} but the process read nothing ($txdrop drops in ${W_ELAPSED}s)" \
 					"Users on this tunnel are blackholed: restart it and check its peer/log" "audit"
 			elif ((rate >= QZOP_LIVE_BPS || io_i >= QZOP_LIVE_BPS * 2)); then
 				verdict="LIVE" st=OK
 			elif fcmp "$cpu" ">=" "$QZOP_IDLE_BURN_CPU"; then
 				verdict="IDLE-BURNING" st=CRIT
-				finding tunnels 5 CRIT "Backhaul $id idle but burning ${cpu}% CPU" \
+				finding backhaul_idle_cpu tunnels 5 CRIT "Backhaul $id idle but burning ${cpu}% CPU" \
 					"No traffic in window yet CPU busy (spin/reconnect loop): stop or fix it - frees CPU for live tunnels" "audit"
 			else
 				verdict="IDLE" st=WARN
-				finding tunnels 1 INFO "Backhaul $id carried no traffic in ${W_ELAPSED}s window" "If permanently unused, disable it (re-check at peak hours)" "audit"
+				finding backhaul_no_traffic tunnels 1 INFO "Backhaul $id carried no traffic in ${W_ELAPSED}s window" "If permanently unused, disable it (re-check at peak hours)" "audit"
 			fi
 		elif [[ "$act" == inactive ]]; then
 			if [[ "$en" == enabled ]]; then
 				verdict="STOPPED" st=WARN
-				finding tunnels 2 WARN "Backhaul $id is enabled but not running" "Start it or disable it so boot state matches intent" "audit"
+				finding backhaul_not_running tunnels 2 WARN "Backhaul $id is enabled but not running" "Start it or disable it so boot state matches intent" "audit"
 			else
 				verdict="DISABLED" st=INFO
 			fi
 		fi
 		[[ "${BH[$id/config_state]}" == missing ]] && {
 			st=CRIT
-			finding tunnels 3 CRIT "Backhaul $id config missing: $cfg" "Unit will fail on next restart" "audit"
+			finding backhaul_config_missing tunnels 3 CRIT "Backhaul $id config missing: $cfg" "Unit will fail on next restart" "audit"
 		}
 		if [[ -n "$cfg" && -z "${cfg_reported[$cfg]:-}" && "${cfg_users[$cfg]}" == *" "*" "* ]]; then
 			cfg_reported[$cfg]=1
-			finding tunnels 2 WARN "Config $cfg shared by:${cfg_users[$cfg]}" "Two tunnels on one config fight for the same ports/token" "audit"
+			finding backhaul_config_shared tunnels 2 WARN "Config $cfg shared by:${cfg_users[$cfg]}" "Two tunnels on one config fight for the same ports/token" "audit"
 		fi
 		local ll=${BH[$id/cfg/log_level]:-}
-		[[ "$ll" == debug || "$ll" == trace ]] && finding disk 1 INFO "Backhaul $id log_level=$ll" "Use 'info' or 'warn' in production - Phase 4" "4"
+		[[ "$ll" == debug || "$ll" == trace ]] && finding backhaul_loglevel disk 1 INFO "Backhaul $id log_level=$ll" "Use 'info' or 'warn' in production - Phase 4" "4"
 
 		# MTU of TUN-based transports vs underlay
 		if is_uint "$mtu" && [[ "$tr" =~ ^(gre|ipx|ip|udp|tun|faketcptun)$ ]] && ((mtu + 28 > DEFAULT_MTU)); then
-			finding tunnels 3 WARN "Backhaul $id mtu=$mtu + encapsulation > underlay MTU $DEFAULT_MTU" \
+			finding backhaul_mtu_too_large tunnels 3 WARN "Backhaul $id mtu=$mtu + encapsulation > underlay MTU $DEFAULT_MTU" \
 				"Lower tunnel mtu (measured PMTU minus overhead) - qzop --tune-tunnels" "4"
 		fi
 

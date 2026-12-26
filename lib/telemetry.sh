@@ -843,18 +843,18 @@ tm_mss_of() {
 }
 
 tm_sec_health() { # [M] the score needs every section before it
-	local nc=0 nw=0 ni=0 i=0 cat pts sev title rec
+	local nc=0 nw=0 ni=0 i=0 cat pts sev title rec code
 	tm_put health.score "$SCORE_TOTAL"
 	tm_put health.grade "$SCORE_GRADE"
-	while IFS='|' read -r cat pts sev title rec _; do
+	while IFS='|' read -r cat pts sev title rec _ code; do
 		[[ -n "$cat" ]] || continue
 		case "$sev" in CRIT) nc=$((nc + 1)) ;; WARN) nw=$((nw + 1)) ;; *) ni=$((ni + 1)) ;; esac
-		[[ "$TM_KIND" == audit ]] || continue
+		tm_put "findings.$i.code" "$code"
 		tm_put "findings.$i.severity" "$sev"
 		tm_put "findings.$i.category" "$cat"
 		tm_put "findings.$i.points" "$pts"
 		tm_put "findings.$i.title" "$title"
-		tm_put "findings.$i.recommendation" "$rec"
+		[[ "$TM_KIND" != audit ]] || tm_put "findings.$i.recommendation" "$rec"
 		i=$((i + 1))
 	done < <(sorted_findings)
 	tm_put health.critical "$nc"

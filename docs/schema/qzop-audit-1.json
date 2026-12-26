@@ -562,9 +562,10 @@
             "restarts": {"description": "systemd NRestarts", "type": ["integer", "null"]}
           }}
       }}},
-    "findings": {"description": "most severe first", "type": "array", "maxItems": 48, "items": {"type": "object",
-      "required": ["severity", "category", "points", "title", "recommendation"],
+    "findings": {"description": "most severe first: what health.critical, .warning and .info count", "type": "array", "maxItems": 48, "items": {"type": "object",
+      "required": ["code", "severity", "category", "points", "title", "recommendation"],
       "properties": {
+        "code": {"description": "short name of the kind of finding; stays the same between versions, the title does not", "type": ["string", "null"]},
         "severity": {"enum": ["CRIT", "WARN", "INFO", null]},
         "category": {"type": ["string", "null"]},
         "points": {"description": "taken off the score", "type": ["integer", "null"]},

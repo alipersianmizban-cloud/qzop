@@ -636,7 +636,7 @@ Two ways to the same document:
   `root:adm`, like the system logs: a collector needs root or group `adm`.
 - **`qzop --status --json`** measures now: about 3 s, never more than 5 s.
 
-`qzop --audit --json` is the same document with the findings and full detail.
+`qzop --audit --json` is the same document with advice per finding and full detail.
 
 The fields, their types and limits are published in
 [`docs/schema`](docs/schema) (JSON Schema). `schema_version` 1.x only ever
@@ -690,6 +690,11 @@ hours under `recent`, and in total) and how busy the CPU of its interrupt is.
 
 Since schema 1.3, `state.dns.intercepted` says whether the network answers DNS in
 place of every resolver (Iran networks; `null` elsewhere).
+
+Also since schema 1.3, `findings[]` is in the status document, too (`code`,
+`severity`, `category`, `points`, `title`; the advice only in the audit), so
+`health.critical: 1` always has a name. Match on `code`: it stays the same, titles
+carry numbers and may be reworded.
 
 Some numbers need care: `live_delta.cpu` leaves out what qzop itself used while it
 measured: `idle_pct` counts it as idle and `qzop_self_pct` says how much it is.

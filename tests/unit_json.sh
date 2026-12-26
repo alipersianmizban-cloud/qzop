@@ -68,7 +68,7 @@ eq "every path is listed once" "$(js_fields | cut -d'|' -f1 | sort | uniq -d)" "
 eq "only known types" "$(js_fields | cut -d'|' -f2 | grep -vE '^((str|int|num|bool)!?|enum!?:[A-Za-z0-9_,-]+|(str|int|list):[0-9]+)$' || true)" ""
 eq "scope is S or A, four columns" "$(js_fields | awk -F'|' 'NF != 4 || $3 !~ /^[SA]$/' || true)" ""
 eq "the version in the title" "$(j "$REPO/docs/schema/qzop-status-1.json" 'd["title"]')" "qzop.status $JS_SCHEMA_VERSION"
-no_ "the status document has no findings" grep -q '"findings"' "$REPO/docs/schema/qzop-status-1.json"
+no_ "the status document names findings, but gives no advice" grep -q '"recommendation"' "$REPO/docs/schema/qzop-status-1.json"
 # additive only: every field of the schema 1.2 that hosts already publish
 eq "nothing that schema 1.2 published is gone or has another type" "$(
 	js_fields | cut -d'|' -f1,2 | sort >"$T/now"
@@ -359,6 +359,32 @@ eq "dns: no second dump" "$(wc -l <"$T/signals")" 1
 	_tm_stale_needed && echo yes
 ) >"$T/out" || true
 eq "dns: a reading of an earlier dnsmasq is not" "$(cat "$T/out")" yes
+
+# ---------------------------------------------------------------------------
+# Findings: a count without a name helps nobody
+# ---------------------------------------------------------------------------
+health_doc() { # KIND -> $T/doc
+	(
+		FINDINGS=()
+		finding cpu_steal compute 5 WARN "CPU steal 7% (>5%)" "x" provider
+		finding backhaul_stalled tunnels 6 CRIT "Backhaul b.service is STALLED | now" "restart it" audit
+		finding rx_queue_loss tunnels 1 INFO "RX queue 5 of ens160 loses packets" "x" 2
+		finding cpu_load compute 12 CRIT "CPU oversubscribed: load5/core = 2.9" "x" audit
+		compute_score
+		TM_FD=1 TM_KIND=$1
+		tm_sec_health
+	) | js_render "$1" >"$T/doc"
+	yes_ "findings: $1 document is valid" valid "$1" "$T/doc"
+}
+for k in status audit; do
+	health_doc "$k"
+	eq "findings: $k: every critical one is named, the heaviest first" "$(j "$T/doc" '[d["health"]["critical"], [(f["code"], f["points"], f["category"]) for f in d["findings"] if f["severity"] == "CRIT"]]')" \
+		"[2, [('cpu_load', 12, 'compute'), ('backhaul_stalled', 6, 'tunnels')]]"
+	eq "findings: $k: counts and list agree" "$(j "$T/doc" '[d["health"][k] for k in ("critical", "warning", "info")] == [[f["severity"] for f in d["findings"]].count(s) for s in ("CRIT", "WARN", "INFO")]')" True
+	eq "findings: $k: titles" "$(j "$T/doc" '[f["title"] for f in d["findings"]][1:3]')" "['Backhaul b.service is STALLED / now', 'CPU steal 7% (>5%)']"
+done
+eq "findings: only the audit has the advice" "$(j "$T/doc" 'd["findings"][1]["recommendation"]')" "restart it"
+eq "findings: every call has a code, category, points and severity" "$(grep -nE '(^|[^_[:alnum:]$])finding [^A-Z]' "$REPO"/lib/profiler.sh | grep -vE '^[0-9]+:(#|.*rpt_note)' | grep -vE 'finding [a-z][a-z0-9_]+ (compute|disk|kernel|tunnels|dns) [0-9]+ (CRIT|WARN|INFO) "' || true)" ""
 
 # ---------------------------------------------------------------------------
 # Idle time: one total with, one without qzop's own use

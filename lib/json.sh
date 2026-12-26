@@ -351,11 +351,12 @@ tunnels[].boot_cumulative.tx_bytes|int|S|
 tunnels[].boot_cumulative.rx_dropped|int|S|
 tunnels[].boot_cumulative.tx_dropped|int|S|
 tunnels[].boot_cumulative.restarts|int|S|systemd NRestarts
-findings|list:48|A|most severe first
-findings[].severity|enum:CRIT,WARN,INFO|A|
-findings[].category|str|A|
-findings[].points|int|A|taken off the score
-findings[].title|str|A|
+findings|list:48|S|most severe first: what health.critical, .warning and .info count
+findings[].code|str|S|short name of the kind of finding; stays the same between versions, the title does not
+findings[].severity|enum:CRIT,WARN,INFO|S|
+findings[].category|str|S|
+findings[].points|int|S|taken off the score
+findings[].title|str|S|
 findings[].recommendation|str|A|
 audit.role_signals|str:24|A|
 audit.sysctl|list:48|A|
