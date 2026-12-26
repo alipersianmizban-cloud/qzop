@@ -460,6 +460,12 @@ removes it.
 | `mtu` location in the TOML | `Backhaul_Premium` spoof configs keep it under `[tun]`, older ones under `[client]`/`[server]`: the section whose value matches the live interface MTU is edited (`[tun]` first), and only that line |
 | TUN interface mtu < 1500, or PMTU < 1500 on a packet tunnel; forwarding evidence: `net.ipv4.ip_forward=1` (or IPv6 forwarding), iptables `DNAT`/`SNAT`/`MASQUERADE` or `FORWARD` rules, nft `dnat`/`snat`/`masquerade` | **automatic** (v1.0.3, during `--tune-tunnels` and `--apply`; `--no-mss-clamp` opts out, `--mss-clamp` skips the forwarding check): qzop loads its **own** nftables table `inet qzop_mss` (forward hook, SYN only, both directions, lower-only): a TUN device with mtu N gets `maxseg size set N-40` (IPv4) / `N-60` (IPv6) even when the underlay PMTU is 1500 (an Iran relay DNATs client ports into a 1420 `backhaulye` behind a 1500 NIC: without it, full-size client segments do not fit the tunnel); a packet tunnel whose PMTU < 1500 but whose mtu is still 1500 gets `maxseg size set rt mtu`. Loaded from `/etc/qzop/qzop-mss.nft` via `qzop-mss.service` (survives reboots). Other tables (rtun, x-ui, the admin's) are never touched; `--rollback` deletes the table, unit and file. A host that forwards nothing only gets a note (the forward hook would never see the traffic); with `--no-mss-clamp`, or without nft/systemd, a `TCPMSS --clamp-mss-to-pmtu` rule is **suggested** instead |
 
+**High `Tcp:InErrs` is normal here.** Raw Backhaul tunnels (`ipx`) send their packets
+with the TCP checksum `0x0000`. Backhaul reads them itself; the kernel's TCP sees the same
+packets, finds the checksum wrong and counts each one in `Tcp:InErrs` and `Tcp:InCsumErrors`
+(`nstat -az TcpInErrs TcpInCsumErrors`). The two rise together with the tunnel's traffic and
+are no loss. Look for a cause only when `InErrs` rises faster than `InCsumErrors`.
+
 The TOML edit changes exactly one line (checked before the atomic same-directory
 rename); comments, tokens, spacing, CRLF and a missing final newline are kept.
 Tunnels are restarted **one at a time**, idle ones first and the busiest LIVE
