@@ -993,19 +993,43 @@ nr_ring_restore() {
 # Verify / confirm / revert
 # ===========================================================================
 _nr_compare() { # DEV AT
-	local q b a hb ha how
-	if ! read -r q b a hb ha how < <(nq_compare "$1" "$2" "$EPOCHSECONDS" <"$QZOP_NQ_SAMPLES" 2>/dev/null); then
-		printf '  loss before and after: not known yet (the guardian takes a sample every half hour)\n'
+	local live out base hb ha hs v qb b qa a q pb lb pa la ch
+	# with the counters as they are now: the last sample can be half an hour old
+	live=$(bk_ring_now "$1")
+	live=$(nq_sample "$1" "${live%% *}")
+	if ! out=$({
+		cat -- "$QZOP_NQ_SAMPLES" 2>/dev/null || true
+		printf '%s\n' "$live"
+	} | nq_compare "$1" "$2" "$EPOCHSECONDS"); then
+		printf '  loss before and after: not known (it takes samples from before and after the change: one every half hour, kept for 5 days)\n'
 		return 0
 	fi
-	printf '  queue %s lost %s per million before (%s h%s), %s since (%s h)\n' "$q" "$b" "$hb" "$([[ "$how" == same ]] && echo ", same hours of the day")" "$a" "$ha"
-	if awk -v h="$ha" 'BEGIN { exit !(h < 20) }'; then
-		log_info "nic-ring: judge that after a full day"
-	elif ((a * 2 <= b)); then
-		log_ok "nic-ring: the loss at least halved"
+	read -r _ base hb ha hs v qb b _ qa a _ <<<"$out"
+	printf '  packets lost because no RX buffer was free, per million:\n'
+	case "$base" in
+	same) printf '    before: %s h, the same hours of the day before\n' "$hb" ;;
+	any) printf '    before: %s h of samples\n' "$hb" ;;
+	*) printf '    before: up to %s h, all since the counters began (only %s h were sampled, too little to go by)\n' "$hb" "$hs" ;;
+	esac
+	if awk -v h="$ha" 'BEGIN { exit !(h < 23.7) }'; then
+		printf '    since:  %s h, all since the change\n' "$ha"
 	else
-		log_warn "nic-ring: the loss did not halve: the ring was not the bottleneck. Undo: qzop --nic-ring --revert"
+		printf '    since:  the last %s h\n' "$ha"
 	fi
+	while read -r _ q pb lb pa la ch; do
+		printf '    queue %-2s  %s before (%s lost), %s since (%s lost)%s\n' "$q" "$pb" "$lb" "$pa" "$la" "$([[ "$ch" == - ]] || echo ", $ch%")"
+	done < <(sed 1d <<<"$out")
+	[[ "$qb$qa" != -- ]] || printf '    no queue lost a packet, before or since\n'
+	if [[ "$qa" != - && "$qb" != - && "$qa" != "$qb" ]]; then
+		printf '    the worst queue was %s (%s) and is %s now (%s): a tunnel that connects again can land on another queue\n' "$qb" "$b" "$qa" "$a"
+	fi
+	case "$v" in
+	early) log_info "nic-ring: judge that after a full day" ;;
+	short) log_info "nic-ring: only $hb h are known from before the change: too little to judge it" ;;
+	clean) log_info "nic-ring: no loss is known from before the change: nothing to judge it by" ;;
+	halved) log_ok "nic-ring: the loss at least halved (worst queue: $b per million before, $a since)" ;;
+	*) log_warn "nic-ring: the loss did not halve (worst queue: $b per million before, $a since): the ring was not the bottleneck. Undo: qzop --nic-ring --revert" ;;
+	esac
 }
 
 nicring_verify() {

@@ -33,6 +33,7 @@ NQ_EVERY=1800   # seconds between two samples
 NQ_KEEP=240     # samples kept: 5 days
 NQ_RATE=0.2     # lost packets per second that count as a loss ...
 NQ_MIN=5        # ... and at least so many in a short window: one is a blip
+NQ_ENOUGH=21600 # seconds sampled before a ring change that are enough to compare with: 6 h
 
 # One line per RX queue:
 #   QUEUE PPS LOST ALLOC_FAILED CPU SOFTIRQ% IDLE% STEAL% PACKETS LOST_TOTAL RECENT_PACKETS RECENT_LOST
@@ -162,41 +163,101 @@ nq_line() {
 }
 nq_hours() { if (($1 < 5400)); then echo "$((($1 + 30) / 60)) min"; else echo "$((($1 + 1800) / 3600)) h"; fi; }
 
-# nq_compare DEV CHANGED_EPOCH NOW < samples
-#   -> "HOT_QUEUE PPM_BEFORE PPM_AFTER HOURS_BEFORE HOURS_AFTER same|any", rc 1 =
-#      nothing to compare yet
-# After: since the change, at most 24 h. Before: the same hours of the day
-# before the change ("same"), or all there is from before ("any").
+# nq_compare DEV CHANGED_EPOCH NOW < samples; rc 1 = nothing to compare yet
+#   "sum BASE HOURS_BEFORE HOURS_AFTER HOURS_SAMPLED VERDICT QUEUE PPM LOST QUEUE PPM LOST"
+#     the queue that lost most packets, before and after ("-" = none lost any)
+#   "q QUEUE PPM LOST PPM LOST CHANGE_%" for every queue that lost packets before
+#     or after, the one that loses most now first
+# After: since the change, at most the last 24 h.
+# Before: only what the ring in use right before the change lost, and of that
+#   same   the same hours of the day before, where they were sampled
+#   any    everything between two samples, if that is enough to go by
+#   all    otherwise the totals, from when the counters began to the change
+# A ring change starts the counters again, so do an attempt that was undone and
+# its undoing. What was sampled between two such resets can be minutes without
+# a loss, while the totals from before them cover days.
+# Each window has its own worst queue: a tunnel that connects again can land on
+# another one, and the queue that lost most before says nothing about that.
+# VERDICT: early (less than 20 h since) | short (too little from before) |
+#   clean (no loss before) | halved | not
 nq_compare() {
-	awk -v dev="$1" -v c="$2" -v now="$3" '
-	function add(w, i,   n, a, f, g, k, b, ok) {
-		n = split(L[i], a, ","); split(L[i - 1], b, ",")
-		ok = 0
-		for (k = 1; k <= n; k++) {
-			split(a[k], f, ":"); split(b[k], g, ":")
-			if (f[1] != g[1] || f[2] < g[2] || f[3] < g[3]) continue
-			P[w, f[1]] += f[2] - g[2]; O[w, f[1]] += f[3] - g[3]; Q[f[1]] = 1; ok = 1
-		}
-		if (ok) H[w] += E[i] - E[i - 1]
+	awk -v dev="$1" -v c="$2" -v now="$3" -v enough="$NQ_ENOUGH" '
+	# did the counters begin again between sample i - 1 and i?
+	function began(i,   q) {
+		if (i < 2 || B[i] != B[i - 1] || R[i] != R[i - 1]) return 1
+		for (q in Q) if (((i, q) in P) && ((i - 1, q) in P) && (P[i, q] < P[i - 1, q] || O[i, q] < O[i - 1, q])) return 1
+		return 0
 	}
-	function ppm(w, q) { return (P[w, q] + O[w, q] > 0) ? O[w, q] * 1000000 / (P[w, q] + O[w, q]) : 0 }
-	$4 == dev && $2 + 0 <= now + 0 { n++; B[n] = $1; E[n] = $2 + 0; R[n] = $5; L[n] = $6 }
-	END {
-		from = (now - c > 86400) ? now - 86400 : c
-		k = (now - c) / 86400 - 0.5; k = (k <= 1) ? 1 : (k > int(k)) ? int(k) + 1 : int(k)
-		for (i = 2; i <= n; i++) {
-			if (B[i] != B[i - 1] || R[i] != R[i - 1] || E[i] - E[i - 1] > 7200 || E[i] <= E[i - 1]) continue
-			if (E[i - 1] >= c - 5) { if (E[i - 1] >= from - 900) add("after", i) }
-			else if (E[i] <= c + 5) {
-				add("any", i)
-				if (E[i - 1] >= from - k * 86400 - 900 && E[i] <= now - k * 86400 + 900) add("same", i)
-			}
+	# what sample i has more than sample j (0 = all of it), over s seconds
+	function add(w, i, j, s,   q) {
+		H[w] += s
+		for (q in Q) {
+			if (!((i, q) in P) || (j && !((j, q) in P))) continue
+			WP[w, q] += P[i, q] - (j ? P[j, q] : 0)
+			WO[w, q] += O[i, q] - (j ? O[j, q] : 0)
 		}
-		w = (H["same"] >= H["after"] * 0.5 && H["same"] > 0) ? "same" : "any"
+	}
+	function ppm(w, q) { return (WO[w, q] > 0) ? WO[w, q] * 1000000 / (WP[w, q] + WO[w, q]) : 0 }
+	function short(x) { return (x > 0 && x < 1) ? "<1" : sprintf("%.0f", x) }
+	function first(x, y) { # is queue x listed before queue y?
+		if (WO["after", x] + 0 != WO["after", y] + 0) return WO["after", x] + 0 > WO["after", y] + 0
+		if (WO[w, x] + 0 != WO[w, y] + 0) return WO[w, x] + 0 > WO[w, y] + 0
+		return x + 0 < y + 0
+	}
+	function worst(w,   q, h) {
+		h = "-"
+		for (q in Q) if (WO[w, q] > 0 && (h == "-" || WO[w, q] > WO[w, h] || (WO[w, q] == WO[w, h] && q + 0 < h + 0))) h = q
+		return h
+	}
+	$4 == dev && $2 + 0 <= now + 0 {
+		n++; B[n] = $1; E[n] = $2 + 0; U[n] = $3 + 0; R[n] = $5
+		k = split($6, a, ",")
+		for (i = 1; i <= k; i++) { split(a[i], f, ":"); Q[f[1]] = 1; P[n, f[1]] = f[2] + 0; O[n, f[1]] = f[3] + 0 }
+	}
+	END {
+		for (i = 1; i <= n; i++) N[i] = began(i)
+		# m = the first sample after the change. The one from right before it can
+		# be as close; the counters began again after that one
+		for (m = 1; m <= n && E[m] < c - 5; m++);
+		while (m < n && E[m] <= c + 5 && N[m + 1] && E[m + 1] <= c + 120) m++
+		if (m < 2 || m > n) exit 1
+
+		from = (now - c > 86400) ? now - 86400 : c
+		for (i = m + 1; i <= n; i++) if (!N[i] && E[i - 1] >= from - 900) add("after", i, i - 1, E[i] - E[i - 1])
+
+		k = (now - c) / 86400 - 0.5; k = (k <= 1) ? 1 : (k > int(k)) ? int(k) + 1 : int(k)
+		for (i = 1; i < m; i++) {
+			if (R[i] != R[m - 1]) continue
+			if (N[i]) { # at most so long ago: since the boot, or since the sample before
+				age = U[i]
+				if (i > 1 && B[i] == B[i - 1] && E[i] - E[i - 1] < age) age = E[i] - E[i - 1]
+			} else {
+				d = E[i] - E[i - 1]; age += d
+				add("any", i, i - 1, d)
+				if (d <= 7200 && E[i - 1] >= from - k * 86400 - 900 && E[i] <= now - k * 86400 + 900) add("same", i, i - 1, d)
+			}
+			if (i == m - 1 || N[i + 1]) add("all", i, 0, age)
+		}
+		if (H["same"] > 0 && H["same"] >= H["after"] * 0.5) w = "same"
+		else if (H["any"] >= enough && H["any"] >= H["after"] * 0.5) w = "any"
+		else w = "all"
 		if (!H["after"] || !H[w]) exit 1
-		hot = ""
-		for (q in Q) if (hot == "" || ppm(w, q) > ppm(w, hot) || (ppm(w, q) == ppm(w, hot) && q + 0 < hot + 0)) hot = q
-		printf "%s %.0f %.0f %.1f %.1f %s\n", hot, ppm(w, hot), ppm("after", hot), H[w] / 3600, H["after"] / 3600, w
+
+		x = worst(w); y = worst("after")
+		if (H["after"] < 72000) v = "early"
+		else if (H[w] < enough) v = "short"
+		else if (x == "-") v = "clean"
+		else v = (ppm("after", y) * 2 <= ppm(w, x)) ? "halved" : "not"
+		printf "sum %s %.1f %.1f %.1f %s %s %s %.0f %s %s %.0f\n", w, H[w] / 3600, H["after"] / 3600, H["any"] / 3600, v, \
+			x, short(ppm(w, x)), WO[w, x], y, short(ppm("after", y)), WO["after", y]
+		for (;;) {
+			b = ""
+			for (q in Q) if (!(q in done) && WO[w, q] + WO["after", q] > 0 && (b == "" || first(q, b))) b = q
+			if (b == "") break
+			done[b] = 1
+			printf "q %s %s %.0f %s %.0f %s\n", b, short(ppm(w, b)), WO[w, b], short(ppm("after", b)), WO["after", b], \
+				(WO[w, b] > 0) ? sprintf("%+.0f", (ppm("after", b) / ppm(w, b) - 1) * 100) : "-"
+		}
 	}'
 }
 
@@ -252,11 +313,28 @@ nq_window() { # 0 [DEV] | 1
 	return 0
 }
 
-# nq_record [now]: BOOT EPOCH UPTIME IFACE RX_RING QUEUE:PACKETS:LOST,...
+# nq_sample DEV RX_RING -> BOOT EPOCH UPTIME IFACE RX_RING QUEUE:PACKETS:LOST,...
+# as it is now; nothing when the driver has no such counters. Writes nothing.
+nq_sample() {
+	local l="" row up boot
+	while read -r -a row; do
+		[[ "${row[0]:-sum}" != sum ]] || continue
+		l+="${l:+,}${row[0]}:${row[8]}:${row[9]}"
+	done < <({
+		printf '@eth 1\n'
+		run_to 5 ethtool -S "$1" 2>/dev/null
+	} | nq_calc "$1" 1 "- 0")
+	[[ -n "$l" ]] || return 0
+	read -r up _ </proc/uptime
+	boot=$(read_first_line /proc/sys/kernel/random/boot_id 2>/dev/null || echo -)
+	printf '%s %s %s %s %s %s\n' "$boot" "$EPOCHSECONDS" "${up%%.*}" "$1" "${2:--}" "$l"
+}
+
+# nq_record [now]: keeps such a line.
 # Every half hour is enough to compare days; "now": in any case (right before
 # and after a ring change)
 nq_record() {
-	local dev l="" row up boot last ring e d r
+	local dev l last ring e d r
 	nq_device "${2:-}" || return 0
 	dev=$REPLY
 	last=$(tail -n 1 -- "$QZOP_NQ_SAMPLES" 2>/dev/null || true)
@@ -264,20 +342,12 @@ nq_record() {
 	ring=${ring%% *}
 	read -r _ e _ d r _ <<<"$last" || true
 	if [[ "${1:-}" != now ]] && is_uint "${e:-}" && ((EPOCHSECONDS - e < NQ_EVERY - 60 && EPOCHSECONDS >= e)) && [[ "$d $r" == "$dev $ring" ]]; then return 0; fi
-	while read -r -a row; do
-		[[ "${row[0]:-sum}" != sum ]] || continue
-		l+="${l:+,}${row[0]}:${row[8]}:${row[9]}"
-	done < <({
-		printf '@eth 1\n'
-		run_to 5 ethtool -S "$dev" 2>/dev/null
-	} | nq_calc "$dev" 1 "- 0")
+	l=$(nq_sample "$dev" "$ring")
 	[[ -n "$l" ]] || return 0
-	read -r up _ </proc/uptime
-	boot=$(read_first_line /proc/sys/kernel/random/boot_id 2>/dev/null || echo -)
 	mkdir -p -- "${QZOP_NQ_SAMPLES%/*}" 2>/dev/null || return 0
 	{
 		tail -n "$((NQ_KEEP - 1))" -- "$QZOP_NQ_SAMPLES" 2>/dev/null || true
-		printf '%s %s %s %s %s %s\n' "$boot" "$EPOCHSECONDS" "${up%%.*}" "$dev" "${ring:--}" "$l"
+		printf '%s\n' "$l"
 	} | qz_write_file "$QZOP_NQ_SAMPLES" 0644 || true
 	return 0
 }

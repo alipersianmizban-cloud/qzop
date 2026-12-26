@@ -101,9 +101,67 @@ day() { # LOSS_BEFORE LOSS_AFTER (per half hour, of 1 000 000 packets)
 		for (t = 200000; t <= 286400; t += 1800) { p += 1000000; o += b; printf "b %d 1 ens160 2048 0:10:0,1:%d:%d\n", t, p, o }
 	}'
 }
-eq "compare: 800 -> 40 per million, the same hours" "$(day 800 40 | nq_compare ens160 200000 286400 | cut -d' ' -f1-3,6)" "1 799 40 same"
+nqc() { nq_compare ens160 "$@"; }
+eq "compare: 800 -> 40 per million, the same hours" "$(day 800 40 | nqc 200000 286400)" "sum same 23.5 24.0 27.5 halved 1 799 37600 1 40 1920
+q 1 799 37600 40 1920 -95"
+eq "compare: 800 -> 700 is not halved" "$(day 800 700 | nqc 200000 286400 | cut -d' ' -f6 | head -n1)" not
+eq "compare: 0 -> 0 is no success" "$(day 0 0 | nqc 200000 286400)" "sum same 23.5 24.0 27.5 clean - 0 0 - 0 0"
+eq "compare: half a day after" "$(day 800 40 | nqc 200000 243200 | cut -d' ' -f1-6 | head -n1)" "sum same 12.0 12.0 27.5 early"
 no_ "compare: nothing from after the change yet" nq_compare ens160 300000 300100 <<<"$(day 800 40)" >/dev/null
+no_ "compare: only the sample from right after it" nq_compare ens160 200000 200100 <<<"$(day 800 40)" >/dev/null
+no_ "compare: nothing from before it" nq_compare ens160 200000 286400 <<<"$(day 800 40 | grep ' 2048 ')" >/dev/null
 no_ "compare: no samples" nq_compare ens160 1 2 </dev/null >/dev/null
+
+# net11, line for line: the guardian began to take samples 13 minutes before the
+# change; the first attempt was undone after 5 minutes, and each reset started
+# the counters again. "queue 0 lost 0 per million before (0.1 h), 0 since (6.7 h)"
+# was all that verify said, while queue 2 lost 10 858 packets.
+net11_tsv='b 1798291940 678393 ens160 1024 0:398691749:141,1:399860372:746,2:1318096544:445151,3:2230117770:775271
+b 1798292106 678559 ens160 1024 0:398758553:141,1:399929290:746,2:1318672663:445151,3:2230199225:775271
+b 1798292113 678566 ens160 2048 0:1806:0,1:2069:0,2:16953:0,3:1763:0
+b 1798292410 678863 ens160 1024 0:1102:0,1:2507:0,2:11582:0,3:1654:0
+b 1798292691 679144 ens160 1024 0:127881:0,1:198590:0,2:1350566:0,3:215807:0
+b 1798292696 679149 ens160 2048 0:1475:0,1:2862:0,2:19902:0,3:5960:0'
+net11_later() { # HOURS: samples every half hour, then 6.7 h: 4509, 6.95 h: 10858, as measured
+	printf '%s\n' "$net11_tsv"
+	awk -v h="$1" 'BEGIN {
+		c = 1798292696; end = c + h * 3600
+		for (t = c + 1800; t < end + 1800; t += 1800) {
+			if (t > end) t = end
+			x = (t - c) / 24123
+			printf "b %d %d ens160 2048 0:%d:0,1:%d:0,2:%d:%d,3:%d:0\n", t, 679149 + t - c, 1475 + 17627323 * x, 2862 + 16679709 * x, \
+				19902 + 131394149 * x, (x < 1.0001) ? int(4509 * x + 0.5) : 10858, 5960 + 17561781 * x
+			if (t == end) exit
+		}
+	}'
+}
+for at in 1798292691 1798292692 1798292696; do # the second in which ethtool returned
+	eq "net11: before = the 7.8 days its counters cover, not 0.1 h; queue 2 first (at $at)" "$(net11_later 6.70083 | nqc "$at" 1798316819)" \
+		"sum all 188.6 6.7 0.1 early 3 347 775271 2 34 4509
+q 2 337 445151 34 4509 -90
+q 3 347 775271 0 0 -100
+q 1 2 746 0 0 -100
+q 0 <1 141 0 0 -100"
+done
+eq "net11: with the burst at 20:41" "$(net11_later 6.95 | nqc 1798292694 1798317716 | sed -n '1p;2p')" "sum all 188.6 7.0 0.1 early 3 347 775271 2 80 10858
+q 2 337 445151 80 10858 -76"
+eq "net11: only the lines in the report, 6.7 h apart" "$({ echo "$net11_tsv"; net11_later 6.70083 | tail -n1; } | nqc 1798292694 1798316819 | sed -n 2p)" "q 2 337 445151 34 4509 -90"
+eq "net11: after a day, the worst queue then with the worst queue now" "$(net11_later 24 | nqc 1798292694 1798379096 | head -n1)" "sum all 188.6 24.0 0.1 halved 3 347 775271 2 23 10858"
+eq "net11: no loss in the 188 h: queue 2 is still named" "$(net11_later 24 | sed -E '1,2s/:(141|746|445151|775271)/:0/g' | nqc 1798292694 1798379096)" "sum all 188.6 24.0 0.1 clean - 0 0 2 23 10858
+q 2 0 0 23 10858 -"
+eq "net11: nothing known from before the first attempt: not judged" "$(net11_later 24 | sed 1,2d | nqc 1798292694 1798379096 | head -n1)" "sum all 0.2 24.0 0.1 short - 0 0 2 23 10858"
+eq "a second step: 1024 does not count as before 4096" "$({
+	net11_later 24
+	printf 'b 1798379100 9 ens160 4096 0:1:0,1:1:0,2:1000:0,3:1:0\nb 1798465500 9 ens160 4096 0:1:0,1:1:0,2:400000000:400,3:1:0\n'
+} | nqc 1798379098 1798465500)" "sum same 24.0 24.0 24.0 halved 2 23 10858 2 1 400
+q 2 23 10858 1 400 -96"
+eq "... nor where the totals have to do" "$({
+	net11_later 3
+	printf 'b 1798303500 9 ens160 4096 0:1:0,1:1:0,2:1000:0,3:1:0\nb 1798389900 9 ens160 4096 0:1:0,1:1:0,2:400000000:400,3:1:0\n'
+} | nqc 1798303498 1798389900 | cut -d' ' -f1-9 | head -n1)" "sum all 3.0 24.0 3.0 short 2 34 2019"
+eq "a flow that moved to another queue is no success" "$(day 800 700 | sed -E '/ 2048 /s/0:10:0,1:([0-9]+):([0-9]+)/0:\1:\2,1:10:0/' | nqc 200000 286400)" "sum same 23.5 24.0 27.5 not 1 799 37600 0 700 33600
+q 0 0 0 700 33600 -
+q 1 799 37600 0 0 -100"
 
 # ---------------------------------------------------------------------------
 # Ring change: pure functions
@@ -465,6 +523,23 @@ nq_record
 eq "samples: at once when the ring is another" "$(wc -l <"$QZOP_NQ_SAMPLES")" 3
 QZOP_TEST_NICQ="" nq_record now
 eq "samples: only of a vmxnet3" "$(wc -l <"$QZOP_NQ_SAMPLES")" 3
+
+# what --nic-ring --verify says: up to this second, not to the last sample
+net11_later 6.70083 >"$QZOP_NQ_SAMPLES"
+cp -p "$QZOP_NQ_SAMPLES" "$T/nicq.before"
+says=$(
+	nq_sample() { echo "b 1798317716 704169 $1 $2 0:18289000:0,1:17306000:0,2:136328000:10858,3:18221000:0"; }
+	bk_ring_now() { echo "2048 512"; }
+	EPOCHSECONDS=1798317716
+	QZOP_QUIET=0 _nr_compare ens160 1798292694 2>&1
+)
+yes_ "verify: names the window it compares with" grep -qF 'before: up to 188.6 h, all since the counters began (only 0.1 h were sampled' <<<"$says"
+yes_ "verify: queue 2 and what it loses now" grep -qE 'queue 2 +337 before \(445151 lost\), 80 since \(10858 lost\), -76%' <<<"$says"
+yes_ "verify: the worst queue is another one" grep -qF 'the worst queue was 3 (347) and is 2 now (80)' <<<"$says"
+yes_ "verify: no verdict before a full day" grep -qF 'judge that after a full day' <<<"$says"
+yes_ "verify: writes no sample" cmp -s "$QZOP_NQ_SAMPLES" "$T/nicq.before"
+echo "$net11_tsv" | head -n 1 >"$QZOP_NQ_SAMPLES"
+yes_ "verify: nothing to compare: says what it needs" grep -qF 'not known (it takes samples' <<<"$(_nr_compare lo 1798292694 2>&1)"
 
 printf '\nnicq unit tests: %d passed, %d failed\n' "$pass" "$fail"
 ((fail == 0))

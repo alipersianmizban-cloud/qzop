@@ -373,6 +373,14 @@ sudo qzop --nic-ring --verify    # a day later: the loss before and after
    smaller rings (down to 128) until the link is up: a small ring loses packets, no
    link loses the server. qzop says so; the old size returns with a reboot.
 
+`--verify` shows every queue that lost packets before or since, the one that
+loses most now first, and compares the worst queue before with the worst one now:
+a tunnel that connects again can land on another queue. "Before" is the same
+hours of the previous day. If they were not sampled, or an attempt that was undone
+has reset the NIC's counters shortly before, it is everything the old ring size lost
+since the counters began. The guardian takes a sample every half hour and keeps
+five days: run it one to four days after the change.
+
 `--nic-ring --revert`, `--rollback` and `--uninstall --purge` restore the old
 rings, with the same script and another NIC reset. A plain `--uninstall` removes
 the rule only. RX queues the driver gave up come back with a reboot, nothing else

@@ -1122,6 +1122,7 @@ t_nicring() {
 	if udevadm verify --help >/dev/null 2>&1; then must "kept: udev accepts the rule" udevadm verify --no-style "$r"; fi
 	must "kept: systemd accepts the unit" systemd-analyze verify "$ub"
 	"$QZ" --nic-ring --verify >"$T/out" 2>&1 || bad "verify: rc $?"
+	must "--verify: in effect, and the loss per queue or what it still needs" eval 'grep -q "nic-ring: in effect and set at boot" "$T/out" && grep -qE "packets lost because no RX buffer was free|loss before and after: not known" "$T/out" && ! grep -qi "awk:" "$T/out"'
 
 	# (3) a second step on top of it, undone: the first one stays
 	nr_go --rx 4096 || bad "second step: rc $?"
