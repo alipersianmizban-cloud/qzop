@@ -1419,7 +1419,7 @@ t_converge() {
 	purge_dnsmasq
 	converge_host
 	was="$(both) $(one rtunqa) $(one x-ui)" opt=$(optins | cut -d/ -f2-) xui=$(xui_set)
-	# shellcheck disable=SC2317  # called through must
+	# shellcheck disable=SC2317,SC2329  # called through must
 	same() { [[ "$(both) $(one rtunqa) $(one x-ui)" == "$was" && "$(xui_set)" == "$xui" && "$(optins | cut -d/ -f2-)" == "$opt" ]] && ssh_2005; }
 
 	# (1) a new server: one command

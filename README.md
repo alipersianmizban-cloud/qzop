@@ -834,8 +834,8 @@ git tag -a v2.2.0 -m "qzop v2.2.0" && git push origin v2.2.0
 
 The `release` workflow re-runs ShellCheck and the unit tests, checks that the
 tag equals `QZOP_VERSION`, and publishes `qzop-v2.2.0.tar.gz`, `install.sh` and
-`SHA256SUMS` on the GitHub release.
-```
+`SHA256SUMS` on the GitHub release. A release created in the browser (which creates
+the tag as well) keeps its text and gets the same files a few minutes later.
 
 Supported and tested in CI: **Ubuntu 24.04 LTS and Ubuntu 26.04 LTS** (full
 smoke on GitHub-hosted VMs with systemd, plus LXC-like containers without

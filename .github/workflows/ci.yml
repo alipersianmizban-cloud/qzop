@@ -8,7 +8,12 @@ on:
 
 jobs:
   lint:
-    runs-on: ubuntu-24.04
+    # both: the newer ShellCheck of 26.04 finds more, and the release runs there
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - name: ShellCheck

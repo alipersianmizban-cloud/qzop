@@ -35,6 +35,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # made in the browser, together with the tag: its text stays, add the files
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+            exit 0
+          fi
           gh release create "$GITHUB_REF_NAME" dist/* --title "qzop $GITHUB_REF_NAME" \
             --notes "Install: curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_REF_NAME}/install.sh | sudo bash -s -- --ref ${GITHUB_REF_NAME}
           Verify the tarball: sha256sum -c SHA256SUMS"
