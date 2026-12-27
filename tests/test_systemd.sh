@@ -1249,6 +1249,16 @@ sh_yes() { # rc, output in $T/out
 	"$QZ" --anti-flood --dev qztring --yes "$@" >"$T/out" 2>&1 || rc=$?
 	return "$rc"
 }
+sh_listen() { # PORT...: wait until somebody listens on each of them
+	local p _
+	for p; do
+		for _ in $(seq 150); do
+			[[ -z "$(ss -Hltn "sport = :$p")" ]] || continue 2
+			sleep 0.2
+		done
+		bad "nobody listens on port $p after 30 s"
+	done
+}
 sh_snaps() { find /var/backups/qzop -mindepth 1 -maxdepth 1 -name '2*' -printf '%f\n' | sort; }
 sh_between() { (($2 >= $1 && $2 <= $3)); } # MIN N MAX
 sh_json() { "$QZ" --status --json >"$T/s.json" 2>/dev/null && python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$T/s.json" "$1"; }
@@ -1307,8 +1317,9 @@ table ip filter {
 NFT
 	SH_RULES=$(sh_others)
 	SH_WAS="$(both) $(one backhaulqc) $(one rtunqa)"
-	sleep 1
-	must "the test host: SSH, a Backhaul server, rtun and user ports answer" eval '[ "$(sh_open 198.51.100.10 443 2 0 3 0) $(sh_open 198.51.100.10 3080 2 0 3 0) $(sh_open 198.51.100.10 2087 2 0 3 0) $(sh_open 198.51.100.10 2005 2 0 3 0)" == "2 2 2 2" ]'
+	sh_listen 443 8010 3080 1313 2087 2005
+	a="$(sh_open 198.51.100.10 443 2 0 9 0) $(sh_open 198.51.100.10 3080 2 0 9 0) $(sh_open 198.51.100.10 2087 2 0 9 0) $(sh_open 198.51.100.10 2005 2 0 9 0)"
+	must "the test host: SSH, a Backhaul server, rtun and user ports answer ($a)" [ "$a" == "2 2 2 2" ]
 }
 sh_end() {
 	must "rules of rtun, fail2ban, nat and filter: byte for byte as before" sh_same
@@ -1400,7 +1411,7 @@ t_shield() {
 	sed -i 's/listen 2087 1313/listen 2087 1313 2099/' "$U/rtunqa.service"
 	systemctl daemon-reload
 	systemctl restart rtunqa.service
-	sleep 1
+	sh_listen 1313 2087 2099
 	must "a new port of rtun is not exempt: a finding" [ "$(sh_json '[f["title"][-4:] for f in d["findings"] if f["code"] == "anti_flood_ports"]')" == "['2099']" ]
 	sh_yes || bad "new port: rc $?"
 	must "... and --yes adds it" grep -qE 'ports=(22,)?1313,2005,2087,2099,3080 ' "$SH_C"
