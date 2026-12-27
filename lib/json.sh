@@ -26,7 +26,7 @@
 [[ -n "${_QZOP_JSON_LOADED:-}" ]] && return 0
 _QZOP_JSON_LOADED=1
 
-JS_SCHEMA_VERSION="1.4"
+JS_SCHEMA_VERSION="1.5"
 : "${JS_MAX_BYTES:=65536}"
 
 # PATH | TYPE | SCOPE | DESCRIPTION
@@ -107,6 +107,12 @@ config.opt_ins.udp_rcvbuf|bool|S|--tune-kernel --udp-rcvbuf
 config.opt_ins.max_orphans|bool|S|--tune-kernel --max-orphans
 config.opt_ins.nic_ring|bool|S|--nic-ring, confirmed
 config.opt_ins.rps_tun_interfaces|str:16|S|--tune-kernel --rps-tun
+config.opt_ins.anti_flood|bool|S|--anti-flood, limiting or only counting
+config.anti_flood.mode|enum:off,observe,enforce|S|observe = counts and drops nothing
+config.anti_flood.max_connections|int|S|per outside address, at the same time
+config.anti_flood.new_per_second|int|S|new connections per outside address
+config.anti_flood.burst|int|S|so many at once before new_per_second counts
+config.anti_flood.penalty_s|int|S|0 = none
 config.dns.managed_by_qzop|bool|S|
 config.dns.resolvers|str:8|S|nameservers in resolv.conf
 config.dns.upstreams|str:8|S|servers qzop gave to dnsmasq
@@ -141,11 +147,25 @@ state.kernel.drifted_keys|str:32|S|settings that differ from what qzop saved, as
 state.kernel.ring_change_unconfirmed|bool|S|a --nic-ring change waits for --confirm
 state.tcp.established|int|S|
 state.tcp.time_wait|int|S|
+state.tcp.syn_recv|int|S|half-open: a SYN came in, the handshake is not finished
 state.tcp.orphans|int|S|limit: config.kernel.tcp_max_orphans
 state.tcp.memory_pages|int|S|limits: config.kernel.tcp_mem_*
 state.tcp.rtt_p50_ms|num|S|
 state.tcp.rtt_p90_ms|num|S|
 state.tcp.abort_cause|enum:none,orphans,tcp_mem,both,unknown|S|what the kernel log blames for boot_cumulative.tcp.abort_on_memory; unknown = aborts counted, no log line left
+state.flood.addresses|int|S|outside addresses connected to a port something here listens on; private networks do not count
+state.flood.busiest_connections|int|S|what the busiest of them holds; tunnel and SSH ports, tunnel ends and allowed addresses do not count
+state.flood.sources|list:5|S|those with very many connections (250, or 100 half-open), most first: finding conn_flood
+state.flood.sources[].address|str|S|IPv4, or an IPv6 /64
+state.flood.sources[].connections|int|S|half-open ones included
+state.flood.sources[].syn_recv|int|S|
+state.flood.sources[].port|int|S|the local port with most of them
+state.anti_flood.in_kernel|bool|S|the rules are loaded; null = not set up, or nft did not answer
+state.anti_flood.passed|int|S|new connections it looked at since the rules were loaded or changed
+state.anti_flood.over_max_connections|int|S|... over max_connections: dropped, in mode observe only counted
+state.anti_flood.over_rate|int|S|... over new_per_second, the same
+state.anti_flood.in_penalty|int|S|... of an address in its penalty, the same
+state.anti_flood.limited_addresses|int|S|addresses that went over a limit in the last 24 hours
 state.conntrack.loaded|bool|S|
 state.conntrack.entries|int|S|
 state.conntrack.used_pct|num|S|

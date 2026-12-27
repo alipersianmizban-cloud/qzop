@@ -201,6 +201,27 @@ _st_nic() {
 	return 0
 }
 
+# Only where --anti-flood is set up, or somebody holds very many connections
+_st_flood() {
+	local st=OK det net n more=""
+	if ((${#FL_SRC[@]})); then
+		read -r net n _ <<<"${FL_SRC[0]}"
+		((${#FL_SRC[@]} == 1)) || more=" (and $((${#FL_SRC[@]} - 1)) more)"
+		det="$net holds $n connections$more"
+	fi
+	if [[ "${FL_MODE:-off}" == off ]]; then
+		[[ -z "${det:-}" ]] || _st_row Flood WARN "$det (qzop --anti-flood --dry-run)"
+		return 0
+	fi
+	[[ "$FL_MODE" == observe && -n "${det:-}" ]] && st=WARN
+	if [[ "$FL_LIVE" == 0 ]]; then
+		_st_row Flood WARN "--anti-flood is set up but not in the kernel (qzop --anti-flood --yes)"
+		return 0
+	fi
+	n=$((${FL_N_CONN:-0} + ${FL_N_RATE:-0} + ${FL_N_PEN:-0}))
+	_st_row Flood "$st" "$FL_MODE: $FL_MAX connections per address; $n new ones $([[ "$FL_MODE" == enforce ]] && echo dropped || echo "over it, none dropped")${det:+; $det}"
+}
+
 _st_dns() {
 	local conf="${QZOP_DZ_ROOT:-}${DZ_F_CONF:-/etc/dnsmasq.d/99-qzop-dns.conf}" st=OK det ns r rc ms hit up
 	ns=$(awk '$1 == "nameserver" { print $2; exit }' /etc/resolv.conf 2>/dev/null || true)
@@ -396,6 +417,7 @@ _st_dashboard() {
 	_st_gd_last_load
 	_st_kernel
 	_st_nic
+	_st_flood
 	_st_dns
 	_st_xui
 	_st_tunnels

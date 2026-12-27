@@ -1,5 +1,5 @@
 {"$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "qzop.audit 1.4",
+  "title": "qzop.audit 1.5",
   "type": "object",
   "required": ["schema", "schema_version", "qzop_version", "qzop_commit", "qzop_ref", "generated_at", "generated_at_unix", "config_hash", "source", "refresh_interval_s", "window_s", "duration_ms", "complete", "errors", "truncated", "converge", "host", "health", "config", "state", "live_delta", "boot_cumulative", "cpus", "interfaces", "tunnels", "findings", "audit"],
   "properties": {
@@ -72,7 +72,7 @@
           }}}
       }},
     "config": {"type": "object",
-      "required": ["kernel", "opt_ins", "dns", "guardian", "log_caps"],
+      "required": ["kernel", "opt_ins", "anti_flood", "dns", "guardian", "log_caps"],
       "properties": {
         "kernel": {"type": "object",
           "required": ["managed_by_qzop", "congestion_control", "default_qdisc", "tcp_slow_start_after_idle", "tcp_mtu_probing", "rmem_default_bytes", "rmem_max_bytes", "wmem_max_bytes", "tcp_max_orphans", "tcp_mem_pressure_pages", "tcp_mem_max_pages", "netdev_max_backlog", "netdev_budget", "netdev_budget_usecs", "conntrack_max", "swappiness"],
@@ -95,12 +95,22 @@
             "swappiness": {"type": ["integer", "null"]}
           }},
         "opt_ins": {"type": "object",
-          "required": ["udp_rcvbuf", "max_orphans", "nic_ring", "rps_tun_interfaces"],
+          "required": ["udp_rcvbuf", "max_orphans", "nic_ring", "rps_tun_interfaces", "anti_flood"],
           "properties": {
             "udp_rcvbuf": {"description": "--tune-kernel --udp-rcvbuf", "type": ["boolean", "null"]},
             "max_orphans": {"description": "--tune-kernel --max-orphans", "type": ["boolean", "null"]},
             "nic_ring": {"description": "--nic-ring, confirmed", "type": ["boolean", "null"]},
-            "rps_tun_interfaces": {"description": "--tune-kernel --rps-tun", "type": "array", "maxItems": 16, "items": {"type": "string"}}
+            "rps_tun_interfaces": {"description": "--tune-kernel --rps-tun", "type": "array", "maxItems": 16, "items": {"type": "string"}},
+            "anti_flood": {"description": "--anti-flood, limiting or only counting", "type": ["boolean", "null"]}
+          }},
+        "anti_flood": {"type": "object",
+          "required": ["mode", "max_connections", "new_per_second", "burst", "penalty_s"],
+          "properties": {
+            "mode": {"description": "observe = counts and drops nothing", "enum": ["off", "observe", "enforce", null]},
+            "max_connections": {"description": "per outside address, at the same time", "type": ["integer", "null"]},
+            "new_per_second": {"description": "new connections per outside address", "type": ["integer", "null"]},
+            "burst": {"description": "so many at once before new_per_second counts", "type": ["integer", "null"]},
+            "penalty_s": {"description": "0 = none", "type": ["integer", "null"]}
           }},
         "dns": {"type": "object",
           "required": ["managed_by_qzop", "resolvers", "upstreams", "cache_size", "stale_cache_s"],
@@ -133,7 +143,7 @@
           }}
       }},
     "state": {"type": "object",
-      "required": ["cpu", "memory", "disk", "kernel", "tcp", "conntrack", "dns", "ssh", "guardian", "xray", "tunnels"],
+      "required": ["cpu", "memory", "disk", "kernel", "tcp", "flood", "anti_flood", "conntrack", "dns", "ssh", "guardian", "xray", "tunnels"],
       "properties": {
         "cpu": {"type": "object",
           "required": ["load1", "load5", "load15", "load1_per_core"],
@@ -170,15 +180,40 @@
             "ring_change_unconfirmed": {"description": "a --nic-ring change waits for --confirm", "type": ["boolean", "null"]}
           }},
         "tcp": {"type": "object",
-          "required": ["established", "time_wait", "orphans", "memory_pages", "rtt_p50_ms", "rtt_p90_ms", "abort_cause"],
+          "required": ["established", "time_wait", "syn_recv", "orphans", "memory_pages", "rtt_p50_ms", "rtt_p90_ms", "abort_cause"],
           "properties": {
             "established": {"type": ["integer", "null"]},
             "time_wait": {"type": ["integer", "null"]},
+            "syn_recv": {"description": "half-open: a SYN came in, the handshake is not finished", "type": ["integer", "null"]},
             "orphans": {"description": "limit: config.kernel.tcp_max_orphans", "type": ["integer", "null"]},
             "memory_pages": {"description": "limits: config.kernel.tcp_mem_*", "type": ["integer", "null"]},
             "rtt_p50_ms": {"type": ["number", "null"]},
             "rtt_p90_ms": {"type": ["number", "null"]},
             "abort_cause": {"description": "what the kernel log blames for boot_cumulative.tcp.abort_on_memory; unknown = aborts counted, no log line left", "enum": ["none", "orphans", "tcp_mem", "both", "unknown", null]}
+          }},
+        "flood": {"type": "object",
+          "required": ["addresses", "busiest_connections", "sources"],
+          "properties": {
+            "addresses": {"description": "outside addresses connected to a port something here listens on; private networks do not count", "type": ["integer", "null"]},
+            "busiest_connections": {"description": "what the busiest of them holds; tunnel and SSH ports, tunnel ends and allowed addresses do not count", "type": ["integer", "null"]},
+            "sources": {"description": "those with very many connections (250, or 100 half-open), most first: finding conn_flood", "type": "array", "maxItems": 5, "items": {"type": "object",
+              "required": ["address", "connections", "syn_recv", "port"],
+              "properties": {
+                "address": {"description": "IPv4, or an IPv6 /64", "type": ["string", "null"]},
+                "connections": {"description": "half-open ones included", "type": ["integer", "null"]},
+                "syn_recv": {"type": ["integer", "null"]},
+                "port": {"description": "the local port with most of them", "type": ["integer", "null"]}
+              }}}
+          }},
+        "anti_flood": {"type": "object",
+          "required": ["in_kernel", "passed", "over_max_connections", "over_rate", "in_penalty", "limited_addresses"],
+          "properties": {
+            "in_kernel": {"description": "the rules are loaded; null = not set up, or nft did not answer", "type": ["boolean", "null"]},
+            "passed": {"description": "new connections it looked at since the rules were loaded or changed", "type": ["integer", "null"]},
+            "over_max_connections": {"description": "... over max_connections: dropped, in mode observe only counted", "type": ["integer", "null"]},
+            "over_rate": {"description": "... over new_per_second, the same", "type": ["integer", "null"]},
+            "in_penalty": {"description": "... of an address in its penalty, the same", "type": ["integer", "null"]},
+            "limited_addresses": {"description": "addresses that went over a limit in the last 24 hours", "type": ["integer", "null"]}
           }},
         "conntrack": {"type": "object",
           "required": ["loaded", "entries", "used_pct"],

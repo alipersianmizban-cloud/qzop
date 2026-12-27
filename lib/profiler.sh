@@ -24,6 +24,8 @@
 
 [[ -n "${_QZOP_PROFILER_LOADED:-}" ]] && return 0
 _QZOP_PROFILER_LOADED=1
+# shellcheck source=lib/flood.sh
+source "${BASH_SOURCE[0]%/*}/flood.sh"
 
 # ---------------------------------------------------------------------------
 # State
@@ -55,6 +57,11 @@ EFFECTIVE_CPUS=1
 SS_STATE=""                       # "" | running | ok | failed | timed out
 SS_FD=""
 declare -gA SS_ESTAB=()           # pid -> established TCP connections
+declare -ga SS_TOP=()             # "NET PORT ESTABLISHED SYN_RECV OWNER": outside addresses with the most connections
+declare -ga SS_TPORTS=()          # "NAME PID PORT...": TCP ports the tunnel processes listen on
+SS_HALF=""                        # connections in SYN_RECV
+SS_PEERS="0 0"                    # outside addresses connected to a port here, and their connections
+SS_CROWD=250                      # everybody with that many is in SS_TOP, besides the first eight
 declare -ga SS_UDP_TOP=()         # "DROPS PROCESS RCVBUF PORT", most drops first
 SS_RTT="0 0 0" SS_P53="" SS_P53_ANON=0
 # Slow commands started early by _pre_start: name -> file descriptor
@@ -198,11 +205,13 @@ _timed() { # SECONDS COMMAND...: its output, then a last line "!cut" when it was
 }
 
 # Everything qzop wants to know about sockets, from ONE `ss`: connections per
-# process, RTT, who listens on port 53, UDP sockets that lose datagrams. With
-# -p every ss walks the file descriptors of every process, which takes long
-# where they hold thousands of sockets.
+# process, RTT, who listens on port 53, UDP sockets that lose datagrams, the
+# ports of the tunnels, the outside addresses with the most connections to a
+# port something here listens on (lib/flood.sh). With -p every ss walks the file
+# descriptors of every process, which takes long where they hold thousands of
+# sockets.
 _ss_scan() {
-	{ run_to 20 ss -HOtupnim state established state listening state unconnected 2>/dev/null || echo "!rc $?"; } | awk '
+	{ run_to 20 ss -HOtupnim state established state listening state unconnected state syn-recv 2>/dev/null || echo "!rc $?"; } | awk -v min="$SS_CROWD" "$FL_AWK"'
 		$1 == "!rc" { rc = $2; next }
 		$1 == "udp" {
 			i = index($0, "users:(("); who = "?"
@@ -223,9 +232,52 @@ _ss_scan() {
 			if (i) owners(substr($0, i), 1)
 			# a sample of 5000 is enough
 			if (nr < 5000 && match($0, /[ \t]rtt:[0-9.]+/)) r[++nr] = substr($0, RSTART + 5, RLENGTH - 5) + 0
+			hold(ce)
 			next
 		}
-		$1 == "tcp" && $5 ~ /:53$/ { i = index($0, "users:(("); if (i) owners(substr($0, i), 0) }
+		$1 == "tcp" && $2 == "SYN-RECV" { hold(cs); half++; next }
+		$1 == "tcp" && $2 == "LISTEN" {
+			i = index($0, "users:((")
+			if (i && $5 ~ /:53$/) owners(substr($0, i), 0)
+			listens(i ? substr($0, i) : "", fl_port($5))
+		}
+		function hold(c,   l, p) { # one connection: from whom, to which port
+			l = $5; p = $6; sub(/.*:/, "", l); sub(/:[^:]*$/, "", p)
+			c[p " " l]++; here[substr($5, 1, length($5) - length(l) - 1)] = 1
+		}
+		function listens(s, port,   k, p, pid) { # who has PORT open: the tunnels and sshd by name
+			if (!(port in own)) own[port] = "-"
+			while (match(s, /"[^"]*",pid=[0-9]+/)) {
+				k = substr(s, RSTART + 1, RLENGTH - 1); s = substr(s, RSTART + RLENGTH)
+				p = index(k, "\",pid="); pid = substr(k, p + 6); k = substr(k, 1, p - 1); gsub(/[ \t]/, "_", k)
+				if (own[port] == "-" || own[port] == "systemd" || k ~ /^(rtun|sshd)/) own[port] = k
+				if (k ~ /^(rtun|[Bb]ackhaul)/ && !((k, pid, port) in had)) { had[k, pid, port] = 1; T[k " " pid] = T[k " " pid] " " port }
+			}
+		}
+		# who from outside holds how many: those with hundreds, and the next few
+		function crowd(   k, a, q, i, n, o, best, m, w) {
+			for (k in here) { q = fl_net(k ":0"); mine[q] = 1 }
+			for (k in ce) seenp[k] = 1
+			for (k in cs) seenp[k] = 1
+			for (k in seenp) {
+				split(k, a, " ")
+				if (!(a[2] in own)) continue
+				if (!(a[1] in net)) net[a[1]] = fl_net(a[1] ":0")
+				q = net[a[1]]
+				if (q in mine || fl_priv(q)) continue
+				pe[q " " a[2]] += ce[k]; ps[q " " a[2]] += cs[k]; all[q] += ce[k] + cs[k]; hs[q] += cs[k]
+			}
+			n = 0; w = 0
+			for (q in all) { n++; w += all[q] }
+			print "N", n, w
+			for (n = 1; n <= 40; n++) {
+				best = ""; m = 0
+				for (q in all) { w = all[q] > hs[q] * 2.5 ? all[q] : hs[q] * 2.5; if (w > m) { m = w; best = q } }
+				if (best == "" || (n > 8 && m < min)) break
+				pick[best] = 1; delete all[best]
+			}
+			for (k in pe) { split(k, a, " "); if (a[1] in pick) print "T", k, pe[k], ps[k], own[a[2]] }
+		}
 		# est: one connection for each pid that holds it; else a name on port 53
 		function owners(s, est,   k, p, last) {
 			while (match(s, /"[^"]*",pid=[0-9]+/)) {
@@ -251,12 +303,16 @@ _ss_scan() {
 			if (nr) print "R", nr, r[i < 1 ? 1 : i], r[j < 1 ? 1 : j]
 			if (names != "") print "L", names
 			if (anon) print "A", 1
+			for (k in T) print "P", k T[k]
+			print "H", half + 0
+			crowd()
 			for (i = 1; i <= nt; i++) print "U", td[i], tw[i]
 			print "!ok"
 		}'
 }
 ss_scan_start() {
 	SS_STATE="" SS_ESTAB=() SS_UDP_TOP=() SS_RTT="0 0 0" SS_P53="" SS_P53_ANON=0
+	SS_HALF="" SS_TOP=() SS_TPORTS=() SS_PEERS="0 0"
 	have ss || return 0
 	_pre_start ss _ss_scan
 	SS_STATE=running
@@ -275,6 +331,10 @@ ss_scan_load() { # waits for the scan; rc 1 = there is none
 			L) SS_P53="$v${rest:+ $rest}" ;;
 			A) SS_P53_ANON=1 ;;
 			U) SS_UDP_TOP+=("$v $rest") ;;
+			H) SS_HALF=$v ;;
+			N) SS_PEERS="$v $rest" ;;
+			T) SS_TOP+=("$v $rest") ;;
+			P) SS_TPORTS+=("$v $rest") ;;
 			X) ((v != 124 && v != 137)) || SS_STATE="timed out" ;;
 			'!ok') SS_STATE=ok ;;
 			esac
@@ -1637,6 +1697,7 @@ section_sockets() {
 	m_set sockets/tcp_inuse "$sk_inuse"
 	m_set sockets/tcp_mem_pages "$sk_mem"
 	rpt_kv "ss -s (TCP)" "ESTAB $estab, TIME_WAIT $tw, ORPHANED $orphan, closed $closed"
+	fl_section
 
 	local twmax omax tcpmem pressure
 	r_sysctl net.ipv4.tcp_max_tw_buckets 0

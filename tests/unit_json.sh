@@ -71,8 +71,8 @@ eq "the version in the title" "$(j "$REPO/docs/schema/qzop-status-1.json" 'd["ti
 no_ "the status document names findings, but gives no advice" grep -q '"recommendation"' "$REPO/docs/schema/qzop-status-1.json"
 # additive only: every field of the schemas that hosts already publish, with
 # its type and (1.1, 1.3: third column) still in the status document if it was
-eq "this is schema 1.4" "$JS_SCHEMA_VERSION" 1.4
-for v in 1.1 1.2 1.3; do
+eq "this is schema 1.5" "$JS_SCHEMA_VERSION" 1.5
+for v in 1.1 1.2 1.3 1.4; do
 	eq "nothing that schema $v published is gone or has another type" "$(
 		js_fields | awk -F'|' '
 			FNR == NR { T[$1] = $2; S[$1] = $3; next }

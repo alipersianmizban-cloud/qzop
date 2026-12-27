@@ -259,6 +259,13 @@ tm_sec_config() {
 		while IFS=$'\t' read -r u i _; do [[ "$u" == *.service && -n "$i" ]] && t+=("$i"); done <"$QZOP_RA_ROOT$RA_F_RPSTUN"
 		_tm_list config.opt_ins.rps_tun_interfaces "${t[@]}"
 	fi
+	fl_shield_conf
+	if [[ "$FL_MODE" == off ]]; then tm_put config.opt_ins.anti_flood 0; else tm_put config.opt_ins.anti_flood 1; fi
+	tm_put config.anti_flood.mode "$FL_MODE"
+	tm_put config.anti_flood.max_connections "$FL_MAX"
+	tm_put config.anti_flood.new_per_second "$FL_RATE"
+	tm_put config.anti_flood.burst "$FL_BURST"
+	tm_put config.anti_flood.penalty_s "$FL_PENALTY"
 
 	# system log caps, and why there are none
 	if declare -F dk_syslog_why >/dev/null; then
@@ -360,6 +367,29 @@ tm_sec_kernel() { # [M] sockets, conntrack
 	tm_m state.tcp.memory_pages sockets/tcp_mem_pages
 	tm_m state.tcp.rtt_p50_ms kernel/rtt_p50_ms
 	tm_m state.tcp.rtt_p90_ms kernel/rtt_p90_ms
+	if [[ "$SS_STATE" == ok ]]; then
+		tm_put state.tcp.syn_recv "$SS_HALF"
+		tm_put state.flood.addresses "${SS_PEERS% *}"
+		read -r _ v _ <<<"${FL_SRC[0]:-- $FL_BUSIEST}"
+		tm_put state.flood.busiest_connections "$v"
+		for v in "${FL_SRC[@]:0:5}"; do
+			read -r -a k <<<"$v"
+			tm_put "state.flood.sources.$i.address" "${k[0]}"
+			tm_put "state.flood.sources.$i.connections" "${k[1]}"
+			tm_put "state.flood.sources.$i.syn_recv" "${k[2]}"
+			tm_put "state.flood.sources.$i.port" "${k[3]}"
+			i=$((i + 1))
+		done
+		i=0
+	fi
+	if [[ "$FL_MODE" != off ]]; then
+		tm_put state.anti_flood.in_kernel "$FL_LIVE"
+		tm_put state.anti_flood.passed "$FL_N_PASS"
+		tm_put state.anti_flood.over_max_connections "$FL_N_CONN"
+		tm_put state.anti_flood.over_rate "$FL_N_RATE"
+		tm_put state.anti_flood.in_penalty "$FL_N_PEN"
+		[[ "$FL_LIVE" != 1 ]] || tm_put state.anti_flood.limited_addresses "${#FL_HITS[@]}"
+	fi
 	if [[ -n "${M[kernel/conntrack_max]-}" ]]; then tm_put state.conntrack.loaded 1; else tm_put state.conntrack.loaded 0; fi
 	tm_m state.conntrack.entries kernel/conntrack_count
 	tm_m state.conntrack.used_pct kernel/conntrack_pct
