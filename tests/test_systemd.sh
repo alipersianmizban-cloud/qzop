@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Regression tests on a real systemd (v1.0.5 to v2.2.0), for throw-away VMs only: it
+# Regression tests on a real systemd (v1.0.5 to v2.3.0), for throw-away VMs only: it
 # installs/purges dnsmasq, creates fake Backhaul units and a fake x-ui.
 #
 #   tests/test_systemd.sh [dnsboot] [xui] [tunnels] [outage]
@@ -39,6 +39,10 @@
 #            also on half a CPU and with a hung dnsmasq, complete with 10,000
 #            connections on two CPUs that other processes keep busy, no token and no name
 #            of a failed login, never a torn file, nothing restarted
+#   monitor  schema 1.4 on a Kharej exit with two tunnels and an rtun unit: exit
+#            reason, restart time and packets per tunnel, a journal that is only
+#            asked when one started, the next tick as systemd has it, since when
+#            a finding is there, config_hash, readers of group adm during ticks
 #   converge install.sh on a new server, then the strict no-op (inodes, times,
 #            PIDs, nft handles, qdiscs), every step failing alone and together,
 #            opt-outs; two tunnels, rtun, x-ui and sshd on 2005 stay as they are
@@ -98,7 +102,7 @@ cleanup() {
 	for u in rtunqa backhaulqa backhaulqb backhaulqold backhaulqoff backhaulqc x-ui qzop-test-slow; do drop_unit "$u"; done
 	rm -rf -- /etc/qzop-test /usr/local/lib/qzop-test /etc/x-ui /usr/local/x-ui
 	rm -f -- /etc/systemd/system/dnsmasq.service.d/qzop-test.conf
-	rm -f -- /etc/cloud/cloud.cfg.d/99-qzop-test.cfg
+	rm -f -- /etc/cloud/cloud.cfg.d/99-qzop-test.cfg "$U"/qzop-guardian.{service,timer}.d/zz-test.conf
 	[[ ! -s "$T/hosts" ]] || cat "$T/hosts" >/etc/hosts
 	[[ -z "$OLDHOST" ]] || hostname "$OLDHOST"
 	[[ ! -e /etc/nsswitch.conf.qzt ]] || mv -f /etc/nsswitch.conf.qzt /etc/nsswitch.conf
@@ -1341,6 +1345,138 @@ PY
 }
 
 # ---------------------------------------------------------------------------
+near() { [[ "$1" =~ ^[0-9]+$ ]] && (($1 - $2 >= $3 && $1 - $2 <= $4)); } # GOT WANT MIN MAX: want+min..want+max
+tick() { systemctl start qzop-guardian.service || bad "tick"; }
+asked() { grep -c 'UNIT=' "$T/asked" 2>/dev/null || true; } # how often qzop asked the journal about units
+t_monitor() {
+	local was i n p a0 h t0 k
+	local exits='[t[u]["state"]["last_exit"][k] for k in ("reason", "code", "signal")]'
+	tuned_pair
+	printf '[Unit]\nDescription=qzop test rtun\n[Service]\nExecStart=/bin/sleep infinity\n[Install]\nWantedBy=multi-user.target\n' >"$U/rtunqa.service"
+	systemctl daemon-reload
+	systemctl enable --quiet --now rtunqa.service
+	was="$(both) $(one rtunqa) $(sha256sum "$U/rtunqa.service")"
+	# counts qzop's questions to the journal
+	printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>%s/asked\nexec %s "$@"\n' "$T" "$(command -v journalctl)" >"$L/journalctl"
+	chmod +x "$L/journalctl"
+	: >"$T/asked"
+	"$QZ" --role kharej --guardian --yes >"$T/out" 2>&1 || bad "guardian: rc $?"
+	mkdir -p "$U/qzop-guardian.service.d"
+	printf '[Service]\nEnvironment=PATH=%s:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n' "$L" >"$U/qzop-guardian.service.d/zz-test.conf"
+	# this machine may have booted less than OnBootSec= ago
+	mkdir -p "$U/qzop-guardian.timer.d"
+	printf '[Timer]\nOnBootSec=\nOnUnitInactiveSec=3min\n' >"$U/qzop-guardian.timer.d/zz-test.conf"
+	systemctl daemon-reload
+	tick
+	t0=$EPOCHSECONDS
+
+	# (1) what the monitoring needs, all of it
+	must "contract" [ "$(python3 -I "$HERE/fixtures/monitor_contract.py" "$SJ")" == ok ]
+	must "matches the published schema" valid status "$SJ"
+	must "0640 root:adm, $(size "$SJ") bytes" [ "$(stat -c '%a %U:%G' "$SJ")" == "640 root:adm" -a "$(size "$SJ")" -lt 65536 ]
+	must "/run/qzop: readers get through" [ "$(stat -c '%a %U' /run/qzop)" == "755 root" ]
+	must "group adm can read it" bash -c "setpriv --reuid=65534 --regid=adm --clear-groups cat $SJ >/dev/null"
+	must "others cannot" bash -c "! setpriv --reuid=65534 --regid=65534 --clear-groups cat $SJ >/dev/null 2>&1"
+	must "tunnels: the two units, not rtun" [ "$(jd "$SJ" 'sorted(t)')" == "['backhaulqa.service', 'backhaulqb.service']" ]
+	must "never an exit: nothing claimed" [ "$(jd "$SJ" '[t[u]["state"]["last_restart_unix"] for u in sorted(t)] + [any(v is not None for v in t[u]["state"]["last_exit"].values()) for u in sorted(t)]')" == "[None, None, False, False]" ]
+	n=$(jd "$SJ" 'd["state"]["guardian"]["next_tick_unix"]')
+	i=$(systemctl list-timers qzop-guardian.timer --no-pager --output=json | python3 -I -c 'import json, sys; print(json.load(sys.stdin)[0]["next"] // 1000000)')
+	must "next tick $n, systemd says $i" near "$i" "$n" -2 37
+	must "next tick: one interval from now" near "$n" "$((t0 + 180))" -3 1
+	n=$(jd "$SJ" 'd["state"]["guardian"]["last_tick_duration_ms"]')
+	i=$((($(prop qzop-guardian.service ExecMainExitTimestampMonotonic) - $(prop qzop-guardian.service ExecMainStartTimestampMonotonic)) / 1000))
+	must "the tick took $n ms, systemd says $i ms" near "$i" "$n" 0 1500
+	for i in iran/relay kharej/foreign; do
+		"$QZ" --role "${i%/*}" --status --json >"$T/j" 2>/dev/null || bad "live --role ${i%/*}"
+		must "role ${i%/*}: ${i#*/}" [ "$(jd "$T/j" 'd["host"]["role_class"]')" == "${i#*/}" ]
+	done
+	h=$(jd "$SJ" 'd["config_hash"]')
+	must "config_hash: a live document has the same ($h)" [ "$(jd "$T/j" 'd["config_hash"]')" == "$h" ]
+	must "live: the guardian's tick and the next one" [ "$(jd "$T/j" '[d["state"]["guardian"][k] for k in ("last_tick_duration_ms", "next_tick_unix")]')" == "$(jd "$SJ" '[d["state"]["guardian"][k] for k in ("last_tick_duration_ms", "next_tick_unix")]')" ]
+	must "packets: counted per tunnel" bash -c "ping -c 30 -i 0.01 -q -I backhaulqa 10.78.0.2 >/dev/null"
+	p=$(jd "$SJ" '[t[u]["boot_cumulative"]["rx_packets"] for u in sorted(t)]')
+	: >"$T/asked"
+	tick
+	must "a tick in which nothing started does not ask the journal" [ "$(asked)" == 0 ]
+	must "packets: 30 more in A, not in B ($p -> $(jd "$SJ" '[t[u]["boot_cumulative"]["rx_packets"] for u in sorted(t)]'))" [ "$(jd "$SJ" "[t[u]['boot_cumulative']['rx_packets'] - ${p}[i] for i, u in enumerate(sorted(t))]")" == "[30, 0]" ]
+
+	# (2) B is killed: its entry says so, A's does not change
+	a0=$(jd "$SJ" '[a["state"]["last_exit"], a["state"]["last_restart_unix"], a["state"]["active_since_unix"], a["boot_cumulative"]["restarts"]]')
+	systemctl kill -s KILL backhaulqb.service
+	k=$EPOCHSECONDS
+	sleep 1.5
+	up backhaulqb 1420 || bad "tunnel B back"
+	: >"$T/asked"
+	"$QZ" --status --json >"$T/j" 2>/dev/null || bad "live"
+	must "live: B was killed" [ "$(jd "$T/j" "${exits//u\]/\"backhaulqb.service\"]}")" == "['signal', None, 'SIGKILL']" ]
+	tick
+	must "B was killed" [ "$(jd "$SJ" "${exits//u\]/\"backhaulqb.service\"]}")" == "['signal', None, 'SIGKILL']" ]
+	must "... when" near "$(jd "$SJ" 'b["state"]["last_exit"]["at_unix"]')" "$k" -2 2
+	must "... and started again" near "$(jd "$SJ" 'b["state"]["last_restart_unix"]')" "$(since backhaulqb)" -1 1
+	must "A: not a word of it" [ "$(jd "$SJ" '[a["state"]["last_exit"], a["state"]["last_restart_unix"], a["state"]["active_since_unix"], a["boot_cumulative"]["restarts"]]')" == "$a0" ]
+	must "one question to the journal, about B only" [ "$(asked)/$(grep -c 'UNIT=backhaulqa' "$T/asked" || true)" == 1/0 ]
+	# exit code 3, then restarted by hand
+	systemctl kill -s USR2 backhaulqb.service
+	sleep 1.5
+	up backhaulqb 1420 || bad "tunnel B back"
+	tick
+	must "B gave up with code 3" [ "$(jd "$SJ" "${exits//u\]/\"backhaulqb.service\"]}")" == "['exit-code', 3, None]" ]
+	systemctl restart backhaulqb.service
+	k=$EPOCHSECONDS
+	up backhaulqb 1420 || bad "tunnel B back"
+	tick
+	must "B restarted by hand: clean" [ "$(jd "$SJ" "${exits//u\]/\"backhaulqb.service\"]}")" == "['clean', None, None]" ]
+	must "... when" near "$(jd "$SJ" 'b["state"]["last_restart_unix"]')" "$k" -2 1
+	: >"$T/asked"
+	tick
+	must "nothing started since: the journal is not asked" [ "$(asked)" == 0 ]
+	must "... and the answer is still there" [ "$(jd "$SJ" 'b["state"]["last_exit"]["reason"]')" == clean ]
+
+	# (3) a finding: which one, and since when
+	systemctl stop backhaulqb.service
+	tick
+	i='[f["since_unix"] for f in d["findings"] if f["id"] == "backhaul_not_running:backhaulqb.service"]'
+	n=$(jd "$SJ" "$i")
+	must "finding: B is not running, since $n" near "${n//[\[\]]/}" "$EPOCHSECONDS" -20 0
+	must "finding: not about A" [ "$(jd "$SJ" '[f["id"] for f in d["findings"] if f["code"] == "backhaul_not_running"]')" == "['backhaul_not_running:backhaulqb.service']" ]
+	must "B is down: clean, exit code 0" [ "$(jd "$SJ" "${exits//u\]/\"backhaulqb.service\"]}")" == "['clean', 0, None]" ]
+	sleep 1.1
+	tick
+	must "finding: since is the first tick that saw it" [ "$(jd "$SJ" "$i")" == "$n" ]
+	"$QZ" --status --json >"$T/j" 2>/dev/null || bad "live"
+	must "finding: the same in a live document" [ "$(jd "$T/j" "$i")" == "$n" ]
+	systemctl start backhaulqb.service
+	up backhaulqb 1420 || bad "tunnel B back"
+	tick
+	must "finding: gone with its reason" [ "$(jd "$SJ" "$i")" == "[]" ]
+
+	# (4) config_hash: settings only
+	must "config_hash: restarts and ticks do not change it" [ "$(jd "$SJ" 'd["config_hash"]')" == "$h" ]
+	sed -i 's/^mtu = 1420$/mtu = 1410/' "$D/backhaulqb.toml"
+	tick
+	must "config_hash: another mtu in B's file does" [ "$(jd "$SJ" 'd["config_hash"]')" != "$h" ]
+	sed -i 's/^mtu = 1410$/mtu = 1420/' "$D/backhaulqb.toml"
+
+	# (5) a reader of group adm while ticks come and go, and a tick that is killed
+	: >"$T/torn"
+	(while :; do setpriv --reuid=65534 --regid=adm --clear-groups cat "$SJ" 2>>"$T/torn" | python3 -I -c 'import json, sys; json.load(sys.stdin)' 2>>"$T/torn" || true; done) &
+	p=$!
+	for _ in 1 2; do tick; done
+	touch /run/qzop/.qzop-status.kIlled
+	tick
+	kill "$p" 2>/dev/null || true
+	wait "$p" 2>/dev/null || true
+	must "readers: always a whole document they may read" [ ! -s "$T/torn" ]
+	must "readers: what a killed tick left behind is removed" [ -z "$(find /run/qzop -name '.qzop-status*')" ]
+	must "config_hash: back with the setting" [ "$(jd "$SJ" 'd["config_hash"]')" == "$h" ]
+	must "no token of a tunnel, no journal text in the state files" [ "$(find /var/lib/qzop/guardian -name '*.tsv' -size +16k)" == "" ]
+	must "A and rtun: never touched" [ "$(one backhaulqa) $(one rtunqa) $(sha256sum "$U/rtunqa.service")" == "${was%% *} ${was#* * }" ]
+	rm -rf -- "$U/qzop-guardian.service.d" "$U/qzop-guardian.timer.d"
+	systemctl daemon-reload
+	"$QZ" --guardian --remove --yes >"$T/out" 2>&1 || bad "guardian --remove: rc $?"
+}
+
+# ---------------------------------------------------------------------------
 # v2.1.0: --converge, through the installer and the updater
 REPO=$(cd -- "$HERE/.." && pwd)
 BIN=/usr/local/bin/qzop
@@ -1449,7 +1585,7 @@ t_converge() {
 	"$BIN" --converge --yes >"$T/out" 2>&1 || bad "record for the new commit: rc $?"
 	strict_noop "update to the commit that is installed" "$BIN" --update --from "$T/new.tar.gz"
 	"$BIN" --status --json >"$T/j" 2>"$T/err" || bad "status --json: rc $?"
-	must "JSON: commit and converge result" [ "$(jd "$T/j" '[d["schema_version"], d["qzop_commit"], d["converge"]["result"], d["converge"]["current"], d["converge"]["failed_steps"]]')" == "['1.3', '$(rgit rev-parse HEAD)', 'ok', True, []]" ]
+	must "JSON: commit and converge result" [ "$(jd "$T/j" '[d["schema_version"], d["qzop_commit"], d["converge"]["result"], d["converge"]["current"], d["converge"]["failed_steps"]]')" == "['1.4', '$(rgit rev-parse HEAD)', 'ok', True, []]" ]
 
 	# (3) other evidence than at the first run: what is saved stays
 	n=$(saved net.core.rmem_max)
@@ -1567,7 +1703,7 @@ t_upgrade() {
 	kill "$(cat /run/qzop-test-sshd.pid)" 2>/dev/null || true
 }
 
-(($#)) || set -- dnsboot xui tunnels outage drift lock bootfix fq logs stale nicring nicfail json converge upgrade
+(($#)) || set -- dnsboot xui tunnels outage drift lock bootfix fq logs stale nicring nicfail json monitor converge upgrade
 for t in "$@"; do
 	printf '== %s\n' "$t"
 	"t_$t"
