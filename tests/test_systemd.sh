@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 #
-# Regression tests on a real systemd (v1.0.5 to v2.3.0), for throw-away VMs only: it
+# Regression tests on a real systemd (v1.0.5 to v2.3.1), for throw-away VMs only: it
 # installs/purges dnsmasq, creates fake Backhaul units and a fake x-ui.
 #
 #   tests/test_systemd.sh [dnsboot] [xui] [tunnels] [outage]
-#                          [drift] [lock] [bootfix] [fq] [logs] [stale] [nicring] [nicfail]
+#                          [drift] [lock] [bootfix] [fq] [logs] [stale] [nicring] [nicauto] [nicdeny]
+#                          [nicfail]
 #                          [json] [converge] [upgrade]
 #                          (default: all)
 #
@@ -32,6 +33,11 @@
 #   nicring  the ring change comes back by its timer after the session is
 #            killed; only a new SSH connection with working tunnels can keep it;
 #            udev and the boot check (NIC up, NIC dead)
+#   nicauto  --nic-ring --yes keeps the change when everything works and somebody
+#            outside gets through; undoes it at once when it is ended by a signal,
+#            and by its timer after kill -9
+#   nicdeny  ... and undoes it at once for a silent tunnel, a deaf RX queue, a mute
+#            sshd, a dead SSH connection of the operator, nobody coming in
 #   nicfail  every way the driver fails without saying so; lost addresses,
 #            routes, rules, sshd: undone at once. --rollback, --uninstall
 #   json     --status/--audit --json and /run/qzop/status.json against the
@@ -1018,14 +1024,15 @@ nr_same() { [[ "$(nr_fp)" == "$NRFP" ]]; }
 nr_idle() { # nothing waits, nothing is kept
 	inactive qzop-nicring-revert.timer && [[ ! -e /run/qzop-nicring.state && ! -e /run/qzop-nicring-revert.sh && ! -e /etc/udev/rules.d/99-qzop-nicring.rules ]]
 }
-nr_go() { # rc, output in $T/out
+nr_auto() { # rc, output in $T/out: decides by itself
 	local rc=0
 	"$QZ" --role iran --nic-ring --dev qztring --yes "$@" >"$T/out" 2>&1 || rc=$?
 	return "$rc"
 }
+nr_go() { nr_auto --two-step "$@"; }
 nr_ssh() { ssh -F none -q -p 2005 -i "$T/key" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "$@"; }
 nr_undone() { # NAME PATTERN: the change goes wrong as ./et/on-g says
-	nr_go && bad "$1: must not be reported as done"
+	nr_auto && bad "$1: must not be reported as done"
 	must "$1: noticed" grep -q -- "$2" "$T/out"
 	must "$1: the old rings at once, addresses, routes and rules too" eval '[ "$(rings)" == "1024 512" ] && nr_same && nr_idle'
 }
@@ -1034,7 +1041,7 @@ NR_R=/etc/udev/rules.d/99-qzop-nicring.rules NR_B=/etc/qzop/qzop-nicring-boot.sh
 nr_files() { ls "$NR_R" "$NR_B" "$NR_UB" /etc/qzop/qzop-nicring-failed.rules 2>/dev/null || true; }
 nr_stats() { # N: what queue 1 has lost
 	printf '     Tx Queue#: 0\n       ring full: 0\n     Rx Queue#: 0\n       ucast pkts rx: 9\n       pkts rx OOB: 0\n     rx buf alloc fail: 0\n     Rx Queue#: 1\n       ucast pkts rx: %s\n       pkts rx OOB: %s\n     rx buf alloc fail: 0\n' \
-		"$(($1 * 1000))" "$1" >"$L/et/qztring.stats.new" && mv "$L/et/qztring.stats.new" "$L/et/qztring.stats"
+		"$([[ -e "$L/et/dead" ]] && echo 5000 || echo $(($1 * 1000)))" "$1" >"$L/et/qztring.stats.new" && mv "$L/et/qztring.stats.new" "$L/et/qztring.stats"
 } 2>/dev/null
 nr_loses() { # from now on, 250 packets per second
 	(
@@ -1073,6 +1080,35 @@ nr_setup() { # the NIC, two tunnels that carry packets, sshd on 2005
 	echo "1024 512 4096 4096" >"$L/et/qztring.ring"
 	nr_stats 5
 }
+nr_says() { # TEXT SECONDS: wait until $T/out has it
+	local n
+	for ((n = 0; n < $2 * 2; n++)); do
+		grep -q -- "$1" "$T/out" 2>/dev/null && return 0
+		sleep 0.5
+	done
+	return 1
+}
+nr_visitors() { # from now on somebody outside opens a connection four times a second
+	python3 -I -c '
+import socket, threading
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("0.0.0.0", 4430)); s.listen(64)
+keep = []
+while True:
+    keep.append(s.accept()[0]); keep = keep[-40:]' &
+	NR_V1=$!
+	ip netns exec qztpeer python3 -I -c '
+import socket, time
+keep = []
+while True:
+    try: keep.append(socket.create_connection(("10.97.0.1", 4430), 0.5))
+    except OSError: pass
+    keep = keep[-20:]; time.sleep(0.25)' &
+	NR_V2=$!
+}
+nr_nobody() {
+	kill "$NR_V1" "$NR_V2" 2>/dev/null || true
+	wait "$NR_V1" "$NR_V2" 2>/dev/null || true
+}
 nr_end() {
 	kill "$NR_W" "$NR_PA" "$NR_PB" 2>/dev/null || true
 	wait 2>/dev/null || true
@@ -1095,7 +1131,7 @@ t_nicring() {
 	: >"$E/reset"
 	systemd-run --quiet --wait --collect --unit=qzop-test-ssh -p KillMode=control-group -E PATH="$PATH" -E NO_COLOR=1 -E QZOP_TEST_NICQ=qztring \
 		-p StandardOutput="truncate:$T/out" -p StandardError="append:$T/out" \
-		"$(readlink -f "$QZ")" --role iran --nic-ring --dev qztring --revert-after 60 --yes || bad "nic-ring: failed"
+		"$(readlink -f "$QZ")" --role iran --nic-ring --dev qztring --two-step --revert-after 60 --yes || bad "nic-ring: failed"
 	must "RX doubled, TX untouched" [ "$(rings)" == "2048 512" ]
 	must "the routes the reset lost are back" nr_same
 	must "the timer is armed" systemctl is-active --quiet qzop-nicring-revert.timer
@@ -1165,9 +1201,108 @@ t_nicring() {
 	nr_end
 }
 
+# One command that keeps the change or undoes it, and never leaves it open
+nr_far() { ip netns exec qztpeer ssh -F none -q -p 2005 -b 10.97.0.3 -i "$T/key" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "$@"; }
+nr_operator() { # from outside, over the NIC, with an address of their own; NR_O = what they type
+	export QZOP_TEST_NR_WAIT="6 2 5"
+	nr_setup
+	nr_loses
+	: >"$L/et/reset"
+	ip -n qztpeer addr add 10.97.0.3/24 dev qztrp
+	NR_O="env PATH=$PATH NO_COLOR=1 QZOP_TEST_NICQ=qztring QZOP_TEST_NR_WAIT='$QZOP_TEST_NR_WAIT' $(readlink -f "$QZ") --role iran --nic-ring --dev qztring --yes"
+	must "a way in from outside" nr_far root@10.97.0.1 true
+}
+t_nicauto() {
+	local E=$L/et p t0 ms sig
+	nr_operator
+	# (1) kept
+	nr_far root@10.97.0.1 "$NR_O" >"$T/out" 2>&1 || bad "auto, from an SSH session: rc $?"
+	must "auto over SSH: kept, the timer is gone, set again at boot" eval '[ "$(rings)" == "2048 512" ] && inactive qzop-nicring-revert.timer && [ ! -e /run/qzop-nicring.state ] && [ -x "$NR_B" ] && [ -e "$NR_UB" ] && nr_same'
+	must "... for what it has seen" grep -q 'no RX queue is dead, sshd answers, your SSH connection answers' "$T/out"
+	must "... names the way back, and what it cannot know" eval 'grep -q "sudo qzop --nic-ring --revert" "$T/out" && grep -q "brand-new login" "$T/out"'
+	"$QZ" --nic-ring --confirm >"$T/out" 2>&1 || bad "--confirm of a kept change: rc $?"
+	must "--confirm afterwards: kept already" grep -q 'kept already' "$T/out"
+	"$QZ" --nic-ring --revert >"$T/out" 2>&1 || bad "--revert: rc $?"
+	must "--revert: the old rings, nothing left" eval '[ "$(rings)" == "1024 512" ] && nr_same && nr_idle && [ -z "$(nr_files)" ]'
+
+	# (2) without SSH: somebody else has to come in from outside
+	nr_undone "nobody from outside" "nothing proves that somebody outside still gets through"
+	nr_visitors
+	sleep 1
+	nr_auto --auto-confirm || bad "auto, no SSH, visitors: rc $?"
+	must "auto without SSH, others connect: kept" eval 'grep -qE "[0-9]+ new connection\(s\) from outside since the change" "$T/out" && [ "$(rings)" == "2048 512" ] && [ -e "$NR_R" ]'
+	"$QZ" --nic-ring --revert >"$T/out" 2>&1 || bad "--revert: rc $?"
+
+	# (3) it ends before it has decided
+	for sig in TERM HUP; do
+		: >"$T/out"
+		"$QZ" --role iran --nic-ring --dev qztring --yes >"$T/out" 2>&1 &
+		p=$!
+		must "$sig: changed first" eval 'nr_says "are the tunnels back" 30 && [ "$(rings)" == "2048 512" ]'
+		t0=$(date +%s%3N)
+		kill -"$sig" "$p"
+		must "$sig: the old rings come back by themselves" wait_rings "1024 512" 20
+		ms=$(($(date +%s%3N) - t0))
+		wait "$p" && bad "$sig: reported as done"
+		must "$sig: ... within 12 s ($ms ms), nothing is left" eval '[ "$ms" -lt 12000 ] && nr_same && nr_idle'
+	done
+	: >"$T/out"
+	"$QZ" --role iran --nic-ring --dev qztring --yes --revert-after 60 >"$T/out" 2>&1 &
+	p=$!
+	must "kill -9: changed first" eval 'nr_says "are the tunnels back" 30 && [ "$(rings)" == "2048 512" ]'
+	kill -9 "$p"
+	wait "$p" 2>/dev/null || true
+	must "kill -9: nothing kept, the timer runs" eval '[ ! -e "$NR_R" ] && systemctl is-active --quiet qzop-nicring-revert.timer'
+	must "kill -9: the timer brings the old rings back" wait_rings "1024 512" 75
+	sleep 3
+	must "... and the network" eval 'nr_same && [ ! -e /run/qzop-nicring.state ]'
+
+	# (4) nobody runs it but a person
+	QZOP_RUN_RESULT_FILE=$T/rr nr_auto && true
+	must "part of an automatic run: refused" eval 'grep -q "never part of an automatic run" "$T/out" && [ "$(rings)" == "1024 512" ]'
+	nr_nobody
+	nr_end
+}
+
+# What only shows after the first look at link, rings and routes
+t_nicdeny() {
+	local E=$L/et p
+	nr_operator
+	nr_visitors
+	sleep 1
+	echo "kill $NR_PA" >"$E/on-g"
+	nr_undone "a tunnel stays silent" "nothing comes in over backhaulqa.service"
+	must "... that one, not the other" eval '! grep -q "nothing comes in over backhaulqb" "$T/out"'
+	ping -q -i 0.2 10.78.0.2 >/dev/null 2>&1 &
+	NR_PA=$!
+	echo ': >"$d/dead"' >"$E/on-g"
+	nr_undone "an RX queue that is there and takes nothing" "queue 1 receives nothing and loses"
+	rm "$E/dead"
+	echo 'kill -STOP "$(cat /run/qzop-test-sshd.pid)"' >"$E/on-g"
+	nr_undone "sshd listens and says nothing" "sshd answered a new connection to port 2005 before"
+	kill -CONT "$(cat /run/qzop-test-sshd.pid)"
+	# others still connect, the operator's own packets are lost
+	echo 'ip -n qztpeer addr del 10.97.0.3/24 dev qztrp' >"$E/on-g"
+	nr_far root@10.97.0.1 "$NR_O 2>&1 | tee $T/out" >/dev/null &
+	p=$!
+	must "the operator's connection is dead: noticed" nr_says "SSH connection this was started from does not answer" 70
+	must "... undone, though others still connect" eval 'nr_says "rolled back and verified" 20 && [ "$(rings)" == "1024 512" ] && nr_same && nr_idle'
+	kill "$p" 2>/dev/null || true
+	wait "$p" 2>/dev/null || true
+	ip -n qztpeer addr add 10.97.0.3/24 dev qztrp
+	# nothing goes over that connection: nobody can tell, so it is a no
+	nr_far root@10.97.0.1 "$NR_O >$T/out 2>&1" && bad "an untested SSH connection: must not be reported as done"
+	must "an SSH connection that cannot be tested: undone, and why" eval 'grep -q "nothing was sent over it" "$T/out" && [ "$(rings)" == "1024 512" ] && nr_same && nr_idle'
+	echo "kill $NR_V2" >"$E/on-g"
+	nr_undone "visitors came before the change, none after it" "nobody has opened a connection from outside since the change"
+	nr_nobody
+	nr_end
+}
+
 t_nicfail() {
 	local E=$L/et snap
 	nr_setup
+	nr_visitors
 	nr_loses
 	# (1) what "ethtool -G" does not tell: it says 0 in all of these but the first
 	: >"$E/reset"
@@ -1189,10 +1324,13 @@ t_nicfail() {
 	echo 'kill "$(cat /run/qzop-test-sshd.pid)"; sleep 0.5' >"$E/on-g"
 	nr_undone "sshd is gone from 2005" "sshd listened on"
 	echo 'ip addr flush dev "$i"; ip rule del pref 7977' >"$E/on-g"
-	nr_go || bad "addresses lost: rc $?"
+	sleep 1
+	nr_auto || bad "addresses lost: rc $?"
 	must "the reset lost every address, route and rule: put back, change stands" eval '[ "$(rings)" == "2048 512" ] && nr_same'
 
 	# (2) the other ways back
+	"$QZ" --nic-ring --revert >"$T/out" 2>&1 || bad "revert: rc $?"
+	nr_go || bad "two steps: rc $?"
 	"$QZ" --nic-ring --confirm >"$T/out" 2>&1 || bad "confirm without SSH: rc $?"
 	must "--confirm without SSH: kept, and said what that does not prove" eval 'grep -q "does not prove" "$T/out" && [ -e "$NR_R" ]'
 	snap=$(find /var/backups/qzop -mindepth 1 -maxdepth 1 -type d -name '2*' -printf '%f\n' | sort | tail -n1)
@@ -1205,6 +1343,7 @@ t_nicfail() {
 	"$QZ" --nic-ring --confirm >"$T/out" 2>&1 || bad "confirm: rc $?"
 	"$HERE/../install.sh" --uninstall >"$T/out" 2>&1 || bad "uninstall: rc $?"
 	must "--uninstall of a kept change: no rule, no unit, no NIC reset now" eval '[ "$(rings)" == "2048 512" ] && nr_idle && [ -z "$(nr_files)" ]'
+	nr_nobody
 	nr_end
 }
 
@@ -1703,7 +1842,7 @@ t_upgrade() {
 	kill "$(cat /run/qzop-test-sshd.pid)" 2>/dev/null || true
 }
 
-(($#)) || set -- dnsboot xui tunnels outage drift lock bootfix fq logs stale nicring nicfail json monitor converge upgrade
+(($#)) || set -- dnsboot xui tunnels outage drift lock bootfix fq logs stale nicring nicauto nicdeny nicfail json monitor converge upgrade
 for t in "$@"; do
 	printf '== %s\n' "$t"
 	"t_$t"

@@ -132,10 +132,11 @@ ${C_BOLD}USAGE${C_RESET}
                                 one qzop-guardian pass (what the timer runs)
   qzop --guardian-unfreeze KEY|all
                                 reset a circuit breaker (keys: qzop --status)
-  qzop --nic-ring [--dry-run] [--rx N] | --confirm | --revert | --verify
+  qzop --nic-ring [--dry-run] [--yes] [--rx N] [--two-step] | --confirm | --revert | --verify
                                 Iran relays with a vmxnet3 NIC that loses packets only:
-                                double its RX ring; keep / undo that (a timer undoes it unless
-                                kept). Resets the NIC for a moment: never run automatically
+                                double its RX ring, check everything, keep it or undo it at once
+                                (--two-step: a timer undoes it unless --confirm follows).
+                                Resets the NIC for a moment: never run automatically
   qzop --doctor                 check dependencies and environment
   qzop --version | --help
 

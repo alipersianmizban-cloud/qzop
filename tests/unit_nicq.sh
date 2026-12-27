@@ -543,6 +543,127 @@ echo "$net11_tsv" | head -n 1 >"$QZOP_NQ_SAMPLES"
 yes_ "verify: nothing to compare: says what it needs" grep -qF 'not known (it takes samples' <<<"$(_nr_compare lo 1798292694 2>&1)"
 
 # ---------------------------------------------------------------------------
+# --nic-ring --yes decides by itself (v2.3.1)
+# ---------------------------------------------------------------------------
+# whose SSH connection is it? 900 = this shell, sudo, bash, sshd, sshd (the
+# connection), sshd (the one that listens)
+mkdir -p "$T/proc"/{900,901,902,903,904,905,910}
+i=900
+for c in "bash" "sudo" "bash" "sshd-session" "sshd-session" "sshd"; do
+	echo "$i ($c) S $((i + 1)) 0 0" >"$T/proc/$i/stat"
+	i=$((i + 1))
+done
+echo "905 (sshd) S 1 0 0" >"$T/proc/905/stat"
+eq "ssh: the processes that may hold the connection" "$(nr_ssh_pids 900)" "903 904 905"
+echo "910 (tmux: server) S 903 0 0" >"$T/proc/910/stat"
+sed -i 's/ S 902 / S 910 /' "$T/proc/901/stat"
+eq "ssh: none above a tmux" "$(nr_ssh_pids 900)" ""
+conns='0 0 203.0.113.9:2005 198.51.100.7:50000 users:(("sshd-session",pid=777,fd=4)) cubic bytes_sent:900 bytes_acked:900
+0 36 [::ffff:203.0.113.9]:2005 [::ffff:198.51.100.8]:50001 users:(("sshd-session",pid=904,fd=4),("sshd-session",pid=903,fd=4)) cubic bytes_sent:5000 bytes_acked:4964 unacked:1 lastsnd:4'
+eq "ssh: the one this command runs in" "$(nr_ssh_conn "903 904 905" <<<"$conns")" "[::ffff:203.0.113.9]:2005 [::ffff:198.51.100.8]:50001 4964 1"
+eq "ssh: with a column for the state" "$(nr_ssh_conn "904" <<<"ESTAB ${conns//$'\n'/$'\n'ESTAB }")" "[::ffff:203.0.113.9]:2005 [::ffff:198.51.100.8]:50001 4964 1"
+eq "ssh: somebody else's is not ours" "$(nr_ssh_conn "90 77 9" <<<"$conns")" ""
+hosts=""
+for h in "[::ffff:198.51.100.8]:50001" "198.51.100.8:22" "[2001:db8::1]:22" "[fe80::1%eth0]:22"; do nr_host "$h" && hosts+="$REPLY "; done
+eq "addresses" "$hosts" "198.51.100.8 198.51.100.8 2001:db8::1 fe80::1 "
+
+# who came in from outside
+inb() {
+	nr_inbound ens160 <<'S'
+@addr
+1: lo    inet 127.0.0.1/8 scope host lo
+2: ens160    inet 203.0.113.9/24 brd 203.0.113.255 scope global ens160
+2: ens160    inet6 2001:db8::9/64 scope global
+5: tun1    inet 10.10.1.1/30 scope global tun1
+@listen
+LISTEN 0 4096 *:443 *:*
+LISTEN 0 128 0.0.0.0:2005 0.0.0.0:*
+LISTEN 0 128 127.0.0.1:62789 0.0.0.0:*
+@conn
+0 0 [::ffff:203.0.113.9]:443 [::ffff:198.51.100.20]:40000
+0 0 [2001:db8::9]:443 [2001:db8:5::2]:40001
+0 0 203.0.113.9:2005 198.51.100.8:50001
+0 0 203.0.113.9:51000 198.51.100.99:443
+0 0 127.0.0.1:62789 127.0.0.1:40002
+0 0 203.0.113.9:443 203.0.113.9:40003
+0 0 10.10.1.1:443 10.10.1.2:40004
+S
+}
+eq "inbound: only to this NIC, from other machines, to a port that listens" "$(inb | paste -sd';')" \
+	"[::ffff:198.51.100.20]:40000 443;[2001:db8:5::2]:40001 443;198.51.100.8:50001 2005"
+eq "inbound: new ones" "$(printf 'a 1\nb 2\nc 3\n' | nr_news "$(printf 'b 2\nx 9')") $(printf 'a 1\n' | nr_news "") $(printf '' | nr_news "a 1")" "2 1 0"
+eq "queues: idle is fine, full and deaf is not, no memory is not" "$(printf '%s\n' "0 4000 0 0 1 2 3 4 5 6 - -" "1 0 0 0 1 2 3 4 5 6 - -" "2 0 900 0 1 2 3 4 5 6 - -" "3 50 1 7 1 2 3 4 5 6 - -" | nr_dead_queues)" \
+	"queue 2 receives nothing and loses 900 packets, queue 3 finds no memory for its buffers"
+
+# every single "no" is a no
+decide() { # SETUP -> rc and the last word
+	(
+		sleep() { :; }
+		run_to() { :; }
+		NR_AUTO=1 NR_MINE=1 NR_IN_NEW=3 NR_HELLO=2005 NR_PPS=1000 NR_RXQ=2 NR_SSH=2005 NR_IN1="" up=100
+		NR_DEADLINE=400
+		_nr_uptime() { REPLY=$up; }
+		_nr_tunnels_ok() { REPLY=""; }
+		nq_window() { W_NQ=("0 500 0 0 1 2 3 4 5 6 - -" "1 0 0 0 1 2 3 4 5 6 - -"); }
+		rxp=0
+		_nr_rx_packets() { REPLY=$((rxp += 5000000)); }
+		_nr_ssh_hello() { return 0; }
+		_nr_ssh_alive() { return 0; }
+		_nr_inbound() { echo "198.51.100.20:1 443"; }
+		_nr_still() { return 0; }
+		eval "$1"
+		rc=0
+		QZOP_QUIET=0 _nr_decide lo 2048 512 >"$T/decide" 2>&1 || rc=$?
+		echo "$rc $(tail -n1 "$T/decide" | sed -E 's/^[A-Z]+ +//')"
+	)
+}
+eq "decide: all is well" "$(decide :)" "0 the tunnels carry packets, no RX queue is dead, sshd answers, your SSH connection answers, 1 new connection(s) from outside since the change"
+eq "decide: a silent tunnel" "$(decide '_nr_tunnels_ok() { REPLY="nothing comes in over backhaul2.service (tun2)"; return 1; }')" "1 nothing comes in over backhaul2.service (tun2)"
+eq "decide: a dead queue" "$(decide 'nq_window() { W_NQ=("0 500 0 0 - - - - 5 6 - -" "1 0 80 0 - - - - 5 6 - -"); }')" "1 queue 1 receives nothing and loses 80 packets"
+eq "decide: a queue that is slow to start is given time" "$(decide 'k=0; nq_window() { k=$((k + 1)); if ((k < 4)); then W_NQ=("0 0 80 0 - - - - 5 6 - -"); else W_NQ=("0 9 0 0 - - - - 5 6 - -"); fi; }' | cut -c1)" 0
+yes_ "decide: hardly anything comes in" grep -qE '^1 only [0-9]+ packets per second come in over lo, 1000000000000000 before the change' <<<"$(decide 'NR_PPS=1000000000000000')"
+eq "decide: sshd is mute" "$(decide '_nr_ssh_hello() { return 1; }')" "1 sshd answered a new connection to port 2005 before the change and does not now"
+eq "decide: sshd did not answer before either" "$(decide 'NR_HELLO=""; _nr_ssh_hello() { return 1; }' | cut -c1)" 0
+eq "decide: the operator's connection is dead, others get in" "$(decide '_nr_ssh_alive() { return 1; }')" "1 the SSH connection this was started from does not answer any more, or is closed"
+eq "decide: nobody new, though there were before" "$(decide '_nr_inbound() { :; }')" "1 nobody has opened a connection from outside since the change; 3 did in the seconds before it"
+eq "decide: nobody new, nobody before: the SSH session is enough" "$(decide 'NR_IN_NEW=0; _nr_inbound() { :; }')" "0 the tunnels carry packets, no RX queue is dead, sshd answers, your SSH connection answers"
+yes_ "decide: nobody new and no SSH session" grep -q '^1 nothing proves that somebody outside' <<<"$(decide 'NR_MINE=0 NR_IN_NEW=0; _nr_ssh_alive() { return 2; }; _nr_inbound() { :; }')"
+eq "decide: no SSH session, others get in" "$(decide 'NR_MINE=0; _nr_ssh_alive() { return 2; }' | cut -c1)" 0
+yes_ "decide: an SSH session that cannot be tested, others get in" grep -q '^1 whether your SSH connection still answers cannot be told' <<<"$(decide '_nr_ssh_alive() { return 2; }')"
+eq "decide: something broke in the meantime" "$(decide '_nr_still() { log_error "the link went"; return 1; }')" "1 the link went"
+eq "decide: the timer is close" "$(decide 'up=381')" "1 no time left: the timer goes off in less than 20 s"
+eq "decide: whatever takes long, it stops before the timer" "$(decide '_nr_ssh_hello() { up=390; }')" "1 no time left: the timer goes off in less than 20 s"
+eq "decide: the session was lost" "$(decide '_QZ_DETACHED=1')" "1 the session this was started from is gone"
+
+# options
+auto() { # ARGS -> NR_AUTO and whether it still asks
+	(
+		QZOP_ASSUME_YES=0 NR_AUTO=1
+		_nr_args "$@"
+		echo "$NR_AUTO $QZOP_ASSUME_YES"
+	)
+}
+eq "options: decides by itself, unless told otherwise" "$(auto) / $(auto --auto-confirm) / $(auto --two-step)" "1 0 / 1 1 / 0 0"
+no_ "options: not both" bash -c '"$1/qzop" --nic-ring --dry-run --two-step --auto-confirm >/dev/null 2>&1' _ "$REPO"
+# --confirm after it was kept
+nr_rule lo e1000 00:00:00:00:00:00 2048 512 snap 512 1024 /sbin/ethtool 1000 2 >"$T/nr$NR_F_RULE"
+says=$(
+	bk_ring_now() { echo "2048 512"; }
+	qz_lock_acquire() { :; }
+	require_root() { :; }
+	QZOP_QUIET=0
+	nicring_confirm 2>&1
+) || says="rc $? $says"
+yes_ "--confirm: kept already, no error" grep -q '^OK *kept already: lo has RX ring 2048, TX ring 512' <<<"$says"
+rm "$T/nr$NR_F_RULE"
+says=$(
+	qz_lock_acquire() { :; }
+	require_root() { :; }
+	nicring_confirm 2>&1
+) || says="rc $? $says"
+yes_ "--confirm: nothing to confirm, and which command does it all" grep -q '^rc 1 .*nothing to confirm.*sudo qzop --nic-ring --yes' <<<"$says"
+
+# ---------------------------------------------------------------------------
 # One length for all counters of the window (v2.3.1)
 # ---------------------------------------------------------------------------
 # Counters that grow with the clock: 1000 a second are lost on each queue and

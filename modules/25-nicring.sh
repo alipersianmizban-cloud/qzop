@@ -27,10 +27,19 @@
 #      and does not need this shell, this SSH session or qzop itself
 #   2. right after it: link, rings, number of RX queues, what the driver logged,
 #      addresses, routes, rules, gateway, sshd; any doubt = the old rings at once
-#   3. nothing is written to /etc: a reboot (or the timer) undoes it, until
-#      `qzop --nic-ring --confirm` from a new SSH session keeps it
+#   3. then it decides by itself, within two minutes: the tunnels carry packets
+#      again, no RX queue is dead, sshd answers, and somebody outside gets
+#      through the NIC (the SSH connection this runs in, new connections of
+#      others). All of it: kept, the timer stopped. Anything else, also a lost
+#      session or a signal: the old rings at once. If qzop itself hangs or is
+#      killed, the timer does it.
+#      With --two-step nothing is written to /etc, and a reboot or the timer
+#      undoes it, until `qzop --nic-ring --confirm` from a new SSH session
 #   4. a kept size is set before the NIC comes up at boot; a unit of its own
 #      goes back to the old size when the NIC then does not come up
+# What 3 cannot know: whether the operator's own network lets a brand-new login
+# through at that moment. Only somebody who logs in again proves that; a ring
+# size has no part in it (no firewall rule, no address, no key changes).
 # Never run by --converge, install.sh, --apply or the guardian: they are refused
 # here too. `qzop --tune-kernel --nic-ring` is another name for `--nic-ring`.
 #
@@ -56,6 +65,9 @@ qz_module_register nicring 2 --nic-ring ready "Opt-in: vmxnet3 ring sizes, with 
 : "${QZOP_NR_ROOT:=}"        # tests only: fake root for the files below
 : "${QZOP_TEST_PROC:=/proc}" # tests only
 : "${QZOP_TEST_SYSNET:=/sys/class/net}"
+# tests only: how long --yes waits for the tunnels (s), looks at the queues
+# (times 5 s), waits for somebody from outside (s)
+: "${QZOP_TEST_NR_WAIT:=45 4 30}"
 NR_F_RULE=/etc/udev/rules.d/99-qzop-nicring.rules
 NR_F_BOOT=/etc/qzop/qzop-nicring-boot.sh
 NR_F_BUNIT=/etc/systemd/system/qzop-nicring-boot.service
@@ -67,6 +79,7 @@ NR_UNIT=qzop-nicring-revert
 NR_BUF=2560       # bytes one RX descriptor pins: 2 KiB buffer, skb, descriptors, its data ring slot
 NR_SMALL=2097152  # KiB of RAM up to which the ring does not go over NR_SMALL_MAX by itself
 NR_SMALL_MAX=2048
+NR_LEFT=20        # seconds before the timer at which it stops looking for a reason to keep the change
 NR_PROVE=86400    # seconds at a confirmed size before the next one on such a host
 
 nr_path() { printf '%s%s\n' "$QZOP_NR_ROOT" "$1"; }
@@ -462,17 +475,94 @@ nr_session() {
 	echo other
 }
 
+# nr_ssh_pids PID -> the sshd processes above it, up to the first multiplexer
+nr_ssh_pids() {
+	local p=$1 l c
+	local -a f found=()
+	while is_uint "$p" && ((p > 1)); do
+		{ IFS= read -r l <"$QZOP_TEST_PROC/$p/stat"; } 2>/dev/null || break
+		c=${l#*(}
+		c=${c%)*}
+		read -r -a f <<<"${l##*) }"
+		case "$c" in
+		sshd | sshd-session) found+=("$p") ;;
+		tmux* | screen | SCREEN | zellij) break ;;
+		esac
+		p=${f[1]}
+	done
+	echo "${found[*]}"
+}
+
+# nr_ssh_conn "PID ..." < ss -HOtnpi state established -> the connection one of
+# them holds: "LOCAL PEER BYTES_ACKED UNACKED_SEGMENTS"
+nr_ssh_conn() {
+	awk -v pids=" $1 " '
+		{
+			s = $0; hit = 0
+			while (match(s, /pid=[0-9]+/)) {
+				if (index(pids, " " substr(s, RSTART + 4, RLENGTH - 4) " ")) hit = 1
+				s = substr(s, RSTART + RLENGTH)
+			}
+			if (!hit) next
+			a = u = 0
+			for (i = 5; i <= NF; i++) {
+				if ($i ~ /^bytes_acked:[0-9]+$/) a = substr($i, 13)
+				if ($i ~ /^unacked:[0-9]+$/) u = substr($i, 9)
+			}
+			o = ($1 ~ /^[A-Z]/) # a column for the state, or none
+			print $(3 + o), $(4 + o), a, u
+			exit
+		}'
+}
+
+# nr_host "[::ffff:192.0.2.1]:22" -> REPLY 192.0.2.1
+nr_host() {
+	REPLY=${1%:*}
+	REPLY=${REPLY#[}
+	REPLY=${REPLY%]}
+	REPLY=${REPLY#::ffff:}
+	REPLY=${REPLY%%%*}
+}
+
+# nr_inbound DEV < "@addr" (ip -o addr), "@listen" (ss -Htln), "@conn" (ss -Htn
+# state established) -> "PEER PORT" of every connection that another machine
+# opened to an address of DEV
+nr_inbound() {
+	awk -v dev="$1" '
+		function port(a) { sub(/.*:/, "", a); return a }
+		function host(a) { sub(/:[^:]*$/, "", a); gsub(/[][]/, "", a); sub(/^::ffff:/, "", a); sub(/%.*/, "", a); return a }
+		/^@/ { sec = $1; next }
+		{ o = ($1 ~ /^[A-Z]/) }
+		sec == "@addr" { a = $4; sub(/\/.*/, "", a); own[a] = 1; if ($2 == dev) nic[a] = 1; next }
+		sec == "@listen" { open[port($(3 + o))] = 1; next }
+		sec == "@conn" && (host($(3 + o)) in nic) && !(host($(4 + o)) in own) && (port($(3 + o)) in open) { print $(4 + o), port($(3 + o)) }'
+}
+# nr_news BEFORE < NOW -> how many lines are new
+nr_news() { grep -cvxFf <(printf '%s\n' "$1") || true; }
+
+# nr_dead_queues < rows of W_NQ -> what is wrong with them, "" = nothing. A
+# queue that is only idle is fine: a tunnel that connects again can land on
+# another one. A dead one is full, so the NIC counts what it throws away.
+nr_dead_queues() {
+	awk '
+		$4 > 0 { print "queue " $1 " finds no memory for its buffers"; next }
+		$2 == 0 && $3 >= 5 { print "queue " $1 " receives nothing and loses " $3 " packets" }' | paste -sd, | sed 's/,/, /g'
+}
+
 # ===========================================================================
 # Plan
 # ===========================================================================
+NR_AUTO=1 # 0 = --two-step
+NR_IN0="" NR_IN_AT=0 # who was connected when the plan began, and when that was
 NR_DEV="" NR_RX_ASK="" NR_TX=0 NR_TX_ASK="" NR_SECS=300
 NR_DRV="" NR_RX=0 NR_TXN=0 NR_NEW_RX="" NR_NEW_TX="" NR_RXQ=0 NR_GW="" NR_GW_OK=0 NR_SSH="" NR_MARK="" NR_PLANNED=0
 NR_WINDOW=5 # seconds the plan measures
+NR_UNDO="sudo qzop --nic-ring --revert"
 NR_KLOG_BAD='rx data ring will be disabled|Number of rx queues changed|failed to apply new sizes|failed to (re-)?(allocate|create|activate)|[Cc]losing it'
 
 nicring_usage() {
 	cat <<EOF
-qzop --nic-ring [--dry-run] [--yes] [--rx N] [--tx [N]] [--dev IFACE] [--revert-after SECONDS]
+qzop --nic-ring [--dry-run] [--yes] [--rx N] [--tx [N]] [--dev IFACE] [--two-step] [--revert-after SECONDS]
 qzop --nic-ring --confirm | --revert | --verify
 (also: qzop --tune-kernel --nic-ring ..., qzop --tune-kernel --no-nic-ring = --revert)
 
@@ -480,14 +570,26 @@ qzop --nic-ring --confirm | --revert | --verify
   loses packets for want of a free buffer ("pkts rx OOB"). Nothing else in qzop
   ever runs this by itself.
 
+  One command: sudo qzop --nic-ring --yes
+  It starts a timer that undoes the change, resets the NIC (1-2 s), and then
+  looks for up to two minutes whether everything works again: link, rings, RX
+  queues, the driver's log, addresses, routes, gateway, sshd, the tunnels'
+  traffic, and somebody outside who gets through. If all of it does, the change
+  is kept, also after a reboot. If anything does not, or this session is lost,
+  the old rings come back at once. When it ends, one of the two has happened.
+
   --rx N               this size instead of twice the current one (at most the
                        driver's maximum). With 2 GiB of RAM or less, 4096 needs
                        a full day at a confirmed 2048 that still loses packets
   --tx [N]             the TX ring too, only while "ring full" rises
   --revert-after S     seconds until the old rings come back (default $NR_SECS,
                        60 to 3600)
-  --confirm            keep the new rings, also after a reboot. Run it from a NEW
-                       SSH session: that proves the network still lets you in
+  --auto-confirm       the same as --yes
+  --two-step           do not decide: the old rings come back unless you run
+                       --confirm in time
+  --confirm            after --two-step: keep the new rings, also after a reboot.
+                       Run it from a NEW SSH session: that proves the network
+                       still lets you in, which no check from inside can
   --revert             the old rings now (also after --confirm)
   --verify             what is in effect, and the loss before and after
 
@@ -498,6 +600,7 @@ EOF
 }
 
 _nr_args() {
+	local two=0 auto=0
 	while (($#)); do
 		case "$1" in
 		--rx)
@@ -524,6 +627,12 @@ _nr_args() {
 			fi
 			NR_SECS=$((10#$1))
 			;;
+		--two-step) NR_AUTO=0 two=1 ;;
+		--auto-confirm)
+			auto=1
+			# shellcheck disable=SC2034  # read by qz_confirm
+			QZOP_ASSUME_YES=1
+			;;
 		-h | --help)
 			nicring_usage
 			exit 0
@@ -532,6 +641,7 @@ _nr_args() {
 		esac
 		shift
 	done
+	((!(two && auto))) || die "--two-step and --auto-confirm: one of them" 2
 	return 0
 }
 
@@ -564,7 +674,7 @@ _nr_words() { # RX TX: what becomes of the rings
 }
 
 nicring_plan() {
-	NR_DEV="" NR_RX_ASK="" NR_TX=0 NR_TX_ASK="" NR_PLANNED=0 NR_NEW_RX="" NR_NEW_TX=""
+	NR_DEV="" NR_RX_ASK="" NR_TX=0 NR_TX_ASK="" NR_PLANNED=0 NR_NEW_RX="" NR_NEW_TX="" NR_AUTO=1
 	_nr_args "$@"
 	if _nr_automatic; then
 		_nr_refuse "never part of an automatic run"
@@ -591,7 +701,7 @@ nicring_plan() {
 		return
 	fi
 	if _nr_pending; then
-		_nr_refuse "a change is waiting for you: qzop --nic-ring --confirm (keep) or --revert (undo)"
+		_nr_refuse "a change is waiting for you: sudo qzop --nic-ring --confirm (keep, from a new SSH session) or sudo qzop --nic-ring --revert (undo)"
 		return
 	fi
 	if [[ -f "$(nr_path "$NR_F_FAILED")" ]]; then
@@ -615,6 +725,7 @@ nicring_plan() {
 	fi
 
 	# --- evidence ------------------------------------------------------------
+	NR_IN0=$(_nr_inbound "$NR_DEV") NR_IN_AT=$EPOCHSECONDS
 	c0=$(_kz_nic_now "$NR_DEV")
 	nq_window 0 "$NR_DEV"
 	sleep "$NR_WINDOW"
@@ -693,7 +804,13 @@ nicring_plan() {
 	printf '  %s~%s %s: %s (the driver resets the NIC for a moment: every tunnel here feels it)\n' "$C_YELLOW" "$C_RESET" "$NR_DEV" \
 		"$(_nr_words "${NR_NEW_RX:-$NR_RX}" "${NR_NEW_TX:-$NR_TXN}")"
 	printf '  %s~%s check link, rings, RX queues, the driver'\''s log, addresses, routes, gateway and sshd; undo at once if one is wrong\n' "$C_YELLOW" "$C_RESET"
-	printf '  %s! kept only after: qzop --nic-ring --confirm (from a new SSH session)%s\n' "$C_DIM" "$C_RESET"
+	if ((NR_AUTO)); then
+		printf '  %s~%s then, for up to two minutes: the tunnels carry packets again, no RX queue is dead, sshd answers, somebody outside gets through\n' "$C_YELLOW" "$C_RESET"
+		printf '      all of it: kept, also after a reboot, and the timer is stopped. Anything else: the old rings at once\n'
+	else
+		printf '  %s! kept only after: sudo qzop --nic-ring --confirm (from a new SSH session)%s\n' "$C_DIM" "$C_RESET"
+	fi
+	printf '  %s! undo, any time: %s%s\n' "$C_DIM" "$NR_UNDO" "$C_RESET"
 	NR_PLANNED=1
 	return 0
 }
@@ -784,9 +901,10 @@ _nr_tunnels() {
 	return 0
 }
 # Do the tunnels that worked before the change work now? By exact unit and that
-# unit's own TUN; up to WAIT seconds. Prints what does not.
+# unit's own TUN; up to WAIT seconds. REPLY = what does not. In this shell and in
+# short steps: bash looks at a signal only between two commands.
 _nr_tunnels_ok() { # STATE_FILE WAIT
-	local tag unit pid ifs live i bad="" now
+	local tag unit pid ifs live i bad="" now sum
 	local -A first=() ok=()
 	local -a units=() own
 	while IFS=$'\t' read -r tag unit pid ifs live; do
@@ -795,6 +913,7 @@ _nr_tunnels_ok() { # STATE_FILE WAIT
 		now=$(run_to 5 systemctl show -p MainPID --value "$unit" 2>/dev/null || true)
 		[[ "$now" == "$pid" ]] || log_warn "$unit has restarted since the change (pid $pid -> ${now:-none})"
 	done <"$1"
+	REPLY=""
 	((${#units[@]})) || return 0
 	for ((i = 0; i <= $2; i++)); do
 		bad=""
@@ -807,18 +926,21 @@ _nr_tunnels_ok() { # STATE_FILE WAIT
 			mapfile -t own < <(ra_own_ifaces "$unit")
 			if ! grep -q "^tunnel"$'\t'"$unit"$'\t'"[0-9]*"$'\t'"-" "$1"; then
 				_nr_rx_packets "${own[@]}"
-				[[ -n "${first[$unit]:-}" ]] || first[$unit]=$REPLY
-				if ((REPLY <= first[$unit])); then
+				sum=$REPLY
+				[[ -n "${first[$unit]:-}" ]] || first[$unit]=$sum
+				if ((sum <= first[$unit])); then
 					bad+="${bad:+, }nothing comes in over $unit (${own[*]:-no TUN})"
 					continue
 				fi
 			fi
 			ok[$unit]=1
 		done
+		REPLY=$bad
 		[[ -n "$bad" ]] || return 0
+		((!_QZ_DETACHED)) || break
 		sleep 1
 	done
-	echo "$bad"
+	REPLY=$bad
 	return 1
 }
 
@@ -899,6 +1021,257 @@ _nr_check() {
 	return 0
 }
 
+# --- deciding ----------------------------------------------------------------
+# Every command here has a time limit of its own, and all of them together stop
+# NR_LEFT seconds before the timer: whatever hangs, the old rings come back.
+_nr_uptime() { # -> REPLY, whole seconds: the timer does not follow the clock either
+	r_uptime
+	REPLY=${REPLY%.*}
+}
+NR_DEADLINE=0 # uptime at which the timer goes off
+_nr_time() { # WANTED -> REPLY: so many seconds, or what is left; rc 1 = nothing
+	_nr_uptime
+	REPLY=$((NR_DEADLINE - NR_LEFT - REPLY))
+	((REPLY <= $1)) || REPLY=$1
+	((REPLY > 0)) || {
+		log_error "no time left: the timer goes off in less than $NR_LEFT s"
+		return 1
+	}
+	# (lib/common.sh: with the lock held, a hangup does not end qzop)
+	((!_QZ_DETACHED)) || {
+		log_error "the session this was started from is gone"
+		return 1
+	}
+}
+_nr_inbound() { # DEV -> who is connected to it from outside
+	{
+		echo @addr
+		run_to 5 ip -o addr show || true
+		echo @listen
+		run_to 5 ss -Htln || true
+		echo @conn
+		run_to 10 ss -Htn state established || true
+	} 2>/dev/null | nr_inbound "$1"
+}
+# The SSH connection this command runs in, if it comes in over DEV (or over a
+# tunnel, whose packets do) -> REPLY "LOCAL PEER ACKED UNACKED"; rc 1 = none
+_nr_my_ssh() { # DEV
+	local pids c l p a u d
+	pids=$(nr_ssh_pids "$$")
+	REPLY=""
+	[[ -n "$pids" ]] || return 1
+	c=$(run_to 10 ss -HOtnpi state established 2>/dev/null | nr_ssh_conn "$pids") || true
+	[[ -n "$c" ]] || return 1
+	read -r l p a u <<<"$c"
+	nr_host "$p"
+	d=$(run_to 5 ip -o route get "$REPLY" 2>/dev/null | sed -nE '1s/.* dev ([^ ]+).*/\1/p') || true
+	REPLY="$l $p $a $u"
+	[[ -n "$d" ]] && { [[ "$d" == "$1" ]] || [[ "$d" != lo && -e "/sys/class/net/$d/tun_flags" ]]; }
+}
+# Does what we send reach the person at the other end? That needs a packet out
+# and its answer back in, over the NIC, after the reset.
+# rc 0 = yes, 1 = no, 2 = there never was such a connection, or nothing was sent
+NR_MINE=0  # 1 = there was one before the change
+NR_ACK0="" # what it had acknowledged right after the reset
+_nr_ssh_alive() { # DEV SECONDS
+	local a i u=0 a1 u1
+	_nr_my_ssh "$1" || return "$((NR_MINE ? 1 : 2))"
+	read -r _ _ a _ <<<"$REPLY"
+	log_info "does your SSH connection answer?"
+	for ((i = 0; i < $2 * 2; i++)); do
+		# something to answer, wherever the output of this command goes
+		((i % 4)) || { printf '\r' >/dev/tty; } 2>/dev/null || true
+		sleep 0.5
+		_nr_my_ssh "$1" || return 1
+		read -r _ _ a1 u1 <<<"$REPLY"
+		((a1 <= a)) || return 0
+		u=$u1
+	done
+	((u == 0)) || return 1
+	# nothing of this was sent there (the output goes to a file, there is no
+	# terminal): what was, since the reset?
+	[[ -z "$NR_ACK0" ]] || ((a <= NR_ACK0)) || return 0
+	return 2
+}
+# Does sshd say hello on PORT? A new connection, on the NIC's own address where
+# it listens there. (It cannot leave this machine: that part is _nr_ssh_alive.)
+_nr_ssh_hello() { # DEV PORT -> rc
+	local a
+	for a in $(run_to 5 ip -o -4 addr show dev "$1" scope global 2>/dev/null | awk '{ sub(/\/.*/, "", $4); print $4; exit }') 127.0.0.1 ::1; do
+		# shellcheck disable=SC2016  # expanded by the inner shell
+		! run_to 5 bash -c 'exec 3<>"/dev/tcp/$1/$2" && IFS= read -r -t 4 l <&3 && [[ "$l" == SSH-* ]]' _ "$a" "$2" 2>/dev/null || return 0
+	done
+	return 1
+}
+_nr_ssh_ports_up() { # DEV PORT... -> REPLY: those that answer
+	local d=$1 p out=""
+	shift
+	for p in "$@"; do ! _nr_ssh_hello "$d" "$p" || out+="${out:+ }$p"; done
+	REPLY=$out
+}
+NR_HELLO="" # SSH ports that answered before the change
+NR_IN1=""   # who was connected right after it
+NR_IN_NEW=0 # how many had come in the time before it
+NR_PPS=0 NR_FLAPS=0
+
+# _nr_decide DEV RX TX: may it stay? rc 1 = no, and says why
+_nr_decide() {
+	local dev=$1 i p r0 r1 t0 pps why="" alive=0 n=0 need=0 w_tun w_queue w_in
+	read -r w_tun w_queue w_in <<<"$QZOP_TEST_NR_WAIT"
+	# 1. the tunnels that carried packets do it again
+	_nr_time "$w_tun" || return 1
+	log_info "are the tunnels back that worked before? (up to $REPLY s)"
+	_nr_tunnels_ok "$(nr_path "$NR_F_STATE")" "$REPLY" || {
+		log_error "$REPLY"
+		return 1
+	}
+
+	# 2. no RX queue is dead, and about as much comes in as before
+	for ((i = 1; i <= w_queue; i++)); do
+		_nr_time 5 || return 1
+		nq_window 0 "$dev"
+		_nr_rx_packets "$dev"
+		r0=$REPLY t0=${EPOCHREALTIME/[.,]/}
+		for _ in 1 2 3 4 5; do sleep 1; done
+		_nr_rx_packets "$dev"
+		r1=$REPLY t0=$((${EPOCHREALTIME/[.,]/} - t0))
+		nq_window 1
+		pps=$(((r1 - r0) * 1000000 / (t0 > 0 ? t0 : 1)))
+		why=$(printf '%s\n' "${W_NQ[@]}" | nr_dead_queues)
+		if [[ -z "$why" ]] && ((NR_PPS >= 200 && pps * 4 < NR_PPS)); then
+			why="only $pps packets per second come in over $dev, $NR_PPS before the change"
+		fi
+		[[ -n "$why" ]] || break
+	done
+	[[ -z "$why" ]] || {
+		log_error "$why"
+		return 1
+	}
+
+	# 3. sshd takes new connections (three tries: it may drop some on purpose
+	# while somebody guesses passwords)
+	for p in $NR_HELLO; do
+		for ((i = 1; i <= 3; i++)); do
+			_nr_ssh_hello "$dev" "$p" && break
+			sleep 1
+		done
+		((i <= 3)) || {
+			log_error "sshd answered a new connection to port $p before the change and does not now"
+			return 1
+		}
+	done
+
+	# 4. somebody outside gets through
+	_nr_time 15 || return 1
+	_nr_ssh_alive "$dev" "$REPLY" || alive=$?
+	((alive != 1)) || {
+		log_error "the SSH connection this was started from does not answer any more, or is closed"
+		return 1
+	}
+	# others who get through say nothing about the operator
+	((alive == 0 || !NR_MINE)) || {
+		log_error "whether your SSH connection still answers cannot be told: nothing was sent over it. Run it on a terminal, without sending the output to a file"
+		return 1
+	}
+	((alive == 0 && NR_IN_NEW == 0)) || need=1
+	_nr_time "$w_in" || return 1
+	for ((i = REPLY; i > 0 && !_QZ_DETACHED; i--)); do
+		n=$(_nr_inbound "$dev" | nr_news "$NR_IN1")
+		((n == 0 && need)) || break
+		sleep 1
+	done
+	if ((n == 0 && need)); then
+		if ((NR_IN_NEW)); then
+			log_error "nobody has opened a connection from outside since the change; $NR_IN_NEW did in the seconds before it"
+		else
+			log_error "nothing proves that somebody outside still gets through: no answer over an SSH session that comes in on $dev, and nobody opened a new connection. Run it from such a session, or with --two-step"
+		fi
+		return 1
+	fi
+
+	# 5. and all the rest is still as it was a minute ago
+	_nr_time 10 || return 1
+	_nr_still "$@" || return 1
+	why="the tunnels carry packets, no RX queue is dead"
+	[[ -z "$NR_HELLO" ]] || why+=", sshd answers"
+	((alive)) || why+=", your SSH connection answers"
+	((n == 0)) || why+=", $n new connection(s) from outside since the change"
+	log_ok "$why"
+	return 0
+}
+# What _nr_check has seen, once more in one go: a driver can fail late
+_nr_still() { # DEV RX TX
+	local out n
+	r_line "/sys/class/net/$1/carrier" 0
+	[[ "$REPLY" == 1 && "$(bk_ring_now "$1")" == "$2 $3" ]] || {
+		log_error "$1 has lost its link or its rings: carrier $REPLY, rings $(bk_ring_now "$1")"
+		return 1
+	}
+	r_line "/sys/class/net/$1/carrier_changes" 0
+	((REPLY == NR_FLAPS)) || {
+		log_error "the link of $1 went down and up again after the change"
+		return 1
+	}
+	n=$(_nr_rxq "$1")
+	if ((${#W_NQ[@]} && n < NR_RXQ)); then
+		log_error "$1 runs ${n:-0} RX queue(s) now, $NR_RXQ before"
+		return 1
+	fi
+	out=$(_nr_klog "$1") || true
+	[[ -z "$out" ]] || {
+		log_error "the driver complains: ${out%%$'\n'*}"
+		return 1
+	}
+	out=$(_nr_net check) || {
+		log_error "${out//$'\n'/; }"
+		return 1
+	}
+	out=$(gd_ssh_ports)
+	gd_ssh_ok "$NR_SSH" "$out" || {
+		log_error "sshd listened on '$NR_SSH' before the change, '${out:-nothing}' now"
+		return 1
+	}
+}
+
+# While the rings are new and nothing is decided. If this command ends now, by a
+# signal, a lost SSH session or an error, that is a no.
+NR_OPEN=0
+_nr_on_exit() {
+	((NR_OPEN)) || return 0
+	NR_OPEN=0
+	trap '' INT TERM HUP
+	local s i
+	s=$(nr_path "$NR_F_STATE")
+	# the timer's own unit, first of all: it needs neither this shell nor a
+	# terminal to write to
+	run_to 10 systemctl start --no-block "$NR_UNIT.service" >/dev/null 2>&1 || true
+	log_warn "ended before a decision: putting the old rings back now" 2>/dev/null || true
+	for ((i = 0; i < 120; i++)); do
+		[[ -f "$s" ]] || break
+		sleep 0.5
+	done
+	if [[ -f "$s" ]]; then
+		log_error "still not right: the timer tries again" 2>/dev/null || true
+		return 0
+	fi
+	_nr_disarm || true
+	rm -f -- "$(nr_path "$NR_F_SCRIPT")"
+	log_ok "$NR_DEV is back to rings $(bk_ring_now "$NR_DEV")" 2>/dev/null || true
+}
+_nr_undo() { # the old rings, now
+	local rc=0
+	log_warn "putting the old rings back now"
+	_nr_run_script || rc=$?
+	if ((rc == 0 || rc == 2)); then
+		_nr_disarm || true
+		rm -f -- "$(nr_path "$NR_F_SCRIPT")"
+	else
+		log_error "still not right: the timer tries again. By hand: $NR_UNDO"
+	fi
+	NR_OPEN=0
+	_nr_queues_left "$NR_DEV" "$NR_RXQ"
+}
+
 # _nr_queues_left DEV WANTED: said once after the way back
 _nr_queues_left() {
 	local n
@@ -912,12 +1285,21 @@ nicring_apply() {
 		log_error "nic-ring: no plan"
 		return 1
 	}
-	local rx=${NR_NEW_RX:-$NR_RX} tx=${NR_NEW_TX:-$NR_TXN} out rc
+	local rx=${NR_NEW_RX:-$NR_RX} tx=${NR_NEW_TX:-$NR_TXN} out
 	NR_GW=$(run_to 5 ip -4 route show default dev "$NR_DEV" 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "via") { print $(i + 1); exit } }')
 	NR_GW_OK=0
 	_nr_gw_up "$NR_GW" "$NR_DEV" && NR_GW_OK=1
 	NR_SSH=$(gd_ssh_ports)
 	NR_TUN=$(_nr_tunnels)
+	if ((NR_AUTO)); then
+		NR_PPS=${W_RX_PPS[$NR_DEV]:-0} NR_MINE=0
+		! _nr_my_ssh "$NR_DEV" || NR_MINE=1
+		# shellcheck disable=SC2086  # a list of ports
+		_nr_ssh_ports_up "$NR_DEV" $NR_SSH
+		NR_HELLO=$REPLY
+		NR_IN_NEW=$(_nr_inbound "$NR_DEV" | nr_news "$NR_IN0")
+		log_info "before the change: $NR_PPS packets/s in, sshd answers on '${NR_HELLO:-no port}', $( ((NR_MINE)) && echo "this is an SSH session over $NR_DEV" || echo "this is no SSH session over $NR_DEV"), $NR_IN_NEW new connection(s) from outside in $((EPOCHSECONDS - NR_IN_AT)) s"
+	fi
 	nq_record now "$NR_DEV"
 	_nr_disarm || true
 	_nr_write_script "$NR_DEV" "$NR_RX" "$NR_TXN" || {
@@ -944,26 +1326,38 @@ nicring_apply() {
 		log_error "the timer that undoes the change did not start: nothing was changed (${out:-no message})"
 		return 1
 	fi
-	log_ok "$NR_UNIT.timer armed: rx $NR_RX, tx $NR_TXN come back in $NR_SECS s unless you confirm"
+	_nr_uptime
+	NR_DEADLINE=$((REPLY + NR_SECS))
+	log_ok "$NR_UNIT.timer armed: rx $NR_RX, tx $NR_TXN come back in $NR_SECS s unless $( ((NR_AUTO)) && echo "every check passes" || echo "you confirm")"
+	log_info "undo, any time: $NR_UNDO"
 	_nr_mark "$NR_DEV"
+	if ((NR_AUTO)); then
+		qz_on_exit _nr_on_exit
+		NR_OPEN=1
+	fi
 	out=$(run_to 60 ethtool -G "$NR_DEV" rx "$rx" tx "$tx" 2>&1) || log_warn "ethtool -G: ${out:-failed}"
 	# a new SSH session is one from after this moment
 	_nr_write_state "$NR_DEV" "$rx" "$tx" || true
+	# (new to it: who was not there right after the reset)
+	if ((NR_AUTO)); then
+		NR_IN1=$(_nr_inbound "$NR_DEV") NR_ACK0=""
+		if _nr_my_ssh "$NR_DEV"; then read -r _ _ NR_ACK0 _ <<<"$REPLY"; fi
+	fi
 	if ! _nr_check "$NR_DEV" "$rx" "$tx"; then
-		log_warn "putting the old rings back now"
-		rc=0
-		_nr_run_script || rc=$?
-		if ((rc == 0 || rc == 2)); then
-			_nr_disarm || true
-			rm -f -- "$(nr_path "$NR_F_SCRIPT")"
-		else
-			log_error "still not right: the timer tries again"
-		fi
-		_nr_queues_left "$NR_DEV" "$NR_RXQ"
+		_nr_undo
 		return 1
 	fi
+	r_line "/sys/class/net/$NR_DEV/carrier_changes" 0
+	NR_FLAPS=$REPLY
 	nq_record now "$NR_DEV"
 	log_ok "$NR_DEV: $(_nr_words "$rx" "$tx"); link, $NR_RXQ RX queue(s), addresses, routes$( ((NR_GW_OK)) && echo ", gateway") and sshd are fine"
+	((NR_AUTO)) || return 0
+	if ! _nr_decide "$NR_DEV" "$rx" "$tx" || ! _nr_time 5 || ! _nr_keep; then
+		_nr_undo
+		return 1
+	fi
+	NR_OPEN=0
+	log_info "the one thing no check from inside can show is a brand-new login from where you are: open one before you close this session. If it does not get in, run here: $NR_UNDO"
 	return 0
 }
 
@@ -1028,7 +1422,7 @@ _nr_compare() { # DEV AT
 	short) log_info "nic-ring: only $hb h are known from before the change: too little to judge it" ;;
 	clean) log_info "nic-ring: no loss is known from before the change: nothing to judge it by" ;;
 	halved) log_ok "nic-ring: the loss at least halved (worst queue: $b per million before, $a since)" ;;
-	*) log_warn "nic-ring: the loss did not halve (worst queue: $b per million before, $a since): the ring was not the bottleneck. Undo: qzop --nic-ring --revert" ;;
+	*) log_warn "nic-ring: the loss did not halve (worst queue: $b per million before, $a since): the ring was not the bottleneck. Undo: $NR_UNDO" ;;
 	esac
 }
 
@@ -1066,7 +1460,7 @@ nicring_verify() {
 		return 1
 	fi
 	if [[ "$f" == "$NR_F_STATE" ]]; then
-		log_warn "NOT KEPT YET: the old rings come back at $(nr_meta until <"$(nr_path "$f")"). Open a NEW SSH session and run: qzop --nic-ring --confirm"
+		log_warn "NOT KEPT YET: the old rings come back at $(nr_meta until <"$(nr_path "$f")"). Open a NEW SSH session and run: sudo qzop --nic-ring --confirm (undo now: $NR_UNDO)"
 	else
 		((${at:-0} == 0)) || _nr_compare "$dev" "$at"
 		log_ok "nic-ring: in effect and set at boot ($NR_F_RULE)"
@@ -1106,37 +1500,26 @@ _nr_session_ok() { # STATE_FILE
 	return 0
 }
 
-nicring_confirm() {
-	require_root "--nic-ring --confirm"
-	qz_enable_file_log
-	qz_lock_acquire
-	local s dev rx tx mac why rule drv q before before_tx et out until
+# _nr_keep: the change of the state file stays, also after a reboot.
+# rc 1 = it does not, and says why
+_nr_keep() {
+	local s rule dev rx tx q mac drv et before before_tx
 	s=$(nr_path "$NR_F_STATE")
 	rule=$(nr_path "$NR_F_RULE")
-	[[ -f "$s" ]] || die "nothing to confirm: no ring change is waiting (or the timer has undone it already)" 1
-	dev=$(nr_meta dev <"$s") rx=$(nr_meta rx <"$s") tx=$(nr_meta tx <"$s") q=$(nr_meta rxq <"$s") until=$(nr_meta until <"$s")
-
-	# --- while the timer still runs: is all as it was? -------------------------
-	why=$(_nr_session_ok "$s") || die "not kept: $why. The old rings come back at $until" 1
-	[[ -z "$why" ]] || log_warn "$why"
-	NR_SSH=$(nr_meta ssh <"$s")
-	NR_SSH=${NR_SSH//,/ }
-	out=$(gd_ssh_ports)
-	gd_ssh_ok "$NR_SSH" "$out" || die "not kept: sshd listened on '$NR_SSH' before the change, '${out:-nothing}' now. The old rings come back at $until" 1
-	out=$(_nr_net check) || die "not kept: ${out//$'\n'/; }. The old rings come back at $until" 1
-	out=$(_nr_rxq "$dev")
-	((out == 0 || out >= ${q:-0})) || die "not kept: $out RX queue(s), $q before the change. The old rings come back at $until" 1
-	log_info "checking the tunnels that worked before the change (up to 20 s)"
-	why=$(_nr_tunnels_ok "$s" 20) || die "not kept: ${why##*$'\n'}. The old rings come back at $until" 1
-
-	# --- keep it: the timer first, a rule for rings about to go back is wrong --
-	_nr_disarm || die "$NR_UNIT.timer could not be stopped: nothing was kept" 1
+	dev=$(nr_meta dev <"$s") rx=$(nr_meta rx <"$s") tx=$(nr_meta tx <"$s") q=$(nr_meta rxq <"$s")
+	# the timer first: a rule for rings about to go back is wrong
+	_nr_disarm || {
+		log_error "$NR_UNIT.timer could not be stopped"
+		return 1
+	}
 	if qz_svc_active "$NR_UNIT.service"; then
-		die "the timer fired a moment ago and is undoing the change: nothing was kept" 1
+		log_error "the timer fired a moment ago and is undoing the change"
+		return 1
 	fi
 	if [[ "$(bk_ring_now "$dev")" != "$rx $tx" ]]; then
 		rm -f -- "$s"
-		die "$dev no longer has rx $rx, tx $tx: nothing was kept" 1
+		log_error "$dev no longer has rx $rx, tx $tx"
+		return 1
 	fi
 	mac=$(read_first_line "/sys/class/net/$dev/address")
 	drv=$(_nr_driver "$dev")
@@ -1150,13 +1533,51 @@ nicring_confirm() {
 		! nr_boot_unit | qz_write_file "$(nr_path "$NR_F_BUNIT")" 0644 ||
 		! nr_rule "$dev" "$drv" "$mac" "$rx" "$tx" "$(nr_meta snapshot <"$s")" "$before_tx" "$before" "$et" "$(nr_meta at <"$s")" "${q:-0}" |
 		qz_write_file "$rule" 0644; then
-		log_error "could not write the files that keep it after a reboot: putting the old rings back"
-		_nr_run_script || true
-		die "nothing was kept" 1
+		log_error "could not write the files that keep it after a reboot"
+		return 2
 	fi
 	rm -f -- "$s" "$(nr_path "$NR_F_SCRIPT")"
 	_nr_reload
-	log_ok "$dev keeps RX ring $rx, TX ring $tx, also after a reboot ($NR_F_RULE). Undo: qzop --nic-ring --revert"
+	log_ok "$dev keeps RX ring $rx, TX ring $tx, also after a reboot ($NR_F_RULE)"
+	log_info "undo, any time: $NR_UNDO"
+	return 0
+}
+
+nicring_confirm() {
+	require_root "--nic-ring --confirm"
+	qz_enable_file_log
+	qz_lock_acquire
+	local s dev why rule q out until rc=0
+	s=$(nr_path "$NR_F_STATE")
+	rule=$(nr_path "$NR_F_RULE")
+	if [[ ! -f "$s" ]]; then
+		if [[ -f "$rule" && "$(bk_ring_now "$(nr_meta dev <"$rule")")" == "$(nr_meta rx <"$rule") $(nr_meta tx <"$rule")" ]]; then
+			log_ok "kept already: $(nr_meta dev <"$rule") has RX ring $(nr_meta rx <"$rule"), TX ring $(nr_meta tx <"$rule"), also after a reboot. Undo: $NR_UNDO"
+			return 0
+		fi
+		die "nothing to confirm: no ring change is waiting (or it is undone already). To change it and keep it in one go: sudo qzop --nic-ring --yes" 1
+	fi
+	dev=$(nr_meta dev <"$s") q=$(nr_meta rxq <"$s") until=$(nr_meta until <"$s")
+
+	# --- while the timer still runs: is all as it was? -------------------------
+	why=$(_nr_session_ok "$s") || die "not kept: $why. The old rings come back at $until" 1
+	[[ -z "$why" ]] || log_warn "$why"
+	NR_SSH=$(nr_meta ssh <"$s")
+	NR_SSH=${NR_SSH//,/ }
+	out=$(gd_ssh_ports)
+	gd_ssh_ok "$NR_SSH" "$out" || die "not kept: sshd listened on '$NR_SSH' before the change, '${out:-nothing}' now. The old rings come back at $until" 1
+	out=$(_nr_net check) || die "not kept: ${out//$'\n'/; }. The old rings come back at $until" 1
+	out=$(_nr_rxq "$dev")
+	((out == 0 || out >= ${q:-0})) || die "not kept: $out RX queue(s), $q before the change. The old rings come back at $until" 1
+	log_info "checking the tunnels that worked before the change (up to 20 s)"
+	_nr_tunnels_ok "$s" 20 || die "not kept: $REPLY. The old rings come back at $until" 1
+
+	_nr_keep || rc=$?
+	if ((rc == 2)); then
+		log_warn "putting the old rings back now"
+		_nr_run_script || true
+	fi
+	((rc == 0)) || die "nothing was kept" 1
 	log_info "in a day: qzop --nic-ring --verify compares the loss with the days before"
 }
 

@@ -108,7 +108,8 @@ jobs:
   # uninstall (drift); opt-in ReadOnlyPaths= (lock); opt-in dnsmasq boot unit
   # and /etc/hosts (bootfix). v1.2.0: flow_limit on a real sch_fq with two
   # tunnels (fq), size caps for system logs (logs), use-stale-cache (stale),
-  # the ring change that undoes itself (nicring). v2.0.0: the JSON documents
+  # the ring change that undoes itself (nicring; v2.3.1: that decides by
+  # itself, nicauto and nicdeny). v2.0.0: the JSON documents
   # and the guardian's status file against docs/schema (json). v2.3.0: what the
   # monitoring reads from it, on a Kharej exit with two tunnels (monitor)
   regression-systemd:
@@ -117,7 +118,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-26.04]
-        part: [dnsboot, xui, tunnels, outage, drift, lock, bootfix, fq, logs, stale, nicring, nicfail, json, monitor, converge, upgrade]
+        part: [dnsboot, xui, tunnels, outage, drift, lock, bootfix, fq, logs, stale, nicring, nicauto, nicdeny, nicfail, json, monitor, converge, upgrade]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
