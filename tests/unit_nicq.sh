@@ -530,6 +530,7 @@ cp -p "$QZOP_NQ_SAMPLES" "$T/nicq.before"
 says=$(
 	nq_sample() { echo "b 1798317716 704169 $1 $2 0:18289000:0,1:17306000:0,2:136328000:10858,3:18221000:0"; }
 	bk_ring_now() { echo "2048 512"; }
+	unset EPOCHSECONDS # while it is special, bash ignores what is assigned to it
 	EPOCHSECONDS=1798317716
 	QZOP_QUIET=0 _nr_compare ens160 1798292694 2>&1
 )
