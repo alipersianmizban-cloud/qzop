@@ -52,7 +52,7 @@
 #            also on half a CPU and with a hung dnsmasq, complete with 10,000
 #            connections on two CPUs that other processes keep busy, no token and no name
 #            of a failed login, never a torn file, nothing restarted
-#   monitor  schema 1.4 on a Kharej exit with two tunnels and an rtun unit: exit
+#   monitor  schema 1.5 on a Kharej exit with two tunnels and an rtun unit: exit
 #            reason, restart time and packets per tunnel, a journal that is only
 #            asked when one started, the next tick as systemd has it, since when
 #            a finding is there, config_hash, readers of group adm during ticks
@@ -1216,14 +1216,19 @@ t_nicring() {
 # 203.0.113.x are strangers and tunnel ends, 10.10.1.2 is inside a tunnel.
 SH_C=/etc/qzop/qzop-shield.nft SH_U=$U/qzop-shield.service
 sh_table() { nft list table inet qzop_shield >/dev/null 2>&1; }
-sh_none() { # nothing of it anywhere
-	! sh_table && [[ ! -e "$SH_C" && ! -e "$SH_U" && ! -e /etc/systemd/system/multi-user.target.wants/qzop-shield.service ]] && sh_idle
+sh_none() { # nothing of it anywhere; says what is left
+	! sh_table && [[ ! -e "$SH_C" && ! -e "$SH_U" && ! -e /etc/systemd/system/multi-user.target.wants/qzop-shield.service ]] && sh_idle && return 0
+	echo "left: $(sh_table && echo the table) $(compgen -G '/run/qzop-shield*' | paste -sd' ') $(compgen -G '/etc/*/qzop-shield*' | paste -sd' ') $(find /etc/systemd/system -name 'qzop-shield*' | paste -sd' ') timer $(prop qzop-shield-revert.timer ActiveState)" >&2
+	return 1
 }
 sh_idle() { inactive qzop-shield-revert.timer && ! compgen -G '/run/qzop-shield*' >/dev/null; }
-sh_others() { # every rule that is not of the shield, with its handles
-	nft -a list ruleset | awk '/^table inet qzop_shield / { skip = 1 } /^table / && !/^table inet qzop_shield / { skip = 0 } !skip'
+# Every rule that is not of the shield, with its handles. What a rule has counted
+# is left out: GitHub's machines have rules of Azure that count all the time.
+sh_others() {
+	nft -a list ruleset 2>/dev/null | awk '/^table inet qzop_shield / { skip = 1 } /^table / && !/^table inet qzop_shield / { skip = 0 } !skip' |
+		sed -E 's/counter packets [0-9]+ bytes [0-9]+/counter/g'
 }
-sh_same() { [[ "$(sh_others)" == "$SH_RULES" ]]; }
+sh_same() { diff <(echo "$SH_RULES") <(sh_others) >&2; }
 sh_open() { ip netns exec qztpeer python3 -I "$HERE/fixtures/conns.py" open "$1" 10.97.0.1 "${@:2}"; } # SRC PORT N RATE WAIT HOLD
 sh_hold() { # NAME SRC PORT N RATE WAIT: in the background until sh_end; the number goes to $T/n.NAME
 	sh_open "${@:2}" 600 >"$T/n.$1" &
@@ -1332,7 +1337,7 @@ t_shield() {
 
 	# (2) looking, and refusing to guess
 	"$QZ" --anti-flood --dev qztring --dry-run >"$T/out" 2>&1 || bad "dry-run: rc $?"
-	must "--dry-run: exempt ports (SSH 2005, Backhaul 3080, rtun 2087 and 1313)" grep -qE 'ports: 1313, 2005, 2087, 3080 \(SSH: 2005; tunnels: 3080 (2087 1313|1313 2087)\)' "$T/out"
+	must "--dry-run: exempt ports (SSH 2005 and the host's own, Backhaul 3080, rtun 2087 and 1313)" grep -qE 'ports: (22, )?1313, 2005, 2087, 3080 \(SSH: (22 )?2005; tunnels: 3080 (2087 1313|1313 2087)\)' "$T/out"
 	must "--dry-run: exempt tunnel ends, from the configs of Backhaul and rtun" grep -q 'other ends of the tunnels: 198.51.100.77,203.0.113.7$' "$T/out"
 	must "--dry-run: 10.0.0.0/8 is exempt, no token is shown" eval 'grep -q "10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8" "$T/out" && ! grep -q qzop-secret "$T/out"'
 	must "--dry-run: says how to close what is open" grep -qF "sudo ss -K dst 198.51.100.249; sudo ss -K dst '[::ffff:198.51.100.249]'" "$T/out"
@@ -1398,7 +1403,7 @@ t_shield() {
 	sleep 1
 	must "a new port of rtun is not exempt: a finding" [ "$(sh_json '[f["title"][-4:] for f in d["findings"] if f["code"] == "anti_flood_ports"]')" == "['2099']" ]
 	sh_yes || bad "new port: rc $?"
-	must "... and --yes adds it" grep -q 'ports=1313,2005,2087,2099,3080 ' "$SH_C"
+	must "... and --yes adds it" grep -qE 'ports=(22,)?1313,2005,2087,2099,3080 ' "$SH_C"
 	sed -i 's/ 2099//' "$U/rtunqa.service"
 	systemctl daemon-reload
 	systemctl restart rtunqa.service
@@ -1419,6 +1424,7 @@ t_shielddeny() {
 	local p sig first
 	sh_setup
 	sh_yes_bg() { # start it, wait until the table is loaded -> p
+		: >"$T/out" # (nothing of the last one, however late it starts)
 		"$QZ" --anti-flood --dev qztring --yes "$@" >"$T/out" 2>&1 &
 		p=$!
 		nr_says 'loaded: table' 40 || bad "not loaded"
@@ -1436,7 +1442,11 @@ t_shielddeny() {
 	kill -9 "$p"
 	wait "$p" 2>/dev/null || true
 	must "kill -9: the timer is still there, in less than 120 s" eval 'sh_table && systemctl is-active --quiet qzop-shield-revert.timer && [ "$(systemctl show -p Unit --value qzop-shield-revert.timer)" == qzop-shield-revert.service ]'
-	systemctl start qzop-shield-revert.service
+	systemctl start qzop-shield-revert.service # (does not wait for the script)
+	for _ in $(seq 50); do
+		! inactive qzop-shield-revert.service || break
+		sleep 0.2
+	done
 	systemctl stop qzop-shield-revert.timer
 	rm -f /run/qzop-shield-revert.sh
 	must "... and what it runs undoes it, without qzop" sh_none
@@ -2011,7 +2021,7 @@ t_converge() {
 	"$BIN" --converge --yes >"$T/out" 2>&1 || bad "record for the new commit: rc $?"
 	strict_noop "update to the commit that is installed" "$BIN" --update --from "$T/new.tar.gz"
 	"$BIN" --status --json >"$T/j" 2>"$T/err" || bad "status --json: rc $?"
-	must "JSON: commit and converge result" [ "$(jd "$T/j" '[d["schema_version"], d["qzop_commit"], d["converge"]["result"], d["converge"]["current"], d["converge"]["failed_steps"]]')" == "['1.4', '$(rgit rev-parse HEAD)', 'ok', True, []]" ]
+	must "JSON: commit and converge result" [ "$(jd "$T/j" '[d["schema_version"], d["qzop_commit"], d["converge"]["result"], d["converge"]["current"], d["converge"]["failed_steps"]]')" == "['1.5', '$(rgit rev-parse HEAD)', 'ok', True, []]" ]
 
 	# (3) other evidence than at the first run: what is saved stays
 	n=$(saved net.core.rmem_max)
