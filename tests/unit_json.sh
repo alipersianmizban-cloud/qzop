@@ -145,7 +145,7 @@ yes_ "with room to spare ($(stat -c %s "$T/doc"))" test "$(stat -c %s "$T/doc")"
 # ---------------------------------------------------------------------------
 sample() { # N ADD PLIMIT-LINE
 	cat <<S
-@softnet $1
+@softnet_stat $1
 $(printf '%08x 00000002 0000000%x 0 0 0 0 0 0 0 0 0 00000000' $((4096 + $2)) $((1 + $2)))
 $(printf '0000000f 00000000 00000000 0 0 0 0 0 0 0 0 0 00000002')
 @snmp $1
@@ -616,7 +616,10 @@ cpu0 500 0 250 4000 5 0 45 0 0 0
 cpu1 500 0 250 4000 5 0 45 0 0 0" "1
 cpu0 560 0 290 4080 10 0 55 5 0 0
 cpu1 540 0 270 4120 10 0 55 5 0 0" >"$T/percpu"
-read -r us sy _ _ _ _ id self <<<"$(mx_cpu_pct "$s0" "$s1" "7 3" "37 13")"
+cpu_pct() { # LINE0 LINE1 OWN0 OWN1 -> the window's CPU numbers
+	printf '@stat 0\n%s\n@stat 1\n%s\n' "$1" "$2" | mx_window_calc 2 "$3" "$4" | sed -n 's/^cpu //p'
+}
+read -r us sy _ _ _ _ id self <<<"$(cpu_pct "$s0" "$s1" "7 3" "37 13")"
 eq "cpu: idle has qzop's own use, user and system do not" "$us $sy $id $self" "17.5 12.5 60.0 10.0"
 {
 	tm_counters "" 2 <"$T/percpu"
@@ -624,8 +627,8 @@ eq "cpu: idle has qzop's own use, user and system do not" "$us $sy $id $self" "1
 } | js_render status >"$T/doc"
 yes_ "cpu: valid" valid status "$T/doc"
 eq "cpu: the document's per-CPU average + qzop_self_pct = idle_pct" "$(j "$T/doc" '[[c["live_delta"]["idle_pct"] for c in d["cpus"]], abs(sum(c["live_delta"]["idle_pct"] for c in d["cpus"]) / len(d["cpus"]) + d["live_delta"]["cpu"]["qzop_self_pct"] - d["live_delta"]["cpu"]["idle_pct"]) < 0.15]')" "[[40.0, 60.0], True]"
-eq "cpu: qzop's children are never more than was used" "$(mx_cpu_pct "$s0" "$s1" "0 0" "900 900")" "0.0 0.0 2.5 0.0 5.0 2.5 90.0 40.0"
-eq "cpu: no window" "$(mx_cpu_pct "$s0" "$s0" "0 0" "0 0")" "0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0"
+eq "cpu: qzop's children are never more than was used" "$(cpu_pct "$s0" "$s1" "0 0" "900 900")" "0.0 0.0 2.5 0.0 5.0 2.5 90.0 40.0"
+eq "cpu: no window" "$(cpu_pct "$s0" "$s0" "0 0" "0 0")" "0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0"
 
 # ---------------------------------------------------------------------------
 # Deadline, with a stubbed audit
@@ -641,7 +644,7 @@ run_doc() { # NAME KIND SETUP -> $T/doc, RC, MS
 	yes_ "$1: valid" valid "$2" "$T/doc"
 	eq "$1: nothing on stderr" "$(cat "$T/err")" ""
 }
-FAST='audit_collect() { _tm_window 0; sleep "$1"; _tm_window 1; for s in hardware role kernel nic dns xui backhaul disk score; do _tm_on_section $s; done; }'
+FAST='audit_collect() { mx_window_sample "$1"; for s in hardware role kernel nic dns xui backhaul disk score; do _tm_on_section $s; done; }'
 is_root() { return 0; }
 run_doc "complete" status "$FAST"
 eq "complete: rc 0" "$RC $(j "$T/doc" '[d["complete"], d["errors"], d["source"], round(d["window_s"])]')" "0 [True, [], 'live', 1]"
@@ -750,7 +753,7 @@ GD_TIMER=qzop-test-none.timer
 tm_guardian_begin
 audit_collect 1 >/dev/null 2>&1
 tm_guardian_measured
-eq "guardian: the hook is gone after the window" "$MX_WINDOW_HOOK$KZ_ABORT_SKIP" 0
+eq "guardian: the hook is gone after the window" "$MX_WINDOW_HOOK$MX_WINDOW_TC$KZ_ABORT_SKIP" 00
 tm_guardian_write
 yes_ "guardian: valid" valid status "$QZOP_STATUS_FILE"
 eq "guardian: source, complete" "$(j "$QZOP_STATUS_FILE" '[d["source"], d["complete"], d["errors"], d["refresh_interval_s"]]')" "['guardian', True, [], None]"

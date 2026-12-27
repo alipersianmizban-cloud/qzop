@@ -37,7 +37,6 @@ TM_BTMP_MAX=5000                # newest btmp records looked at
 
 TM_FD=1 TM_KIND=status TM_NET=1
 TM_SAVE=0 # 1 = the guardian: it may keep a measurement for its next tick
-declare -ga TM_SAMPLE=("" "")
 declare -ga TM_RECS=()
 
 # ===========================================================================
@@ -85,32 +84,8 @@ _tm_btime() { # -> TM_BTIME: Unix time of the boot
 }
 
 # ===========================================================================
-# The measurement window: raw counters where it opens and where it closes
+# The counters of the measurement window (lib/metrics.sh: mx_raw)
 # ===========================================================================
-TM_UP0=0 TM_ELAPSED="" # uptime at the first sample; seconds between the two
-tm_sample() { # 0|1
-	local -a l=()
-	local out="" s f
-	r_uptime
-	if (($1 == 0)); then
-		TM_UP0=$REPLY TM_ELAPSED=""
-	else
-		r_calc 2 "$REPLY" - "$TM_UP0"
-		fcmp "$REPLY" "<=" 0 || TM_ELAPSED=$REPLY
-	fi
-	for s in softnet:/proc/net/softnet_stat snmp:/proc/net/snmp netstat:/proc/net/netstat stat:/proc/stat dev:/proc/net/dev; do
-		f=${s#*:}
-		l=()
-		{ mapfile -t l <"$f"; } 2>/dev/null || true
-		printf -v f '%s\n' "${l[@]}"
-		out+="@${s%%:*} $1"$'\n'"$f"
-	done
-	f=$(_timed 3 tc -s qdisc show 2>/dev/null || true)
-	[[ "$f" != *'!cut'* ]] || _cut tc
-	out+="@tc $1"$'\n'"$f"$'\n'
-	TM_SAMPLE[$1]=$out
-}
-
 # tm_counters "IFACE ..." < both samples -> records. IFACE number i in the list
 # is interfaces[i].
 tm_counters() {
@@ -132,7 +107,7 @@ tm_counters() {
 	}
 	BEGIN { n = split(ifs, a, " "); for (i = 1; i <= n; i++) I[a[i]] = i - 1; ncpu = -1 }
 	/^@/ { sec = $1; s = $2 + 0; row = 0; last = ""; next }
-	sec == "@softnet" && NF >= 3 {
+	sec == "@softnet_stat" && NF >= 3 {
 		c = (NF >= 13) ? hex($13) : row; row++
 		P[s, c] = hex($1); D[s, c] = hex($2); Q[s, c] = hex($3)
 		Pt[s] += P[s, c]; Dt[s] += D[s, c]; Qt[s] += Q[s, c]
@@ -496,7 +471,7 @@ tm_sec_network() { # [M] interfaces and every counter of the window
 		fi
 	done
 	if [[ -n "${NQ_DEV:-}" ]]; then _tm_rx_queues; fi
-	v=$(tm_counters "${TM_IFS[*]}" "${TM_ELAPSED:-$W_ELAPSED}" <<<"${TM_SAMPLE[0]}${TM_SAMPLE[1]}")
+	v=$(tm_counters "${TM_IFS[*]}" "$W_ELAPSED" <<<"${MX_RAW[0]}@tc 0"$'\n'"${MX_TC[0]}"$'\n'"${MX_RAW[1]}@tc 1"$'\n'"${MX_TC[1]}")
 	# the root qdisc per interface is the first one listed for it
 	v+=$'\n'$(awk -F'\t' '$1 ~ /^interfaces\.[0-9]+\.queues\.0\.kind$/ { split($1, a, "."); print "interfaces." a[2] ".config.qdisc\t" $2 }' <<<"$v")
 	while IFS= read -r s; do [[ -z "$s" ]] || printf '%s\n' "$s" >&"$TM_FD"; done <<<"$v"
@@ -1257,7 +1232,6 @@ _tm_bg() { # NAME: a section next to the others
 }
 _tm_window() { # 0 = opens, found = the tunnels are known, 1 = closed
 	if [[ "$1" == 0 ]]; then
-		tm_sample 0
 		# none of these needs what the window measures, and the CPU time they
 		# use is taken out of its numbers (_mx_own_ticks)
 		_tm_bg dns
@@ -1267,9 +1241,8 @@ _tm_window() { # 0 = opens, found = the tunnels are known, 1 = closed
 	elif [[ "$1" == found ]]; then
 		[[ "$TM_KIND" != audit ]] || _tm_prefetch
 	else
-		tm_sample 1
 		printf '!at\t%s\n' "$EPOCHSECONDS" >&"$TM_FD"
-		tm_put live_delta.window_s "$TM_ELAPSED"
+		tm_put live_delta.window_s "$W_ELAPSED"
 	fi
 	return 0
 }
@@ -1318,7 +1291,7 @@ tm_collector() { # KIND WINDOW, in its own process group, records to TM_FD
 	tm_sec config
 	tm_sec guardian
 	if _tm_stale_needed; then TM_STALE=1 && tm_need dns_stale; fi
-	MX_WINDOW_HOOK=_tm_window AUDIT_ON_SECTION=_tm_on_section
+	MX_WINDOW_HOOK=_tm_window MX_WINDOW_TC=1 AUDIT_ON_SECTION=_tm_on_section
 	AUDIT_FULL=0 TM_NET=1
 	if [[ "$TM_KIND" == audit ]]; then
 		AUDIT_FULL=1
@@ -1499,18 +1472,16 @@ tm_main() { # KIND WINDOW
 # ===========================================================================
 # Before the tick's audit_collect: take the counters of its window, too
 tm_guardian_begin() {
-	TM_RECS=() TM_SAMPLE=("" "") TM_T0=$(_tm_ms) TM_AT=""
-	MX_WINDOW_HOOK=_tm_guardian_window KZ_ABORT_SKIP=1
+	TM_RECS=() TM_T0=$(_tm_ms) TM_AT=""
+	MX_WINDOW_HOOK=_tm_guardian_window MX_WINDOW_TC=1 KZ_ABORT_SKIP=1
 }
 TM_T0=0 TM_AT=""
 _tm_guardian_window() {
-	[[ "$1" != found ]] || return 0
-	tm_sample "$1"
-	(($1 == 0)) || TM_AT=$EPOCHSECONDS
+	[[ "$1" != 1 ]] || TM_AT=$EPOCHSECONDS
 }
 # Right after it: M, BH and W_* describe the system as the tick found it
 tm_guardian_measured() {
-	MX_WINDOW_HOOK=""
+	MX_WINDOW_HOOK="" MX_WINDOW_TC=0
 	mapfile -t TM_RECS < <(
 		_QZ_EXIT_HOOKS=()
 		trap - EXIT INT TERM HUP ERR
@@ -1523,7 +1494,7 @@ tm_guardian_measured() {
 		done
 		_tm_cuts
 		printf '!at\t%s\n' "$TM_AT"
-		tm_put live_delta.window_s "${TM_ELAPSED:-$W_ELAPSED}"
+		tm_put live_delta.window_s "$W_ELAPSED"
 	)
 	KZ_ABORT_SKIP=0
 	return 0

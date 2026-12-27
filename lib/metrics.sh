@@ -238,18 +238,6 @@ r_snmp() { # FILE PROTO FIELD -> REPLY
 	} 2>/dev/null || true
 }
 
-# Normalised /proc/net/dev: "iface rxB rxP rxErr rxDrop txB txP txErr txDrop"
-mx_netdev_snapshot() {
-	awk 'NR > 2 {
-		sub(/^[ \t]+/, "")
-		n = index($0, ":")
-		name = substr($0, 1, n - 1)
-		rest = substr($0, n + 1)
-		split(rest, f, " ")
-		print name, f[1], f[2], f[3], f[4], f[9], f[10], f[11], f[12]
-	}' /proc/net/dev 2>/dev/null || true
-}
-
 # /proc/net/softnet_stat summed over CPUs: "dropped time_squeeze".
 #   dropped      = packets lost because the per-CPU backlog (netdev_max_backlog) was full
 #   time_squeeze = NAPI ran out of budget (netdev_budget / budget_usecs) with work left
@@ -267,14 +255,6 @@ r_softnet() { # -> REPLY
 	REPLY="$drop $squeeze"
 }
 
-# Per-CPU NET_RX softirq counters (space-separated).
-mx_softirq_netrx() {
-	local k v
-	while read -r k v; do
-		[[ "$k" == NET_RX: ]] && printf '%s\n' "$v" && break
-	done 2>/dev/null </proc/softirqs || true
-}
-
 # ---------------------------------------------------------------------------
 # Measurement window
 # ---------------------------------------------------------------------------
@@ -282,7 +262,7 @@ mx_softirq_netrx() {
 # Populates the W_* globals below. Pids may be any process or kernel thread.
 declare -gA W_RX_BPS=() W_TX_BPS=() W_RX_PPS=() W_TX_PPS=() W_RX_DROP=() W_TX_DROP=() W_RX_ERR=() W_TX_ERR=()
 declare -gA W_PID_CPU=() W_PID_IO_BPS=()
-MX_WINDOW_HOOK="" # called with 0 / 1 where the window opens / closes
+MX_WINDOW_HOOK="" # called with 0 / 1 right after the window opened / closed
 MX_WINDOW_WORK="" # runs inside the window: its time is not added to the wait
 declare -gA MX_T0=() MX_IO0=() MX_UP0=() # pid -> CPU ticks, bytes, uptime where it was first read
 W_ELAPSED=0
@@ -315,131 +295,133 @@ _mx_own_ticks() {
 	read -r -a f <<<"${l##*) }"
 	REPLY="$((${f[11]:-0} + ${f[13]:-0})) $((${f[12]:-0} + ${f[14]:-0}))"
 }
-# mx_cpu_pct "CPU LINE" "CPU LINE" "OWN USER SYS TICKS" "OWN ..." (before, after)
-#   -> "user system iowait irq softirq steal idle self", % of all CPUs together
+# One reading of every counter the window compares, as text; nothing is parsed
+# before the window has closed. The commands come first and the files last: a
+# command hands its numbers over when it ends, the files are read with builtins
+# within a millisecond or two, and the clock is read right beside them. So one
+# length is true for all of them, however long a process takes to get a CPU
+# (until v2.3.0 the first files were read up to 0.3 s before the last ones).
+MX_FILES="stat softirqs net/softnet_stat net/snmp net/netstat net/dev"
+: "${QZOP_MX_PROC:=/proc}" # tests only
+MX_WINDOW_TC=0 # 1 = the queue counters (tc), too: lib/telemetry.sh
+declare -ga MX_RAW=("" "") MX_TC=("" "") MX_UP=(0 0) MX_OWN=("" "")
+mx_raw() { # 0 = opens, 1 = closes
+	local n=$1 f t all=""
+	local -a l=()
+	MX_TC[n]=""
+	if ((MX_WINDOW_TC)); then
+		MX_TC[n]=$(_timed 3 tc -s qdisc show 2>/dev/null || true)
+		[[ "${MX_TC[n]}" != *'!cut'* ]] || _cut tc
+	fi
+	! declare -F nq_read >/dev/null || nq_read "$n"
+	r_uptime
+	MX_UP[n]=$REPLY
+	for f in $MX_FILES; do
+		l=()
+		{ mapfile l <"$QZOP_MX_PROC/$f"; } 2>/dev/null || true
+		printf -v t '%s' "${l[@]}"
+		[[ "$f" != stat || -z "${NQ_DEV:-}" ]] || NQ_STAT[n]=$t
+		all+="@${f##*/} $n"$'\n'"$t"
+	done
+	MX_RAW[n]=$all
+	_mx_own_ticks
+	MX_OWN[n]=$REPLY
+}
+
+# mx_window_calc SECONDS "OWN USER SYS TICKS" "OWN ..." < both readings ->
+#   cpu USER SYSTEM IOWAIT IRQ SOFTIRQ STEAL IDLE SELF   % of all CPUs together
+#   if NAME RX_BPS RX_PPS RX_ERR RX_DROP TX_BPS TX_PPS TX_ERR TX_DROP
+#   tcp SEGS_OUT RETRANS RETRANS_PCT LISTEN_OVERFLOWS LISTEN_DROPS
+#   netrx SOFTIRQS BUSIEST_SHARE_PCT cpuN|-
+#   softnet DROPPED SQUEEZED                             summed over the CPUs
+# softnet: packets lost because the backlog of a CPU (netdev_max_backlog) was
+# full; how often NAPI ran out of budget with work left.
 # What qzop itself used in the window counts as idle: the numbers describe the
-# server, not the measurement. "self" is that part, so idle - self is what
+# server, not the measurement. SELF is that part, so IDLE - SELF is what
 # /proc/stat's own per-CPU lines show on average.
-mx_cpu_pct() {
-	awk -v a="$1" -v b="$2" -v o0="$3" -v o1="$4" 'BEGIN {
-		na = split(a, x, " "); split(b, y, " ")
-		split(o0, p, " "); split(o1, q, " ")
-		u = q[1] - p[1]; s = q[2] - p[2]
-		if (u > y[2] - x[2]) u = y[2] - x[2]
-		if (s > y[4] - x[4]) s = y[4] - x[4]
-		if (u > 0) { y[2] -= u; y[5] += u; own += u }
-		if (s > 0) { y[4] -= s; y[5] += s; own += s }
-		for (i = 2; i <= 9; i++) { d[i] = (y[i] - x[i]); if (d[i] < 0) d[i] = 0; t += d[i] }
+mx_window_calc() {
+	awk -v win="$1" -v o0="${2:-0 0}" -v o1="${3:-0 0}" '
+	function hex(s,   i, v) {
+		v = 0; s = tolower(s)
+		for (i = 1; i <= length(s); i++) v = v * 16 + index("0123456789abcdef", substr(s, i, 1)) - 1
+		return v
+	}
+	function d(k) { return V[1, k] - V[0, k] }
+	BEGIN { if (win + 0 <= 0) win = 1 }
+	/^@/ { sec = substr($1, 2); s = $2 + 0; last = ""; next }
+	sec == "stat" { if ($1 == "cpu") for (i = 2; i <= 9; i++) C[s, i] = $i; next }
+	sec == "softirqs" { if ($1 == "NET_RX:") for (i = 2; i <= NF; i++) { R[s, i] = $i; nr = NF }; next }
+	sec == "softnet_stat" { V[s, "drop"] += hex($2); V[s, "squeeze"] += hex($3); next }
+	sec == "snmp" || sec == "netstat" {
+		if ($1 != last) { last = $1; split("", H); for (i = 2; i <= NF; i++) H[i] = $i; next }
+		for (i = 2; i <= NF; i++) V[s, $1 H[i]] = $i
+		last = ""; next
+	}
+	sec == "dev" && (p = index($0, ":")) {
+		k = substr($0, 1, p - 1); sub(/^[ \t]+/, "", k)
+		split(substr($0, p + 1), f, " ")
+		if (s == 1 && (0, k) in N) name[++nn] = k
+		N[s, k] = 1
+		for (i = 1; i <= 12; i++) D[s, k, i] = f[i]
+	}
+	END {
+		split(o0, p0, " "); split(o1, p1, " ")
+		u = p1[1] - p0[1]; y = p1[2] - p0[2]
+		if (u > C[1, 2] - C[0, 2]) u = C[1, 2] - C[0, 2]
+		if (y > C[1, 4] - C[0, 4]) y = C[1, 4] - C[0, 4]
+		if (u > 0) { C[1, 2] -= u; C[1, 5] += u; own += u }
+		if (y > 0) { C[1, 4] -= y; C[1, 5] += y; own += y }
+		for (i = 2; i <= 9; i++) { c[i] = C[1, i] - C[0, i]; if (c[i] < 0) c[i] = 0; t += c[i] }
 		if (t <= 0) t = 1
-		printf "%.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f\n",
-			(d[2] + d[3]) * 100 / t, d[4] * 100 / t, d[6] * 100 / t,
-			d[7] * 100 / t, d[8] * 100 / t, d[9] * 100 / t, d[5] * 100 / t, own * 100 / t
+		printf "cpu %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f\n",
+			(c[2] + c[3]) * 100 / t, c[4] * 100 / t, c[6] * 100 / t,
+			c[7] * 100 / t, c[8] * 100 / t, c[9] * 100 / t, c[5] * 100 / t, own * 100 / t
+		for (i = 1; i <= nn; i++) {
+			k = name[i]
+			for (j = 1; j <= 12; j++) x[j] = D[1, k, j] - D[0, k, j]
+			printf "if %s %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f\n", k, x[1] / win, x[2] / win, x[3], x[4], x[9] / win, x[10] / win, x[11], x[12]
+		}
+		o = d("Tcp:OutSegs"); r = d("Tcp:RetransSegs")
+		printf "tcp %.0f %.0f %.1f %.0f %.0f\n", o, r, (o > 0 ? r * 100 / o : 0), d("TcpExt:ListenOverflows"), d("TcpExt:ListenDrops")
+		max = 0; m = -1; t = 0
+		for (i = 2; i <= nr; i++) { x[1] = R[1, i] - R[0, i]; if (x[1] < 0) x[1] = 0; t += x[1]; if (x[1] > max) { max = x[1]; m = i - 2 } }
+		printf "netrx %.0f %.1f %s\n", t, (t > 0 ? max * 100 / t : 0), (m >= 0 ? "cpu" m : "-")
+		printf "softnet %.0f %.0f\n", d("drop"), d("squeeze")
 	}'
 }
 
 mx_window_sample() {
 	local secs=${1:-2}
 	shift || true
-	local -a pids=("$@")
-	local pid up0 up1 cpu0 cpu1 net0 net1 sirq0 sirq1
-	local out0 ret0 out1 ret1 ovf0 ovf1 drp0 drp1
-	local own0 own1 left
+	local pid k name rb rp re rd tb tp te td left
 
-	# per RX queue of a vmxnet3 uplink (lib/nicq.sh); it has a clock of its own
-	! declare -F nq_window >/dev/null || nq_window 0
+	# per RX queue of a vmxnet3 uplink (lib/nicq.sh)
+	! declare -F nq_open >/dev/null || nq_open
 
-	# --- T0 ---------------------------------------------------------------
-	r_uptime
-	up0=$REPLY
-	r_line /proc/stat
-	cpu0=$REPLY
-	net0=$(mx_netdev_snapshot)
-	sirq0=$(mx_softirq_netrx)
-	local sn0 sn1
-	r_softnet
-	sn0=$REPLY
-	r_snmp /proc/net/snmp Tcp OutSegs
-	out0=$REPLY
-	r_snmp /proc/net/snmp Tcp RetransSegs
-	ret0=$REPLY
-	r_snmp /proc/net/netstat TcpExt ListenOverflows
-	ovf0=$REPLY
-	r_snmp /proc/net/netstat TcpExt ListenDrops
-	drp0=$REPLY
+	mx_raw 0
 	MX_T0=() MX_IO0=() MX_UP0=()
-	mx_window_add "${pids[@]}"
-	_mx_own_ticks
-	own0=$REPLY
-
+	mx_window_add "$@"
 	[[ -z "$MX_WINDOW_HOOK" ]] || "$MX_WINDOW_HOOK" 0
 	[[ -z "$MX_WINDOW_WORK" ]] || "$MX_WINDOW_WORK"
 	r_uptime
-	r_calc 2 "$REPLY" - "$up0"
+	r_calc 2 "$REPLY" - "${MX_UP[0]}"
 	r_calc 2 "$secs" - "$REPLY"
 	left=$REPLY
 	if fcmp "$left" ">" 0; then sleep "$left"; fi
-	[[ -z "$MX_WINDOW_HOOK" ]] || "$MX_WINDOW_HOOK" 1
-
-	# --- T1 ---------------------------------------------------------------
-	r_uptime
-	up1=$REPLY
-	r_line /proc/stat
-	cpu1=$REPLY
-	_mx_own_ticks
-	own1=$REPLY
-	net1=$(mx_netdev_snapshot)
-	sirq1=$(mx_softirq_netrx)
-	r_softnet
-	sn1=$REPLY
-	r_snmp /proc/net/snmp Tcp OutSegs
-	out1=$REPLY
-	r_snmp /proc/net/snmp Tcp RetransSegs
-	ret1=$REPLY
-	r_snmp /proc/net/netstat TcpExt ListenOverflows
-	ovf1=$REPLY
-	r_snmp /proc/net/netstat TcpExt ListenDrops
-	drp1=$REPLY
-
-	! declare -F nq_window >/dev/null || nq_window 1
-
-	r_calc 3 "$up1" - "$up0"
+	mx_raw 1
+	r_calc 2 "${MX_UP[1]}" - "${MX_UP[0]}"
 	W_ELAPSED=$REPLY
 	fcmp "$W_ELAPSED" ">" 0 || W_ELAPSED=$secs
-
-	# --- CPU breakdown ----------------------------------------------------
-	# /proc/stat: user nice system idle iowait irq softirq steal [guest..]
-	read -r W_CPU_US W_CPU_SY W_CPU_WA W_CPU_HI W_CPU_SI W_CPU_ST W_CPU_ID W_CPU_SELF <<<"$(mx_cpu_pct "$cpu0" "$cpu1" "$own0" "$own1")"
-
-	# --- Interfaces ---------------------------------------------------------
-	W_RX_BPS=() W_TX_BPS=() W_RX_PPS=() W_TX_PPS=() W_RX_DROP=() W_TX_DROP=() W_RX_ERR=() W_TX_ERR=()
-	local name rb rp re rd tb tp te td
-	local -A n0=()
-	while read -r name rb rp re rd tb tp te td; do
-		[[ -n "$name" ]] && n0[$name]="$rb $rp $re $rd $tb $tp $te $td"
-	done <<<"$net0"
-	while read -r name rb rp re rd tb tp te td; do
-		[[ -n "$name" && -n "${n0[$name]:-}" ]] || continue
-		local -a o
-		read -r -a o <<<"${n0[$name]}"
-		r_calc 0 "$((rb - o[0]))" / "$W_ELAPSED"
-		W_RX_BPS[$name]=$REPLY
-		r_calc 0 "$((rp - o[1]))" / "$W_ELAPSED"
-		W_RX_PPS[$name]=$REPLY
-		W_RX_ERR[$name]=$((re - o[2]))
-		W_RX_DROP[$name]=$((rd - o[3]))
-		r_calc 0 "$((tb - o[4]))" / "$W_ELAPSED"
-		W_TX_BPS[$name]=$REPLY
-		r_calc 0 "$((tp - o[5]))" / "$W_ELAPSED"
-		W_TX_PPS[$name]=$REPLY
-		W_TX_ERR[$name]=$((te - o[6]))
-		W_TX_DROP[$name]=$((td - o[7]))
-	done <<<"$net1"
+	[[ -z "$MX_WINDOW_HOOK" ]] || "$MX_WINDOW_HOOK" 1
 
 	# --- Processes ----------------------------------------------------------
+	# a clock for each: they are read one by one
 	W_PID_CPU=() W_PID_IO_BPS=()
 	local t1 i1 el
 	for pid in "${!MX_T0[@]}"; do
 		[[ -d "/proc/$pid" ]] || continue
+		r_uptime
+		el=$REPLY
 		r_ticks "$pid"
 		t1=$REPLY
 		r_io "$pid"
@@ -447,39 +429,28 @@ mx_window_sample() {
 		# percent of ONE core: ticks / CLK_TCK / elapsed * 100
 		t1=$((t1 - MX_T0[$pid]))
 		((t1 >= 0)) || t1=0
-		r_calc 3 "$up1" - "${MX_UP0[$pid]}"
+		r_calc 3 "$el" - "${MX_UP0[$pid]}"
 		el=$REPLY
-		fcmp "$el" ">" 0 || el=$W_ELAPSED
+		fcmp "$el" ">" 0 || el=$secs
 		r_calc 3 "$el" "*" "$QZ_CLK_TCK"
 		r_calc 1 "$((t1 * 100))" / "$REPLY"
 		W_PID_CPU[$pid]=$REPLY
 		r_calc 0 "$((i1 - ${MX_IO0[$pid]:-0}))" / "$el"
 		W_PID_IO_BPS[$pid]=$REPLY
 	done
-
-	# --- TCP ----------------------------------------------------------------
-	W_TCP_OUTSEGS=$((out1 - out0))
-	W_TCP_RETRANS=$((ret1 - ret0))
-	r_pct "$W_TCP_RETRANS" "$W_TCP_OUTSEGS"
-	W_TCP_RETRANS_PCT=$REPLY
-	W_LISTEN_OVF=$((ovf1 - ovf0))
-	W_LISTEN_DROPS=$((drp1 - drp0))
-
-	# --- NET_RX softirq distribution ----------------------------------------
-	local dist
-	dist=$(awk -v a="$sirq0" -v b="$sirq1" 'BEGIN {
-		n = split(a, x, " "); split(b, y, " ")
-		max = 0; maxi = -1; t = 0
-		for (i = 1; i <= n; i++) { d = y[i] - x[i]; if (d < 0) d = 0; t += d; if (d > max) { max = d; maxi = i - 1 } }
-		share = (t > 0) ? max * 100 / t : 0
-		printf "%d %.1f %s\n", t, share, (maxi >= 0 ? "cpu" maxi : "-")
-	}')
-	read -r W_NETRX_TOTAL W_NETRX_MAXSHARE W_NETRX_MAXCPU <<<"$dist"
-
-	# --- softnet backlog drops / budget squeezes ----------------------------
-	local d0 s0 d1 s1
-	read -r d0 s0 <<<"$sn0"
-	read -r d1 s1 <<<"$sn1"
-	W_SOFTNET_DROP=$((d1 - d0))
-	W_SOFTNET_SQUEEZE=$((s1 - s0))
+	# --- Everything else --------------------------------------------------------
+	W_RX_BPS=() W_TX_BPS=() W_RX_PPS=() W_TX_PPS=() W_RX_DROP=() W_TX_DROP=() W_RX_ERR=() W_TX_ERR=()
+	while read -r k name rb rp re rd tb tp te td; do
+		case "$k" in
+		cpu) W_CPU_US=$name W_CPU_SY=$rb W_CPU_WA=$rp W_CPU_HI=$re W_CPU_SI=$rd W_CPU_ST=$tb W_CPU_ID=$tp W_CPU_SELF=$te ;;
+		if)
+			W_RX_BPS[$name]=$rb W_RX_PPS[$name]=$rp W_RX_ERR[$name]=$re W_RX_DROP[$name]=$rd
+			W_TX_BPS[$name]=$tb W_TX_PPS[$name]=$tp W_TX_ERR[$name]=$te W_TX_DROP[$name]=$td
+			;;
+		tcp) W_TCP_OUTSEGS=$name W_TCP_RETRANS=$rb W_TCP_RETRANS_PCT=$rp W_LISTEN_OVF=$re W_LISTEN_DROPS=$rd ;;
+		netrx) W_NETRX_TOTAL=$name W_NETRX_MAXSHARE=$rb W_NETRX_MAXCPU=$rp ;;
+		softnet) W_SOFTNET_DROP=$name W_SOFTNET_SQUEEZE=$rb ;;
+		esac
+	done < <(mx_window_calc "$W_ELAPSED" "${MX_OWN[0]}" "${MX_OWN[1]}" <<<"${MX_RAW[0]}${MX_RAW[1]}")
+	! declare -F nq_result >/dev/null || nq_result "$W_ELAPSED"
 }

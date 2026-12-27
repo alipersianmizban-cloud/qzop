@@ -278,25 +278,28 @@ nq_device() {
 	[[ " $QZOP_RING_DRIVERS " == *" ${drv##*/} "* ]]
 }
 
-nq_window() { # 0 [DEV] | 1
-	if (($1 == 0)); then
-		W_NQ=() NQ_DEV="" NQ_VERDICT="" NQ_HOT="" NQ_SECS=0 NQ_LOST=0 NQ_AF=0 NQ_FULL=0
-		nq_device "${2:-}" || return 0
-		NQ_DEV=$REPLY
-	fi
+# nq_open [DEV], nq_read 0, nq_read 1, nq_result SECONDS: in this order. The
+# measurement window (lib/metrics.sh) reads its other counters right beside
+# nq_read, so that one length is true for all of them.
+nq_open() {
+	W_NQ=() NQ_DEV="" NQ_VERDICT="" NQ_HOT="" NQ_SECS=0 NQ_LOST=0 NQ_AF=0 NQ_FULL=0
+	NQ_ETH=("" "") NQ_STAT=("" "")
+	nq_device "${1:-}" || return 0
+	NQ_DEV=$REPLY
+}
+nq_read() { # 0|1; the caller sets NQ_STAT, too
 	[[ -n "$NQ_DEV" ]] || return 0
 	NQ_ETH[$1]=$(run_to 5 ethtool -S "$NQ_DEV" 2>/dev/null || true)
-	NQ_STAT[$1]=$(</proc/stat)
-	if (($1 == 0)); then
-		NQ_T0=${EPOCHREALTIME/[.,]/}
-		return 0
-	fi
-	local t=${EPOCHREALTIME/[.,]/} boot l v
-	t=$((t - NQ_T0))
-	((t > 0)) || t=1
-	printf -v NQ_WIN '%d.%06d' $((t / 1000000)) $((t % 1000000))
+}
+nq_result() { # SECONDS
+	[[ -n "$NQ_DEV" ]] || return 0
+	NQ_WIN=$1
+	local boot l
+	local -a irq=() old=()
 	r_line /proc/sys/kernel/random/boot_id -
 	boot=$REPLY
+	{ mapfile irq </proc/interrupts; } 2>/dev/null || true
+	{ mapfile old <"$QZOP_NQ_SAMPLES"; } 2>/dev/null || true
 	while IFS= read -r l; do
 		if [[ "$l" == sum\ * ]]; then
 			read -r _ NQ_VERDICT NQ_HOT NQ_SECS NQ_LOST NQ_AF NQ_FULL <<<"$l"
@@ -304,13 +307,29 @@ nq_window() { # 0 [DEV] | 1
 			W_NQ+=("$l")
 		fi
 	done < <({
-		for v in 0 1; do printf '@eth %s\n%s\n@stat %s\n%s\n' "$v" "${NQ_ETH[v]}" "$v" "${NQ_STAT[v]}"; done
+		for l in 0 1; do printf '@eth %s\n%s\n@stat %s\n%s\n' "$l" "${NQ_ETH[l]}" "$l" "${NQ_STAT[l]}"; done
 		printf '@irq\n'
-		cat /proc/interrupts 2>/dev/null || true
+		printf '%s' "${irq[@]}"
 		printf '@old\n'
-		cat -- "$QZOP_NQ_SAMPLES" 2>/dev/null || true
+		printf '%s' "${old[@]}"
 	} | nq_calc "$NQ_DEV" "$NQ_WIN" "$boot $EPOCHSECONDS")
 	return 0
+}
+# The same on its own, with a clock of its own
+nq_window() { # 0 [DEV] | 1
+	(($1)) || nq_open "${2:-}"
+	[[ -n "$NQ_DEV" ]] || return 0
+	nq_read "$1"
+	local t=${EPOCHREALTIME/[.,]/}
+	NQ_STAT[$1]=$(</proc/stat)
+	if (($1 == 0)); then
+		NQ_T0=$t
+		return 0
+	fi
+	t=$((t - NQ_T0))
+	((t > 0)) || t=1
+	printf -v t '%d.%06d' $((t / 1000000)) $((t % 1000000))
+	nq_result "$t"
 }
 
 # nq_sample DEV RX_RING -> BOOT EPOCH UPTIME IFACE RX_RING QUEUE:PACKETS:LOST,...
@@ -335,9 +354,12 @@ nq_sample() {
 # and after a ring change)
 nq_record() {
 	local dev l last ring e d r
+	local -a old=()
 	nq_device "${2:-}" || return 0
 	dev=$REPLY
-	last=$(tail -n 1 -- "$QZOP_NQ_SAMPLES" 2>/dev/null || true)
+	{ mapfile old <"$QZOP_NQ_SAMPLES"; } 2>/dev/null || true
+	last=""
+	((${#old[@]} == 0)) || last=${old[-1]}
 	ring=$(bk_ring_now "$dev")
 	ring=${ring%% *}
 	read -r _ e _ d r _ <<<"$last" || true
@@ -346,7 +368,8 @@ nq_record() {
 	[[ -n "$l" ]] || return 0
 	mkdir -p -- "${QZOP_NQ_SAMPLES%/*}" 2>/dev/null || return 0
 	{
-		tail -n "$((NQ_KEEP - 1))" -- "$QZOP_NQ_SAMPLES" 2>/dev/null || true
+		((${#old[@]} < NQ_KEEP)) || old=("${old[@]: -$((NQ_KEEP - 1))}")
+		printf '%s' "${old[@]}"
 		printf '%s\n' "$l"
 	} | qz_write_file "$QZOP_NQ_SAMPLES" 0644 || true
 	return 0

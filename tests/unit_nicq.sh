@@ -542,5 +542,92 @@ yes_ "verify: writes no sample" cmp -s "$QZOP_NQ_SAMPLES" "$T/nicq.before"
 echo "$net11_tsv" | head -n 1 >"$QZOP_NQ_SAMPLES"
 yes_ "verify: nothing to compare: says what it needs" grep -qF 'not known (it takes samples' <<<"$(_nr_compare lo 1798292694 2>&1)"
 
+# ---------------------------------------------------------------------------
+# One length for all counters of the window (v2.3.1)
+# ---------------------------------------------------------------------------
+# Counters that grow with the clock: 1000 a second are lost on each queue and
+# on the interface. On a busy relay a command waits for a CPU before it reads
+# anything, and what runs right after the window opened takes its time, too:
+# until v2.3.0 the reported length left out part of what the counters covered
+# (1.77 s reported, 2.0 s measured).
+W=$T/window
+mkdir -p "$W/bin" "$W/proc/net"
+cat >"$W/run.py" <<'PY'
+import os, sys, time
+d, end = sys.argv[1], time.monotonic() + 30
+def put(name, text):
+    with open(d + "/.new", "w") as f:
+        f.write(text)
+    os.replace(d + "/.new", d + "/" + name)
+while time.monotonic() < end and os.path.isdir(d):
+    t = time.clock_gettime(time.CLOCK_BOOTTIME)
+    n = int(t * 1000)
+    put("net/dev", "Inter-|\n face |\n    lo: %d %d 0 %d 0 0 0 0 %d %d 0 %d 0 0 0 0\n" % (n * 100, n * 4, n, n * 100, n * 4, n))
+    put("net/softnet_stat", "%08x %08x %08x\n" % (n * 4 % 2**32, n % 2**32, n % 2**32))
+    put("net/snmp", "Tcp: OutSegs RetransSegs\nTcp: %d %d\n" % (n * 10, n))
+    put("stat", "cpu %d 0 0 %d 0 0 0 0 0 0\ncpu0 %d 0 0 %d 0 0 0 0 0 0\n" % ((n // 10, n // 10) * 2))
+    time.sleep(0.003)
+PY
+cat >"$W/bin/ethtool" <<'SH'
+#!/bin/bash
+# waits for a CPU first: 0.1 s when the window opens, 0.5 s when it closes
+[[ "$1" == -S ]] || exit 0
+if [[ -e "$0.opened" ]]; then sleep 0.5; else sleep 0.1 && : >"$0.opened"; fi
+read -r u _ </proc/uptime
+n=$((10#${u/./} * 10))
+for q in 0 1; do
+	printf '     Rx Queue#: %s\n       ucast pkts rx: %s\n       pkts rx OOB: %s\n     rx buf alloc fail: %s\n' "$q" "$((n * 4))" "$n" "$n"
+done
+SH
+chmod +x "$W/bin/ethtool"
+: >"$W/proc/softirqs"
+: >"$W/proc/net/netstat"
+python3 -I "$W/run.py" "$W/proc" &
+runner=$!
+until [[ -e "$W/proc/stat" ]]; do sleep 0.05; done
+near() { # GOT WANT: within 3% (the clock and the files are read one by one)
+	awk -v g="$1" -v w="$2" 'BEGIN { d = g - w; if (d < 0) d = -d; exit !(w > 0 && d <= w * 0.03) }'
+}
+(
+	export PATH="$W/bin:$PATH"
+	late() { (($1)) || sleep 0.3; } # what the document's collector starts here
+	QZOP_MX_PROC=$W/proc DEFAULT_NIC=lo TUN_IFACES=() QZOP_NQ_SAMPLES=$W/none MX_WINDOW_HOOK=late
+	mx_window_sample 1
+	want=$(awk -v s="$W_ELAPSED" 'BEGIN { printf "%.0f", s * 1000 }')
+	printf 'want\t%s\nqueues\t%s\nwindow\t%s\n' "$want" "$NQ_WIN" "$W_ELAPSED"
+	printf 'rx_dropped\t%s\ntx_dropped\t%s\n' "${W_RX_DROP[lo]}" "${W_TX_DROP[lo]}"
+	printf 'rate\t%s\n' "${W_RX_PPS[lo]}"
+	printf 'softnet\t%s\nretransmits\t%s\n' "$W_SOFTNET_DROP" "$W_TCP_RETRANS"
+	{
+		_tm_ifaces
+		TM_FD=1
+		printf 'interfaces.0.name\tlo\n'
+		_tm_rx_queues
+		tm_put live_delta.window_s "$W_ELAPSED"
+	} | js_render status >"$W/doc"
+) >"$W/out"
+kill "$runner" 2>/dev/null || true
+wait "$runner" 2>/dev/null || true
+val() { sed -n "s/^$1\t//p" "$W/out"; }
+want=$(val want)
+eq "window: per queue it is the same length" "$(val queues)" "$(val window)"
+yes_ "window: slow commands are inside it ($want ms)" test "$want" -ge 1300
+for k in rx_dropped tx_dropped softnet retransmits; do
+	yes_ "window: $k is what was lost in it ($(val $k) of $want)" near "$(val $k)" "$want"
+done
+yes_ "window: a rate is a rate ($(val rate) of 4000)" near "$(val rate)" 4000
+nums=$(python3 -I - "$W/doc" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+i = d["interfaces"][0]
+q = [r["live_delta"] for r in i["rx_queues"]]
+print(d["live_delta"]["window_s"], i["live_delta"]["rx_no_descriptor"] / 2, *[r[k] for r in q for k in ("no_descriptor", "alloc_failed")])
+PY
+)
+read -r -a nums <<<"$nums"
+eq "window: the document says how long" "${nums[0]}" "$(awk -v s="$(val window)" 'BEGIN { print s + 0 }')"
+eq "window: two queues" "${#nums[@]}" 6
+for k in "${nums[@]:1}"; do yes_ "window: no_descriptor and alloc_failed of the document ($k of $want)" near "$k" "$want"; done
+
 printf '\nnicq unit tests: %d passed, %d failed\n' "$pass" "$fail"
 ((fail == 0))
