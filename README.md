@@ -8,7 +8,7 @@ qzop never applies static templates. Every finding and (from Phase 2 on) every
 change is derived from live measurements taken on the server itself. Every
 state-changing action is snapshotted first and can be rolled back.
 
-> **Status: v2.3.0 (`status.json` for monitoring: why a tunnel went down, since when a finding is there, when the next tick is due).** Deep read-only profiler with a
+> **Status: v2.3.1 (`--nic-ring --yes`: one command that keeps the change or undoes it; a cheaper guardian tick).** Deep read-only profiler with a
 > health score; snapshots and rollback; an adaptive kernel / socket / conntrack /
 > NIC+TUN tuner (`--tune-kernel`); a measured local DNS cache that xray uses
 > through the OS resolver (`--tune-dns`); a Backhaul tunnel optimizer
@@ -38,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/in
 Options go after `bash -s --`, for example to install a specific branch or tag:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash -s -- --ref v2.3.0
+curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash -s -- --ref v2.3.1
 ```
 
 That one command also **sets the server up**: after the files are in place it runs
@@ -61,7 +61,7 @@ Each release (`vX.Y.Z` tag) also publishes `qzop-vX.Y.Z.tar.gz`, `install.sh` an
 `SHA256SUMS` on the GitHub release page, for offline installs:
 
 ```bash
-sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v2.3.0.tar.gz
+sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v2.3.1.tar.gz
 ```
 
 ### Converge: the same setup everywhere
@@ -105,7 +105,7 @@ the reason) or `failed` (with the reason).
 One line for a fleet check:
 
 ```bash
-qzop --version    # qzop 2.3.0 (commit <40 hex digits>, ref main)
+qzop --version    # qzop 2.3.1 (commit <40 hex digits>, ref main)
 ```
 
 ### Updating
@@ -115,7 +115,7 @@ sudo qzop --update                 # same ref as installed (or QZOP_UPDATE_REF),
 sudo qzop --update --dry-run       # download and check it, show what it would change here; installs nothing
 sudo qzop --update --code-only     # only qzop itself (also --no-converge)
 sudo qzop --update --check         # is there a newer commit? (rc 10 = yes)
-sudo qzop --update --ref v2.3.0    # a specific branch / tag / commit
+sudo qzop --update --ref v2.3.1    # a specific branch / tag / commit
 sudo qzop --update --from qzop.tar.gz   # offline / air-gapped servers
 sudo qzop --update --revert        # swap back to the previous install (code only)
 ```
@@ -187,7 +187,7 @@ session (`journalctl -fu qzop-apply-<time>` to re-attach).
 | `sudo qzop --tune-kernel --verify` | Re-check that every persisted qzop setting is live and survives boot (rc 1 = drift) |
 | `sudo qzop --tune-kernel --no-fq-limit` | fq `flow_limit` back to the kernel's 100 |
 | `sudo qzop --tune-kernel --udp-rcvbuf` / `--rps-tun UNIT` / `--max-orphans` | Opt-ins, each refused without its evidence, sticky, ended by the `--no-` form (see "Packet path") |
-| `sudo qzop --nic-ring [--dry-run] [--rx N] [--tx]` | Opt-in, Iran relays only: a larger vmxnet3 RX ring, undone by a timer unless `--nic-ring --confirm` follows; `--verify` compares the loss, `--revert` undoes a kept one. Also `--tune-kernel --nic-ring` / `--no-nic-ring` |
+| `sudo qzop --nic-ring [--dry-run] [--yes] [--rx N] [--tx] [--two-step]` | Opt-in, Iran relays only: a larger vmxnet3 RX ring. `--yes` changes it, checks everything for up to two minutes and keeps it, or undoes it at once; `--two-step` leaves that to `--nic-ring --confirm`. `--verify` compares the loss, `--revert` undoes a kept one. Also `--tune-kernel --nic-ring` / `--no-nic-ring` |
 | `sudo qzop --tune-dns --dry-run` | Phase 3: resolver benchmark + poisoning probe + the exact plan; changes nothing |
 | `sudo qzop --tune-dns` | dnsmasq cache + resolv.conf (+ the resolved stub), closed-loop verify, auto-rollback. x-ui.db is left alone (xray's `AsIs` freedom resolves through the OS, i.e. the cache); a dns block / `UseIP` that qzop v1.0.1/v1.0.2 wrote is released once |
 | `sudo qzop --tune-dns --force-xui-dns` | Opt-in, sticky: also write `127.0.0.1:53` into x-ui.db `xrayTemplateConfig.dns` (`--no-xui` ends it) |
@@ -330,7 +330,7 @@ packet has left the ring. qzop reports that case and does not set it for a NIC.
 
 **When it does nothing.** Any NIC but vmxnet3; any server but an Iran relay
 (`--role iran` if the detection is wrong); no loss in the last 10 hours (the
-total since boot is history, not evidence); a change nobody confirmed yet; not
+total since boot is history, not evidence); a `--two-step` change nobody confirmed yet; not
 enough RAM (it takes at most 10% of what is available and leaves 256 MiB) or not
 enough unbroken memory (`/proc/buddyinfo`). The RX ring doubles. With 2 GiB of
 RAM or less it stops at 2048 by itself; `--rx 4096` then needs a full day at a confirmed 2048 that
@@ -343,14 +343,14 @@ still loses packets. The TX ring changes only with `--tx` and rising `ring full`
 | 2048 | 20 MiB | 30 MiB | 40 MiB |
 | 4096 | 40 MiB | 60 MiB | 80 MiB |
 
-**The change.** The driver resets the NIC, so every tunnel on the server feels
-it: choose a quiet hour. No service is restarted.
+**The change.** The driver resets the NIC for a second or two, so every tunnel on
+the server feels it: choose a quiet hour. No service is restarted.
 
 ```bash
 sudo qzop --nic-ring --dry-run   # evidence and decision, changes nothing
-sudo qzop --nic-ring
-sudo qzop --nic-ring --confirm   # from a NEW SSH session, within 5 minutes
+sudo qzop --nic-ring --yes       # changes it, checks, keeps it or undoes it
 sudo qzop --nic-ring --verify    # a day later: the loss before and after
+sudo qzop --nic-ring --revert    # the old rings, any time
 ```
 
 1. A systemd timer that restores everything starts before the change. It needs
@@ -360,10 +360,21 @@ sudo qzop --nic-ring --verify    # a day later: the loss before and after
    link, the rings, the number of queues, the driver's kernel messages,
    addresses, routes in all tables, `ip rule`, the gateway and sshd's ports. Lost
    addresses and routes are put back; anything else restores the old rings at once.
-3. `--confirm` accepts only an SSH connection made after the change (not a shared
-   one, not tmux), and only if every tunnel that worked before, by its exact unit
-   and TUN, passes packets now. Otherwise the timer restores the old rings after
-   300 s (`--revert-after`).
+3. Then it decides by itself. It keeps the change only if all of this holds
+   within two minutes:
+   - every tunnel that worked before, by its exact unit and TUN, passes packets again
+   - no RX queue is deaf (receives nothing while the NIC counts lost packets) or
+     without memory, and at least a quarter of the packets of before come in
+   - sshd greets a new connection on every port where it did before
+   - somebody **outside** gets through the NIC: the SSH connection you run it from
+     acknowledges what was sent after the reset, and other machines open new
+     connections, if they did in the seconds before the change
+   - at the end link, rings, queues, driver log, addresses, routes and sshd's ports
+     are still right
+
+   Only then is the timer stopped. Anything else restores the old rings at once,
+   also a lost SSH session, Ctrl-C or `kill`. If qzop hangs or is killed with
+   `kill -9`, the timer does it after 300 s (`--revert-after`).
 4. A kept size is set by udev before the NIC comes up
    (`/etc/udev/rules.d/99-qzop-nicring.rules`). `qzop-nicring-boot.service` then
    watches the NIC: if it is not up after a minute, the old size returns and the rule is
@@ -372,6 +383,23 @@ sudo qzop --nic-ring --verify    # a day later: the loss before and after
    the way back frees and compacts memory and, after three attempts, asks for
    smaller rings (down to 128) until the link is up: a small ring loses packets, no
    link loses the server. qzop says so; the old size returns with a reboot.
+
+**What `--yes` cannot prove.** Its checks run on the server. They show that packets
+go out and come in over the new rings, for you and for others, but not that a
+**brand-new login from where you are** gets through at that moment. A ring size
+changes no firewall rule, address, key or sshd setting, so what is left is a
+coincidence: something else on the way or in sshd breaks in the same two minutes.
+So open a second session before you close the one you used; if it does not get in,
+run `--revert` in the first. Somebody who wants the login itself as the condition uses
+two steps:
+
+```bash
+sudo qzop --nic-ring --yes --two-step
+sudo qzop --nic-ring --confirm   # from a NEW SSH session, within 5 minutes
+```
+
+`--confirm` accepts only an SSH connection made after the change (not a shared one,
+not tmux) and working tunnels. Without it the timer restores the old rings.
 
 `--verify` shows every queue that lost packets before or since, the one that
 loses most now first, and compares the worst queue before with the worst one now:
@@ -599,7 +627,11 @@ Guards against flapping and runaway automation:
 - **Audit trail**: one JSON line per detection, action, verification, rollback
   and freeze in `/var/log/qzop/guardian.jsonl` (rotated by `/etc/logrotate.d/qzop`,
   which `qzop-logrotate.timer` runs hourly with its own state file).
-  Human-readable module output goes to `/var/log/qzop/guardian.log`.
+  Human-readable module output goes to `/var/log/qzop/guardian.log`, with one line
+  per tick that says where its time went: `sudo grep 'tick timing'
+  /var/log/qzop/guardian.log | tail`. `measure` is 2 s by design. A total far above
+  the CPU time means that the host kept qzop waiting (Nice 10, a busy vCPU, a slow
+  disk), not that it worked.
 
 State (`/var/lib/qzop/guardian/state.tsv`) is deliberately not part of
 snapshots: a rollback must not reset a circuit breaker. Tunables
@@ -855,11 +887,11 @@ sudo tests/smoke.sh        # test VM / CI only: really applies and rolls back Ph
 ### Releasing
 
 ```bash
-git tag -a v2.3.0 -m "qzop v2.3.0" && git push origin v2.3.0
+git tag -a v2.3.1 -m "qzop v2.3.1" && git push origin v2.3.1
 ```
 
 The `release` workflow re-runs ShellCheck and the unit tests, checks that the
-tag equals `QZOP_VERSION`, and publishes `qzop-v2.3.0.tar.gz`, `install.sh` and
+tag equals `QZOP_VERSION`, and publishes `qzop-v2.3.1.tar.gz`, `install.sh` and
 `SHA256SUMS` on the GitHub release. A release created in the browser (which creates
 the tag as well) keeps its text and gets the same files a few minutes later.
 
