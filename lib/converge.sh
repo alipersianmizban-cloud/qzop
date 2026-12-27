@@ -21,7 +21,7 @@
 # Never, whatever the host looks like: restart or stop a Backhaul or rtun
 # unit, change an MTU, write x-ui.db, touch sshd or its ports, or switch on an
 # opt-in (--fast-boot, --lock-sysctl, --udp-rcvbuf, --rps-tun, --max-orphans,
-# --nic-ring, --force-xui-dns). An opt-in somebody chose stays as it is.
+# --nic-ring, --anti-flood, --force-xui-dns). An opt-in somebody chose stays as it is.
 #
 # Per host opt-out: QZOP_CONVERGE_SKIP=dns,disk in /etc/qzop/qzop.conf.
 # Exit codes: 0 converged, 4 a step failed and was undone, 1 one could not be

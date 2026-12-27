@@ -282,6 +282,22 @@ remove_nicring() {
 	ok "NIC ring size: the driver's default comes back with the next reboot (no NIC reset now)"
 }
 
+# The limits of qzop --anti-flood: a firewall rule must not outlive the command
+# that shows and removes it. Only qzop's own table goes, no connection ends.
+remove_shield() {
+	local u=qzop-shield.service f t="inet qzop_shield" n=0
+	if have systemctl; then
+		systemctl stop qzop-shield-revert.timer >/dev/null 2>&1 || true
+		systemctl disable --now "$u" >/dev/null 2>&1 || true
+	fi
+	if have nft && nft list table "$t" >/dev/null 2>&1; then
+		nft delete table "$t" || warn "table $t is still there: nft delete table $t"
+		n=1
+	fi
+	for f in /etc/qzop/qzop-shield.nft "/etc/systemd/system/$u" /run/qzop-shield{.nft,-before.nft,-revert.sh,.state}; do rm -f -- "$f"; done
+	((!n)) || ok "limits per address (qzop --anti-flood) removed"
+}
+
 uninstall() {
 	local purge=$1
 	if ((purge)); then
@@ -308,6 +324,7 @@ uninstall() {
 	rm -f -- /run/qzop/status.json /run/qzop/dns-stale.tsv /run/qzop/dns-intercept /var/lib/qzop/converge.env
 	remove_hooks
 	remove_nicring
+	remove_shield
 	if have systemctl && [[ -d /run/systemd/system ]]; then systemctl daemon-reload >/dev/null 2>&1 || true; fi
 	[[ -L "$QZOP_BIN" ]] && rm -f -- "$QZOP_BIN"
 	[[ -d "$QZOP_PREFIX" ]] && rm -rf -- "$QZOP_PREFIX"

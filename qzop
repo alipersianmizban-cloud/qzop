@@ -137,6 +137,10 @@ ${C_BOLD}USAGE${C_RESET}
                                 double its RX ring, check everything, keep it or undo it at once
                                 (--two-step: a timer undoes it unless --confirm follows).
                                 Resets the NIC for a moment: never run automatically
+  qzop --anti-flood [--dry-run | --yes | --observe | --verify | --revert] [--max-conn N] ...
+                                limit what one outside address may open; tunnels, their other
+                                ends, SSH and private networks never. --observe only counts.
+                                Never run automatically
   qzop --doctor                 check dependencies and environment
   qzop --version | --help
 
@@ -163,7 +167,8 @@ ${C_BOLD}SAFETY${C_RESET}
   only by --tune-tunnels (or the guardian, rate-limited, for a stalled/crashed
   unit), one at a time and health-gated; x-ui only when its DNS template really
   changed. Idle tunnels are disabled only with --clean-idle-tunnels or your "y".
-  sshd and firewall rules are never touched; every guardian action is followed by
+  sshd and firewall rules are never touched (--anti-flood and the MSS clamp have
+  nftables tables of their own); every guardian action is followed by
   an SSH dead-man check that rolls the action back if sshd stopped listening.
 EOF
 }
@@ -333,6 +338,7 @@ main() {
 	--rollback) rollback_main "${rest[@]}" ;;
 	--nic-ring) nicring_main "${rest[@]}" ;;
 	--no-nic-ring) nicring_main --revert ;;
+	--anti-flood) antiflood_main "${rest[@]}" ;;
 	--doctor) doctor ;;
 	--update | --self-update) update_main "${rest[@]}" ;;
 	--version | -V) qz_version_line ;;

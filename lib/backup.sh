@@ -77,6 +77,7 @@ QZOP_BACKUP_DEFAULT_PATHS=(
 	/etc/modprobe.d
 	/etc/qzop/qzop-nicring-boot.sh
 	/etc/systemd/system/qzop-nicring-boot.service
+	/etc/systemd/system/qzop-shield.service
 )
 
 # sysctl runtime capture: prefixes kept / keys never restored.
@@ -141,6 +142,7 @@ bk_collect_roots() {
 	for p in "${QZOP_BACKUP_DEFAULT_PATHS[@]}"; do
 		printf 'auto\t%s\t-\n' "$p"
 	done
+	printf 'auto\t%s\t%s\n' "$FL_RULES" "$FL_UNIT"
 	# 3x-ui. bin/config.json is left out on purpose: x-ui regenerates it from
 	# x-ui.db at every start, so restoring a copy would only restart x-ui (and
 	# drop every user) for a file it overwrites anyway.
@@ -1293,7 +1295,7 @@ _rb_print_plan() {
 	if ((changes == 0)); then
 		printf '  %sNothing to do: current state already matches the snapshot.%s\n' "$C_GREEN" "$C_RESET"
 	fi
-	printf '  %sNever touched: sshd, firewall rules, network interfaces, packages.%s\n' "$C_DIM" "$C_RESET"
+	printf '  %sNever touched: sshd, firewall rules of others, network interfaces, packages.%s\n' "$C_DIM" "$C_RESET"
 	return 0
 }
 
@@ -1350,12 +1352,29 @@ _rb_relink() {
 
 _rb_svc_active() { has_systemd && run_to 10 systemctl is-active --quiet "$1" 2>/dev/null; }
 
-# Restart a running unit so that it reads its restored file. qzop's MSS table
-# is replaced in one nft transaction instead: a restart would delete the clamp
-# of every tunnel on the host for a moment.
+# The table of --anti-flood, before its files go. Nothing else of nftables.
+_rb_shield_off() {
+	if has_systemd; then
+		run_to 30 systemctl stop qzop-shield-revert.timer >/dev/null 2>&1 || true
+		run_to 30 systemctl disable --quiet "$FL_UNIT" >/dev/null 2>&1 || true
+		run_to 30 systemctl stop "$FL_UNIT" >/dev/null 2>&1 || true
+	fi
+	if have nft && run_to 5 nft list table "$FL_TABLE" >/dev/null 2>&1; then
+		run_to 10 nft delete table "$FL_TABLE" || return 1
+	fi
+	log_ok "nftables table $FL_TABLE removed, other rules untouched"
+}
+
+# Restart a running unit so that it reads its restored file. qzop's nftables
+# tables are replaced in one transaction instead: a restart would delete the
+# clamp of every tunnel on the host, or the limits, for a moment.
 _rb_restart_live() { # UNIT
 	if [[ "$1" == qzop-mss.service && -f /etc/qzop/qzop-mss.nft ]]; then
 		run_to 30 nft -f /etc/qzop/qzop-mss.nft
+		return
+	fi
+	if [[ "$1" == "$FL_UNIT" && -f "$FL_RULES" ]]; then
+		run_to 30 nft -f "$FL_RULES"
 		return
 	fi
 	run_to "$QZOP_SVC_WAIT" systemctl try-restart "$1"
@@ -1378,9 +1397,10 @@ _rb_strip_hosts() { # SNAP
 # know (so they are not among the snapshot's paths) are qzop's and go as well.
 _rb_drop_newer() { # SNAP
 	local u d=/etc/systemd/system
-	for u in "$RA_TEMPLATE" qzop-dnsmasq-boot.service qzop-nicring-boot.service; do
+	for u in "$RA_TEMPLATE" qzop-dnsmasq-boot.service qzop-nicring-boot.service "$FL_UNIT"; do
 		[[ -f "$d/$u" ]] || continue
 		awk -F'\t' -v p="$d/$u" '$2 == p { f = 1 } END { exit !f }' "$QZOP_BACKUP_ROOT/$1/roots.tsv" 2>/dev/null && continue
+		[[ "$u" != "$FL_UNIT" ]] || _rb_shield_off || true
 		if [[ "$u" != *@* ]] && has_systemd; then run_to 30 systemctl disable --quiet "$u" 2>/dev/null || true; fi
 		rm -f -- "$d/$u"
 		RB_DAEMON_RELOAD=1
@@ -1388,7 +1408,7 @@ _rb_drop_newer() { # SNAP
 	done
 	# /etc/qzop is not a default backup path: what a later qzop put there
 	local f i m q
-	for f in "$RA_F_RPSTUN" /etc/qzop/99-qzop-syslog.logrotate /etc/qzop/qzop-nicring-boot.sh /etc/qzop/qzop-nicring-failed.rules; do
+	for f in "$RA_F_RPSTUN" /etc/qzop/99-qzop-syslog.logrotate /etc/qzop/qzop-nicring-boot.sh /etc/qzop/qzop-nicring-failed.rules "$FL_RULES"; do
 		[[ -f "$f" ]] || continue
 		awk -F'\t' -v p="$f" '$2 == p { f = 1 } END { exit !f }' "$QZOP_BACKUP_ROOT/$1/roots.tsv" 2>/dev/null && continue
 		if [[ "$f" == "$RA_F_RPSTUN" ]]; then
@@ -1504,6 +1524,11 @@ rollback_main() {
 		_rb_restore_units pre || perr=$?
 		errors=$((errors + perr))
 	fi
+
+	for ((i = 0; i < ${#RB_ACT[@]}; i++)); do
+		[[ "${RB_PATH[i]}" == "$FL_RULES" && "${RB_ACT[i]}" == remove ]] || continue
+		_rb_shield_off || errors=$((errors + 1))
+	done
 
 	# the sysctl file and the live keys change together from here on: a tunnel
 	# that restarts now must not have its hook write the old file's values back
