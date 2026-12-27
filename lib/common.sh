@@ -163,15 +163,19 @@ qz_load_config() {
 # ---------------------------------------------------------------------------
 qz_write_file() {
 	local path=$1 mode=${2:-0644} dir tmp
-	dir=$(dirname -- "$path")
-	mkdir -p -- "$dir"
+	[[ "$path" == */* ]] || path=./$path
+	dir=${path%/*}
+	dir=${dir:-/}
+	[[ -d "$dir" ]] || mkdir -p -- "$dir"
 	tmp=$(mktemp "$dir/.qzop-tmp.XXXXXX") || return 1
-	if ! cat >"$tmp"; then
+	# conv=fsync: this file, not the whole file system ("sync -f" waits until
+	# everything other programs wrote is on the disk, too: the guardian writes
+	# four small files per tick beside the logs of a busy relay)
+	if ! dd of="$tmp" bs=64k conv=fsync status=none; then
 		rm -f -- "$tmp"
 		return 1
 	fi
 	chmod "$mode" -- "$tmp"
-	sync -f "$tmp" 2>/dev/null || true
 	mv -fT -- "$tmp" "$path"
 }
 
@@ -428,6 +432,18 @@ r_round() {
 r_line() { # FILE [DEFAULT]: the first line
 	REPLY=""
 	{ IFS= read -r REPLY <"$1"; } 2>/dev/null || [[ -n "$REPLY" ]] || REPLY=${2-}
+}
+r_meta() { # FILE NAME: what stands behind the first "# qzop-NAME:" in FILE, "" = nothing
+	local l
+	REPLY=""
+	{
+		while IFS= read -r l || [[ -n "$l" ]]; do
+			[[ "$l" == "# qzop-$2:"* ]] || continue
+			l=${l#*:}
+			REPLY=${l#"${l%%[! ]*}"}
+			break
+		done <"$1"
+	} 2>/dev/null || true
 }
 r_sysctl() { # KEY [DEFAULT]
 	r_line "/proc/sys/${1//.//}" "${2-}"

@@ -189,11 +189,14 @@ kz_cpu_mask() {
 
 # kz_mask_norm MASK -> canonical form for comparisons ("00000000,0000000f" -> "f")
 kz_mask_norm() {
-	local m=${1:-}
-	m=${m,,}
-	m=${m//,/}
-	while [[ "$m" == 0* ]]; do m=${m#0}; done
-	echo "${m:-0}"
+	r_kz_mask "${1:-}"
+	echo "$REPLY"
+}
+r_kz_mask() { # the same -> REPLY
+	REPLY=${1,,}
+	REPLY=${REPLY//,/}
+	REPLY=${REPLY#"${REPLY%%[!0]*}"}
+	REPLY=${REPLY:-0}
 }
 
 # kz_rps_decision CPUS RXQ NETRX_SHARE NETRX_TOTAL KSOFTIRQD_PCT FORCE(-1|0|1)
@@ -238,11 +241,14 @@ kz_txq_target() {
 }
 
 kz_norm() {
-	# no fork: the guardian's verify needs this hundreds of times per tick
-	local v=${1//$'\t'/ }
-	while [[ "$v" == *'  '* ]]; do v=${v//  / }; done
-	v=${v# }
-	printf '%s\n' "${v% }"
+	r_kz_norm "$1"
+	printf '%s\n' "$REPLY"
+}
+r_kz_norm() { # the same -> REPLY: no process, a verify needs it for every key
+	REPLY=${1//$'\t'/ }
+	while [[ "$REPLY" == *'  '* ]]; do REPLY=${REPLY//  / }; done
+	REPLY=${REPLY# }
+	REPLY=${REPLY% }
 }
 
 # kz_ports_canon TOKENS... -> the kernel's canonical form of a port set
@@ -326,9 +332,9 @@ kz_soft_target() {
 # ===========================================================================
 # sysctl boot-order simulation and conflict detection
 # ===========================================================================
-# _kz_parse_sysctl FILE -> "file<TAB>lineno<TAB>key<TAB>value" per assignment
+# _kz_parse_sysctl FILE... -> "file<TAB>lineno<TAB>key<TAB>value" per assignment
 _kz_parse_sysctl() {
-	awk -v F="$1" '
+	awk '
 	{
 		line = $0
 		sub(/^[ \t]+/, "", line)
@@ -348,8 +354,8 @@ _kz_parse_sysctl() {
 			}
 			k = out
 		}
-		printf "%s\t%d\t%s\t%s\n", F, NR, k, v
-	}' "$1" 2>/dev/null || true
+		printf "%s\t%d\t%s\t%s\n", FILENAME, FNR, k, v
+	}' "$@" 2>/dev/null || true
 }
 
 # kz_sysctl_files [VIRTUAL_OURS] -> files in application order. When given,
@@ -360,6 +366,7 @@ kz_sysctl_files() {
 	local -A seen=()
 	local -a list=()
 	local -a dirs
+	local i j LC_ALL=C # sorted by bytes, as systemd-sysctl does
 	read -r -a dirs <<<"$QZOP_SYSCTL_DIRS"
 	for d in "${dirs[@]}"; do
 		for f in "$QZOP_KZ_ROOT$d"/*.conf; do
@@ -375,9 +382,15 @@ kz_sysctl_files() {
 		done
 	done
 	[[ -n "$virt" && -z "${seen[$ours]:-}" ]] && list+=("$ours"$'\t'"$virt")
-	if ((${#list[@]})); then
-		printf '%s\n' "${list[@]}" | LC_ALL=C sort -t $'\t' -k1,1 | cut -f2
-	fi
+	for ((i = 1; i < ${#list[@]}; i++)); do
+		f=${list[i]}
+		for ((j = i; j > 0; j--)); do
+			[[ "${list[j - 1]%%$'\t'*}" > "${f%%$'\t'*}" ]] || break
+			list[j]=${list[j - 1]}
+		done
+		list[j]=$f
+	done
+	if ((${#list[@]})); then printf '%s\n' "${list[@]#*$'\t'}"; fi
 	# /etc/sysctl.conf is no part of sysctl.d. Ubuntu 24.04 links it there
 	# (99-sysctl.conf, after 99-qzop-net.conf) and `sysctl -p` reads it as well:
 	# it wins. Ubuntu 26.04 has no such link: nothing reads it at boot.
@@ -419,6 +432,13 @@ kz_sysctl_lost() {
 }
 
 # kz_lost_text < kz_sysctl_lost -> one sentence, nothing for no line
+_kz_conf_sets() { # does /etc/sysctl.conf set anything at all? (as shipped, it does not)
+	local l
+	while IFS= read -r l || [[ -n "$l" ]]; do
+		[[ "$l" != *=* || "$l" =~ ^[[:space:]]*[#\;] ]] || return 0
+	done 2>/dev/null <"$QZOP_KZ_ROOT/etc/sysctl.conf" || true
+	return 1
+}
 kz_lost_text() {
 	awk -F'\t' '
 		{ s = s (NR > 1 ? ", " : "") $1 " = " $2 ($4 == "" ? "" : " (at boot " $3 " from " $4 ")") }
@@ -430,9 +450,10 @@ kz_lost_text() {
 # kz_boot_assignments [VIRTUAL_OURS] -> every assignment, in boot order
 kz_boot_assignments() {
 	local f
-	while IFS= read -r f; do
-		_kz_parse_sysctl "$f"
-	done < <(kz_sysctl_files "${1:-}")
+	local -a files=()
+	# /dev/null (a masked file) and what cannot be read say nothing
+	while IFS= read -r f; do [[ ! -f "$f" || ! -r "$f" ]] || files+=("$f"); done < <(kz_sysctl_files "${1:-}")
+	((${#files[@]} == 0)) || _kz_parse_sysctl "${files[@]}"
 	return 0
 }
 
@@ -491,9 +512,13 @@ kz_disable_lines() {
 kz_sys_path() { printf '%s/%s\n' "$QZOP_PROC_SYS" "${1//.//}"; }
 
 kz_live() {
-	local v
-	v=$(read_first_line "$(kz_sys_path "$1")" 2>/dev/null) || return 1
-	kz_norm "$v"
+	r_kz_live "$1" || return 1
+	printf '%s\n' "$REPLY"
+}
+r_kz_live() { # the same -> REPLY
+	REPLY=""
+	{ IFS= read -r REPLY <"$QZOP_PROC_SYS/${1//.//}"; } 2>/dev/null || [[ -n "$REPLY" ]] || return 1
+	r_kz_norm "$REPLY"
 }
 
 kz_writable() { [[ -w "$(kz_sys_path "$1")" ]]; }
@@ -1067,7 +1092,7 @@ kz_ports_minus() {
 kz_val_same() {
 	case "$1" in
 	net.ipv4.ip_local_reserved_ports) [[ "$(kz_ports_canon "$2")" == "$(kz_ports_canon "$3")" ]] ;;
-	*) qz_sysctl_meets "$1" "$(kz_norm "$2")" "$(kz_norm "$3")" ;;
+	*) qz_sysctl_meets "$1" "$2" "$3" ;;
 	esac
 }
 
@@ -1079,8 +1104,9 @@ kz_val_same() {
 # 130560 on 4 KiB pages: not drift, not a failed verify).
 kz_val_meets() {
 	case "$1" in
-	net.ipv4.ip_local_reserved_ports) kz_ports_within "$3" "$2" ;;
-	*) qz_sysctl_meets "$1" "$(kz_norm "$2")" "$(kz_norm "$3")" ;;
+	# the common case (nobody else reserved a port) needs no awk
+	net.ipv4.ip_local_reserved_ports) [[ "$2" == "$3" ]] || kz_ports_within "$3" "$2" ;;
+	*) qz_sysctl_meets "$1" "$2" "$3" ;; # splits both into words itself
 	esac
 }
 
@@ -1326,21 +1352,27 @@ kz_softnet_file() { kz_path "$QZOP_KZ_SOFTNET"; }
 
 # "boot-id epoch uptime squeezes drops" right now
 _kz_softnet_now() {
-	local d q up boot
-	read -r d q <<<"$(mx_softnet_snapshot)"
+	local d q up
+	r_softnet
+	read -r d q <<<"$REPLY"
 	read -r up _ </proc/uptime
-	boot=$(read_first_line /proc/sys/kernel/random/boot_id 2>/dev/null || echo -)
-	printf '%s %s %s %s %s\n' "$boot" "$(date +%s)" "${up%%.*}" "$q" "$d"
+	r_line /proc/sys/kernel/random/boot_id -
+	printf '%s %s %s %s %s\n' "$REPLY" "$EPOCHSECONDS" "${up%%.*}" "$q" "$d"
 }
 
 # One sample per guardian tick, so that a tuning run in a quiet minute still
 # knows about the busy hour
+kz_tail() { # N FILE: its last N lines (a few hundred short ones: no process)
+	local -a l=()
+	{ mapfile l <"$2"; } 2>/dev/null || true
+	((${#l[@]} <= $1)) || l=("${l[@]: -$1}")
+	printf '%s' "${l[@]}"
+}
 kz_softnet_record() {
-	local f
-	f=$(kz_softnet_file)
-	mkdir -p -- "${f%/*}" 2>/dev/null || return 0
+	local f=$QZOP_KZ_ROOT$QZOP_KZ_SOFTNET
+	[[ -d "${f%/*}" ]] || mkdir -p -- "${f%/*}" 2>/dev/null || return 0
 	{
-		tail -n "$((KZ_SQ_KEEP - 1))" -- "$f" 2>/dev/null || true
+		kz_tail "$((KZ_SQ_KEEP - 1))" "$f"
 		_kz_softnet_now
 	} | qz_write_file "$f" 0644 || true
 	return 0
@@ -1823,7 +1855,10 @@ $(if [[ "$u" == x-ui.service ]]; then printf '[Service]\nLimitNOFILE=%s\n' "$KZ_
 _kz_significant() { grep -v '^[[:space:]]*$' | grep -v '^#' || true; }
 _kz_sig_meta() { grep -E '^[^#]|^# qzop-(qdisc|locked|txq|rps|unsupported|reserved-before|fq|optin):' | grep -v '^[[:space:]]*$' || true; }
 
-_kz_saved_meta() { sed -n "s/^# qzop-$1: *//p" "$(kz_path "$KZ_F_SYSCTL")" 2>/dev/null | head -n1; } # NAME
+_kz_saved_meta() { # NAME
+	r_meta "$QZOP_KZ_ROOT$KZ_F_SYSCTL" "$1"
+	printf '%s\n' "$REPLY"
+}
 
 # Keep mode: rc 0 when FILE lacks something of the rendered text. Notes about
 # the moment it was written (interfaces that were up, keys this kernel
@@ -2315,48 +2350,52 @@ _kz_vrow() { # SETTING BEFORE LIVE BOOT STATUS [detail]
 }
 
 _kz_v_sysctl() {
-	local f k t live b src _f _n
-	f=$(kz_path "$KZ_F_SYSCTL")
+	local f=$QZOP_KZ_ROOT$KZ_F_SYSCTL k t n live b src before _f _n
 	kz_boot_simulate ""
 	while IFS=$'\t' read -r _f _n k t; do
-		local before=${KZ_BEFORE[$k]:--}
-		if ! live=$(kz_live "$k"); then
-			_kz_vrow "$(_kz_dk "$k")" "$before" "n/a" "-" SKIP "not present now (module unloaded?)"
+		before=${KZ_BEFORE[$k]:--} n=${k#net.}
+		if ! r_kz_live "$k"; then
+			_kz_vrow "$n" "$before" "n/a" "-" SKIP "not present now (module unloaded?)"
 			continue
 		fi
+		live=$REPLY
 		b="ok" src=""
 		if ! kz_val_meets "$k" "${KZ_BOOT_VAL[$k]:-}" "$t"; then
 			b="NO" src=${KZ_BOOT_SRC[$k]:-?}
 		fi
 		if ! kz_val_meets "$k" "$live" "$t"; then
-			_kz_vrow "$(_kz_dk "$k")" "$before" "$live" "$b" FAIL "target $t"
+			_kz_vrow "$n" "$before" "$live" "$b" FAIL "target $t"
 		elif [[ "$b" == NO ]]; then
 			if [[ "$src" == "$QZOP_KZ_ROOT"/etc/* ]]; then
-				_kz_vrow "$(_kz_dk "$k")" "$before" "$live" "$b" FAIL "boot: overridden by $src"
+				_kz_vrow "$n" "$before" "$live" "$b" FAIL "boot: overridden by $src"
 			else
-				_kz_vrow "$(_kz_dk "$k")" "$before" "$live" "$b" WARN "boot: overridden by package file $src"
+				_kz_vrow "$n" "$before" "$live" "$b" WARN "boot: overridden by package file $src"
 			fi
-		elif [[ "$k" != net.ipv4.ip_local_reserved_ports && "$(kz_norm "$live")" != "$(kz_norm "$t")" ]]; then
-			_kz_vrow "$(_kz_dk "$k")" "$before" "$live" "$b" OK "kernel rounded target $t up"
 		else
-			_kz_vrow "$(_kz_dk "$k")" "$before" "$live" "$b" OK
+			r_kz_norm "$t" # live is normal already
+			if [[ "$k" != net.ipv4.ip_local_reserved_ports && "$live" != "$REPLY" ]]; then
+				_kz_vrow "$n" "$before" "$live" "$b" OK "kernel rounded target $t up"
+			else
+				_kz_vrow "$n" "$before" "$live" "$b" OK
+			fi
 		fi
 	done < <(_kz_parse_sysctl "$f")
 	# the admin's own settings; a warning, qzop does not edit that file
-	k=$(kz_sysctl_lost "$f" | kz_lost_text)
+	k=""
+	! _kz_conf_sets || k=$(kz_sysctl_lost "$f" | kz_lost_text)
 	[[ -z "$k" ]] || _kz_vrow "/etc/sysctl.conf" "-" "not read at boot" "NO" WARN "$k"
-	local locked
-	locked=$(sed -n 's/^# qzop-locked: *//p' "$f" 2>/dev/null | head -n1)
-	for k in $locked; do
-		_kz_vrow "$(_kz_dk "$k")" "${KZ_BEFORE[$k]:--}" "$(kz_live "$k" || echo n/a)" "-" SKIP "host-locked"
+	r_meta "$f" locked
+	for k in $REPLY; do
+		r_kz_live "$k" || REPLY=n/a
+		_kz_vrow "${k#net.}" "${KZ_BEFORE[$k]:--}" "$REPLY" "-" SKIP "host-locked"
 	done
 	return 0
 }
 
 _kz_v_qdisc() {
-	local f i q
-	f=$(kz_path "$KZ_F_SYSCTL")
-	for i in $(sed -n 's/^# qzop-qdisc: *//p' "$f" 2>/dev/null | head -n1); do
+	local i q
+	r_meta "$QZOP_KZ_ROOT$KZ_F_SYSCTL" qdisc
+	for i in $REPLY; do
 		iface_exists "$i" || {
 			_kz_vrow "qdisc $i" "${KZ_QD_BEFORE[$i]:--}" "absent" "-" SKIP "interface is down/gone"
 			continue
@@ -2371,20 +2410,22 @@ _kz_v_qdisc() {
 }
 
 _kz_v_txq() {
-	local f e n v live
-	f=$(kz_path "$KZ_F_TXQ")
+	local f=$QZOP_KZ_ROOT$KZ_F_TXQ e n v live saved
 	[[ -f "$f" ]] || return 0
 	local udev_b="ok"
 	kz_udev_running || udev_b="n/a"
-	for e in $(sed -n 's/^# qzop-txq: *//p' "$f" | head -n1); do
+	r_meta "$f" txq
+	saved=$REPLY
+	for e in $saved; do
 		n=${e%%=*} v=${e#*=}
 		if [[ "$n" == "*" ]]; then
 			local d
 			for d in /sys/class/net/tun* /sys/class/net/gre* /sys/class/net/backhaul*; do
 				[[ -e "$d" ]] || continue
 				n=${d##*/}
-				grep -q "^# qzop-txq:.* $n=" "$f" && continue
-				live=$(read_first_line "$d/tx_queue_len" 2>/dev/null || echo 0)
+				[[ " $saved" != *" $n="* ]] || continue
+				r_line "$d/tx_queue_len" 0
+				live=$REPLY
 				((live == 0)) && continue
 				if ((live >= v)); then
 					_kz_vrow "txqueuelen $n (glob)" "-" "$live" "$udev_b" OK
@@ -2398,7 +2439,8 @@ _kz_v_txq() {
 			_kz_vrow "txqueuelen $n" "${KZ_TXQ_BEFORE[$n]:--}" "absent" "$udev_b" SKIP "rule kept for when it returns"
 			continue
 		fi
-		live=$(read_first_line "/sys/class/net/$n/tx_queue_len" 2>/dev/null || echo 0)
+		r_line "/sys/class/net/$n/tx_queue_len" 0
+		live=$REPLY
 		if ((live >= v)); then
 			_kz_vrow "txqueuelen $n" "${KZ_TXQ_BEFORE[$n]:--}" "$live" "$udev_b" OK
 		else
@@ -2409,36 +2451,47 @@ _kz_v_txq() {
 }
 
 _kz_v_rps() {
-	local f meta dev mask flow q m fc
-	f=$(kz_path "$KZ_F_RPS")
+	local f=$QZOP_KZ_ROOT$KZ_F_RPS e dev="" mask="" want="" flow="" q m fc
 	[[ -f "$f" ]] || return 0
-	meta=$(sed -n 's/^# qzop-rps: *//p' "$f" | head -n1)
-	dev=$(sed -n 's/.*dev=\([^ ]*\).*/\1/p' <<<"$meta")
-	mask=$(sed -n 's/.*mask=\([^ ]*\).*/\1/p' <<<"$meta")
-	flow=$(sed -n 's/.*flow=\([^ ]*\).*/\1/p' <<<"$meta")
+	r_meta "$f" rps
+	for e in $REPLY; do
+		case "$e" in dev=*) dev=${e#*=} ;; mask=*) mask=${e#*=} ;; flow=*) flow=${e#*=} ;; esac
+	done
 	iface_exists "$dev" || return 0
+	r_kz_mask "$mask"
+	want=$REPLY
 	for q in /sys/class/net/"$dev"/queues/rx-*; do
-		m=$(read_first_line "$q/rps_cpus" 2>/dev/null || echo 0)
-		fc=$(read_first_line "$q/rps_flow_cnt" 2>/dev/null || echo 0)
-		if [[ "$(kz_mask_norm "$m")" == "$(kz_mask_norm "$mask")" && "$fc" == "$flow" ]]; then
-			_kz_vrow "rps $dev/${q##*/}" "${KZ_RPS_BEFORE[${q##*/}]:--}" "$(kz_mask_norm "$m")/$fc" "udev" OK
+		r_line "$q/rps_flow_cnt" 0
+		fc=$REPLY
+		r_line "$q/rps_cpus" 0
+		r_kz_mask "$REPLY"
+		m=$REPLY
+		if [[ "$m" == "$want" && "$fc" == "$flow" ]]; then
+			_kz_vrow "rps $dev/${q##*/}" "${KZ_RPS_BEFORE[${q##*/}]:--}" "$m/$fc" "udev" OK
 		else
-			_kz_vrow "rps $dev/${q##*/}" "${KZ_RPS_BEFORE[${q##*/}]:--}" "$(kz_mask_norm "$m")/$fc" "udev" FAIL "target $mask/$flow"
+			_kz_vrow "rps $dev/${q##*/}" "${KZ_RPS_BEFORE[${q##*/}]:--}" "$m/$fc" "udev" FAIL "target $mask/$flow"
 		fi
 	done
 	return 0
 }
 
 _kz_v_udev_syntax() {
-	local f bad=0 l
-	for f in "$(kz_path "$KZ_F_TXQ")" "$(kz_path "$KZ_F_RPS")" "$(kz_path "$KZ_F_CTUDEV")"; do
-		[[ -f "$f" ]] || continue
+	local f bad=0 l all=0
+	local -a files=()
+	for f in "$KZ_F_TXQ" "$KZ_F_RPS" "$KZ_F_CTUDEV"; do
+		[[ ! -f "$QZOP_KZ_ROOT$f" ]] || files+=("$QZOP_KZ_ROOT$f")
+	done
+	((${#files[@]})) || return 0
+	# udevadm takes all of them at once; only when it objects (or is too old
+	# to know the option) each is asked about on its own
+	if have udevadm && run_to 10 udevadm verify --no-style "${files[@]}" >/dev/null 2>&1; then all=1; fi
+	for f in "${files[@]}"; do
 		bad=0
 		while IFS= read -r l; do
 			[[ -z "$l" || "$l" == \#* ]] && continue
 			[[ "$l" =~ ^ACTION==\"add(\|move\|change)?\",\ SUBSYSTEM==\"[a-z]+\",\ .*(ATTR\{[a-z_]+\}=\"[^\"]+\"|RUN\+=\"[^\"]+\")$ ]] || bad=1
 		done <"$f"
-		if ((bad == 0)) && have udevadm && udevadm verify --help >/dev/null 2>&1; then
+		if ((bad == 0 && !all)) && have udevadm && udevadm verify --help >/dev/null 2>&1; then
 			local vout
 			if ! vout=$(run_to 10 udevadm verify --no-style "$f" 2>&1); then
 				# older udevadm (< 254) has no --no-style
@@ -2457,35 +2510,56 @@ _kz_v_udev_syntax() {
 }
 
 _kz_v_limits() {
-	local f u v p nf
-	f=$(kz_path "$KZ_F_LIMITS")
-	if [[ -f "$f" ]] && grep -Eq "^\*[[:space:]]+hard[[:space:]]+nofile[[:space:]]+$KZ_NOFILE\$" "$f"; then
-		_kz_vrow "limits.d nofile (PAM)" "-" "$(awk '$1 == "*" && $2 == "soft" { print $4 }' "$f"):$KZ_NOFILE" "file" OK
+	local f=$QZOP_KZ_ROOT$KZ_F_LIMITS u v p soft="" hard="" a b c d
+	{
+		while read -r a b c d _; do
+			[[ "$a $c" == "* nofile" ]] || continue
+			case "$b" in soft) soft=$d ;; hard) hard=$d ;; esac
+		done <"$f"
+	} 2>/dev/null || true
+	if [[ "$hard" == "$KZ_NOFILE" ]]; then
+		_kz_vrow "limits.d nofile (PAM)" "-" "$soft:$KZ_NOFILE" "file" OK
 	else
 		_kz_vrow "limits.d nofile (PAM)" "-" "missing" "-" FAIL
 	fi
 	if has_systemd && [[ -z "$QZOP_KZ_ROOT" ]]; then
 		# DefaultLimitNOFILE is the hard part; the soft part is ...Soft
-		v=$(run_to 5 systemctl show -p DefaultLimitNOFILE --value 2>/dev/null || true)
+		v="" soft="?"
+		while IFS='=' read -r a b; do
+			case "$a" in DefaultLimitNOFILE) v=$b ;; DefaultLimitNOFILESoft) soft=$b ;; esac
+		done < <(run_to 5 systemctl show -p DefaultLimitNOFILE -p DefaultLimitNOFILESoft 2>/dev/null || true)
 		if kz_nofile_ok "$v"; then
-			v="$(run_to 5 systemctl show -p DefaultLimitNOFILESoft --value 2>/dev/null || echo "?"):$v"
-			_kz_vrow "systemd DefaultLimitNOFILE" "-" "$v" "file" OK
+			_kz_vrow "systemd DefaultLimitNOFILE" "-" "$soft:$v" "file" OK
 		else
 			_kz_vrow "systemd DefaultLimitNOFILE" "-" "${v:-?}" "file" WARN "manager picks it up at daemon-reexec/reboot"
 		fi
 	else
 		_kz_vrow "systemd DefaultLimitNOFILE" "-" "n/a" "file" SKIP "systemd not running"
 	fi
+	local -a units=()
+	local -A lim=()
 	for f in "$QZOP_KZ_ROOT$KZ_UNIT_DIR"/*.service.d/"$KZ_DROPIN"; do
 		[[ -f "$f" ]] || continue
-		# other qzop modules use the same drop-in name (dnsmasq: Restart=):
-		# only the ones carrying an open-file limit are this module's
-		grep -q '^[[:space:]]*LimitNOFILE[[:space:]]*=' "$f" 2>/dev/null || continue
 		u=${f%/*}
 		u=${u##*/}
 		u=${u%.d}
+		# other qzop modules use the same drop-in name (dnsmasq: Restart=):
+		# only the ones carrying an open-file limit are this module's
+		while IFS= read -r a || [[ -n "$a" ]]; do
+			[[ "$a" =~ ^[[:space:]]*LimitNOFILE[[:space:]]*= ]] && units+=("$u") && break
+		done 2>/dev/null <"$f" || true
+	done
+	if ((${#units[@]})) && has_systemd && [[ -z "$QZOP_KZ_ROOT" ]]; then
+		# one question for all: the answers come in this order, a blank line
+		# between them
+		c=0
+		while IFS='=' read -r a b; do
+			case "$a" in LimitNOFILE) lim[${units[c]}]=$b ;; "") c=$((c + 1)) ;; esac
+		done < <(run_to 10 systemctl show -p LimitNOFILE -- "${units[@]}" 2>/dev/null || true)
+	fi
+	for u in "${units[@]}"; do
 		if has_systemd && [[ -z "$QZOP_KZ_ROOT" ]]; then
-			v=$(run_to 5 systemctl show "$u" -p LimitNOFILE --value 2>/dev/null || true)
+			v=${lim[$u]:-}
 			if kz_nofile_ok "$v"; then
 				_kz_vrow "LimitNOFILE ${u%.service}" "${KZ_UNIT_BEFORE[$u]:--}" "$v" "file" OK
 			else
@@ -2497,20 +2571,21 @@ _kz_v_limits() {
 	done
 	_kz_v_hook
 	# live processes (raised with prlimit; a restart would also pick it up)
-	local -a pids=()
-	mapfile -t pids < <({
-		mx_find_pids '^(x-ui|xray|xray-linux.*)$'
-		mx_find_pids '^[Bb]ackhaul'
-	} 2>/dev/null | sort -un)
-	for p in "${pids[@]}"; do
-		nf=$(kz_pid_nofile "$p")
-		[[ -n "$nf" ]] || continue
-		local soft hard
-		read -r soft hard <<<"$nf"
+	((${#PROC_NAME[@]})) || mx_proc_scan
+	for p in "${!PROC_NAME[@]}"; do
+		[[ "${PROC_NAME[p]}" =~ ^(x-ui$|xray$|xray-linux|[Bb]ackhaul) ]] || continue
+		soft="" hard=""
+		{
+			while read -r a b c d v _; do
+				[[ "$a $b $c" != "Max open files" ]] || { soft=$d hard=$v && break; }
+			done <"/proc/$p/limits"
+		} 2>/dev/null || true
+		[[ -n "$soft" ]] || continue
+		r_line "/proc/$p/comm"
 		if kz_nofile_ok "$soft" && kz_nofile_ok "$hard"; then
-			_kz_vrow "nofile $(mx_pid_comm "$p") ($p)" "${KZ_PID_BEFORE[$p]:--}" "$soft/$hard" "-" OK
+			_kz_vrow "nofile $REPLY ($p)" "${KZ_PID_BEFORE[$p]:--}" "$soft/$hard" "-" OK
 		else
-			_kz_vrow "nofile $(mx_pid_comm "$p") ($p)" "${KZ_PID_BEFORE[$p]:--}" "$soft/$hard" "-" WARN "raised at the next service restart"
+			_kz_vrow "nofile $REPLY ($p)" "${KZ_PID_BEFORE[$p]:--}" "$soft/$hard" "-" WARN "raised at the next service restart"
 		fi
 	done
 	return 0
@@ -2520,17 +2595,27 @@ _kz_v_limits() {
 # host updated from v1.0.x simply does not have it before the next --apply
 # (or --tune-kernel), and the guardian covers it in the meantime.
 _kz_v_hook() {
-	local id u n
+	local id u n i=0 k v
+	local -a units=()
+	local -A post=()
 	ra_hook_wanted || return 0
 	for id in "${BH_IDS[@]}"; do
 		u=${BH[$id/unit]:-}
-		[[ "$u" == *.service && "${BH[$id/enabled]:-}" != masked* ]] || continue
+		[[ "$u" != *.service || "${BH[$id/enabled]:-}" == masked* ]] || units+=("$u")
+	done
+	((${#units[@]})) || return 0
+	if has_systemd && [[ -z "$QZOP_KZ_ROOT" ]]; then
+		while IFS='=' read -r k v; do
+			case "$k" in ExecStartPost) post[${units[i]}]+=$v ;; "") i=$((i + 1)) ;; esac
+		done < <(run_to 10 systemctl show -p Id -p ExecStartPost -- "${units[@]}" 2>/dev/null || true)
+	fi
+	for u in "${units[@]}"; do
 		n="start hook ${u%.service}"
 		if ! ra_unit_has_hook "$u" || [[ ! -f "$QZOP_RA_ROOT$RA_UNIT_DIR/$RA_TEMPLATE" ]]; then
 			_kz_vrow "$n" "-" "none" "-" WARN "qzop --tune-kernel adds it (daemon-reload only)"
 		elif ! has_systemd || [[ -n "$QZOP_KZ_ROOT" ]]; then
 			_kz_vrow "$n" "-" "drop-in" "file" SKIP "systemd not running"
-		elif [[ "$(run_to 5 systemctl show "$u" -p ExecStartPost --value 2>/dev/null || true)" == *qzop-reassert@* ]]; then
+		elif [[ "${post[$u]:-}" == *qzop-reassert@* ]]; then
 			_kz_vrow "$n" "-" "loaded" "file" OK
 		else
 			_kz_vrow "$n" "-" "not loaded" "file" WARN "another drop-in clears ExecStartPost= (systemctl cat $u)"
@@ -2540,8 +2625,10 @@ _kz_v_hook() {
 }
 
 _kz_v_health() {
-	# BBR adoption: existing sockets keep the CC they were created with.
-	if have ss && [[ "$(kz_live net.ipv4.tcp_congestion_control || true)" == bbr ]]; then
+	# BBR adoption: existing sockets keep the CC they were created with. For
+	# information only: the guardian, which reads the FAIL rows, does without
+	# another walk over every connection.
+	if ((!QZ_VERIFY_QUIET)) && have ss && r_kz_live net.ipv4.tcp_congestion_control && [[ "$REPLY" == bbr ]]; then
 		local cnt
 		cnt=$(run_to 15 ss -tniH state established 2>/dev/null |
 			awk '/^[^ \t]/ { n++ } /[ \t]bbr[ \t]/ { b++ } END { printf "%d/%d\n", b, n }' || echo "0/0")
@@ -2550,8 +2637,9 @@ _kz_v_health() {
 	# never break SSH: the default route and its NIC must still be up
 	if [[ -n "$DEFAULT_NIC" ]]; then
 		local st
-		st=$(read_first_line "/sys/class/net/$DEFAULT_NIC/operstate" 2>/dev/null || echo unknown)
-		if [[ "$st" == up || "$st" == unknown ]] && ip -o route show default 2>/dev/null | grep -q .; then
+		r_line "/sys/class/net/$DEFAULT_NIC/operstate" unknown
+		st=$REPLY
+		if [[ "$st" == up || "$st" == unknown ]] && [[ -n "$(ip -o route show default 2>/dev/null)" ]]; then
 			_kz_vrow "default route via $DEFAULT_NIC" "-" "$st" "-" OK
 		else
 			_kz_vrow "default route via $DEFAULT_NIC" "-" "$st" "-" FAIL "connectivity at risk"
@@ -2563,6 +2651,13 @@ _kz_v_health() {
 		pid=${BH[$id/pid]:-}
 		v=$(m_get "backhaul/$id/verdict")
 		[[ -n "$pid" && "$v" =~ ^(LIVE|IDLE)$ ]] || continue
+		# not the process the audit saw? One that restarted since then is no
+		# reason to touch the kernel settings: ask systemd before saying so
+		if [[ ! -d /proc/$pid && "$id" == *.service ]] && has_systemd; then
+			v=$(run_to 5 systemctl show -p MainPID --value -- "$id" 2>/dev/null || true)
+			[[ ! "$v" =~ ^[1-9][0-9]*$ ]] || pid=$v
+			v=$(m_get "backhaul/$id/verdict")
+		fi
 		if [[ -d /proc/$pid ]]; then
 			_kz_vrow "tunnel ${id%.service}" "$v" "running" "-" OK
 		else
@@ -2579,8 +2674,9 @@ kernel_verify() {
 		log_warn "kernel tuning is not applied (no $KZ_F_SYSCTL). Plan it with: qzop --tune-kernel --dry-run"
 		return 2
 	fi
-	if ((!KZ_PLANNED)); then
+	if ((!KZ_PLANNED && !QZ_VERIFY_QUIET)); then
 		# standalone verify: discover the default NIC / tunnels for health rows
+		# (the guardian's tick did that a moment ago)
 		# shellcheck disable=SC2034  # profiler globals
 		AUDIT_SILENT=1
 		mx_proc_scan

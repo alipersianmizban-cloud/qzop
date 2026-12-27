@@ -70,16 +70,19 @@ dk_journal_target() { # ROOT_BYTES -> SystemMaxUse
 
 # journald size "50M" / "1.5G" / "100MiB" / "4096" -> bytes (K/M/G/T = 1024^n)
 dk_bytes() {
-	local s=${1:-}
+	r_dk_bytes "$@"
+	printf '%s\n' "$REPLY"
+}
+r_dk_bytes() { # the same -> REPLY
+	local s=${1:-} m=1 f
 	s=${s^^}
 	s=${s%IB}
 	s=${s%B}
-	awk -v s="$s" 'BEGIN {
-		n = s + 0; u = substr(s, length(s), 1); m = 1
-		if (u == "K") m = 1024; else if (u == "M") m = 1048576
-		else if (u == "G") m = 1073741824; else if (u == "T") m = 1099511627776
-		printf "%d\n", n * m
-	}'
+	case "$s" in *K) m=1024 ;; *M) m=1048576 ;; *G) m=1073741824 ;; *T) m=1099511627776 ;; esac
+	[[ "$s" =~ ^[[:space:]]*([0-9]*)(\.([0-9]{1,6}))? ]] || true
+	f=${BASH_REMATCH[3]:-}
+	REPLY=$((10#0${BASH_REMATCH[1]:-} * m))
+	[[ -z "$f" ]] || REPLY=$((REPLY + 10#$f * m / 10 ** ${#f}))
 }
 
 # Admin's effective SystemMaxUse (journald.conf, then journald.conf.d/*.conf
@@ -288,18 +291,17 @@ _dk_root_fs() {
 _dk_df() { df -P -B1 "${1:-/}" 2>/dev/null | awk 'NR == 2 { print $2, $4 }'; } # -> "size avail"
 _dk_journald_active() { has_systemd && qz_svc_active systemd-journald; }
 _dk_journal_usage() {
-	local raw
-	have journalctl || {
-		echo 0
-		return 0
-	}
-	raw=$(run_to 15 journalctl --disk-usage 2>/dev/null | grep -oE '[0-9.]+[BKMGT]' | head -n1 || true)
-	if [[ -n "$raw" ]]; then dk_bytes "$raw"; else echo 0; fi
+	local raw=""
+	! have journalctl || raw=$(run_to 15 journalctl --disk-usage 2>/dev/null || true)
+	if [[ "$raw" =~ [0-9.]+[BKMGT] ]]; then dk_bytes "${BASH_REMATCH[0]}"; else echo 0; fi
 }
 # journald's own report after a (re)start: "... is 8.0M, max 50.0M, ..."
 _dk_journal_max_live() {
-	run_to 10 journalctl -t systemd-journald -n 40 -o cat --no-pager 2>/dev/null |
-		grep -oE '(System|Runtime) [Jj]ournal .* max [0-9.]+[BKMGT]' | tail -n1 | grep -oE '[0-9.]+[BKMGT]$' || true
+	local l max=""
+	while IFS= read -r l; do
+		[[ "$l" =~ (System|Runtime)\ [Jj]ournal\ .*\ max\ ([0-9.]+[BKMGT]) ]] && max=${BASH_REMATCH[2]}
+	done < <(run_to 10 journalctl -t systemd-journald -n 40 -o cat --no-pager 2>/dev/null)
+	[[ -z "$max" ]] || echo "$max"
 }
 _dk_apt_cache() {
 	local b=0
@@ -957,28 +959,34 @@ disk_verify() {
 	printf '\n%s%s qzop %s - Phase 4 disk verify%s\n' "$C_BOLD" "$QZ_HR" "$QZOP_VERSION" "$C_RESET"
 	printf '  %s%-26s %-14s %-24s %-4s %s%s\n' "$C_BOLD" CHECK BEFORE "AFTER (live)" STAT DETAIL "$C_RESET"
 
+	# QZ_VERIFY_QUIET (the guardian, every tick): without the rows that only
+	# inform; whatever can FAIL is checked every time
 	local free
-	read -r _ free <<<"$(_dk_df /)"
-	_dk_vrow "free space on /" "$(_dk_hb "${st[free]:-}")" "$(_dk_hb "$free")" OK \
-		"$(is_uint "${st[free]:-}" && echo "$(((free - st[free]) / 1048576)) MiB")"
+	if ((!QZ_VERIFY_QUIET)); then
+		read -r _ free <<<"$(_dk_df /)"
+		_dk_vrow "free space on /" "$(_dk_hb "${st[free]:-}")" "$(_dk_hb "$free")" OK \
+			"$(is_uint "${st[free]:-}" && echo "$(((free - st[free]) / 1048576)) MiB")"
+	fi
 
 	# journald
-	local jf use tgt live
-	jf=$(dk_path "$DK_F_JOURNAL")
+	local jf=$QZOP_DK_ROOT$DK_F_JOURNAL use tgt="" max live l
 	if [[ -f "$jf" ]]; then
-		tgt=$(sed -n 's/^SystemMaxUse=//p' "$jf" | tail -n1)
+		while IFS= read -r l || [[ -n "$l" ]]; do [[ "$l" != SystemMaxUse=* ]] || tgt=${l#*=}; done <"$jf"
+		r_dk_bytes "$tgt"
+		max=$REPLY
 		if ! _dk_journald_active; then
 			_dk_vrow "journald cap" "-" "$tgt (file)" SKIP "journald not running"
 		else
 			use=$(_dk_journal_usage)
 			live=$(_dk_journal_max_live)
-			if [[ -n "$live" ]] && (($(dk_bytes "$live") > $(dk_bytes "$tgt") * 105 / 100)); then
+			r_dk_bytes "$live"
+			if [[ -n "$live" ]] && ((REPLY > max * 105 / 100)); then
 				_dk_vrow "journald cap" "default" "max $live" FAIL "journald did not load SystemMaxUse=$tgt"
 			else
 				_dk_vrow "journald cap" "default" "SystemMaxUse=$tgt" OK "${live:+journald reports max $live}"
 			fi
 			# vacuum cannot delete the active file: allow 25% + 8 MiB of slack
-			if ((use <= $(dk_bytes "$tgt") * 125 / 100 + 8388608)); then
+			if ((use <= max * 125 / 100 + 8388608)); then
 				_dk_vrow "journal usage" "$(_dk_hb "${st[journal]:-}")" "$(human_bytes "$use")" OK
 			else
 				_dk_vrow "journal usage" "$(_dk_hb "${st[journal]:-}")" "$(human_bytes "$use")" "$( ((QZ_CONVERGE)) && echo WARN || echo FAIL)" "over SystemMaxUse=$tgt"
@@ -990,25 +998,25 @@ disk_verify() {
 
 	# logrotate
 	local lf out sched
-	lf=$(dk_path "$DK_F_LOGROTATE")
+	lf=$QZOP_DK_ROOT$DK_F_LOGROTATE
 	if [[ -f "$lf" ]] && have logrotate; then
-		if out=$(run_to 60 logrotate -d "$lf" 2>&1) && ! grep -q '^error:' <<<"$out"; then
+		if out=$(run_to 60 logrotate -d "$lf" 2>&1) && [[ $'\n'$out != *$'\nerror:'* ]]; then
 			_dk_vrow "logrotate -d qzop" "-" "valid" OK "$(grep -c '{' "$lf") stanza(s)"
 		else
 			_dk_vrow "logrotate -d qzop" "-" "rejected" FAIL "$(grep -m1 '^error:' <<<"$out" || true)"
 		fi
 		if [[ -f /etc/logrotate.conf ]]; then
 			out=$(run_to 120 logrotate -d /etc/logrotate.conf 2>&1 || true)
-			if grep -qiE '^error:.*(duplicate|qzop)' <<<"$out"; then
+			if [[ "${out,,}" == *error:* ]] && grep -qiE '^error:.*(duplicate|qzop)' <<<"$out"; then
 				_dk_vrow "logrotate (all files)" "-" "conflict" FAIL "$(grep -m1 -iE '^error:.*(duplicate|qzop)' <<<"$out")"
 			else
 				_dk_vrow "logrotate (all files)" "-" "no duplicate entries" OK
 			fi
 		fi
-		sched=$(_dk_lr_scheduled)
-		_dk_vrow "logrotate schedule" "-" "${sched:-none}" "$([[ -n $sched ]] && echo OK || echo WARN)"
 		local p sz mx
-		while read -r p mx; do
+		((QZ_VERIFY_QUIET)) || sched=$(_dk_lr_scheduled)
+		((QZ_VERIFY_QUIET)) || _dk_vrow "logrotate schedule" "-" "${sched:-none}" "$([[ -n $sched ]] && echo OK || echo WARN)"
+		((QZ_VERIFY_QUIET)) || while read -r p mx; do
 			[[ "$p" == /* && "$p" != *\** && -f "$p" ]] || continue
 			sz=$(stat -c %s -- "$p" 2>/dev/null || echo 0)
 			if ((sz > $(dk_bytes "$mx") * 2)); then
@@ -1024,15 +1032,15 @@ disk_verify() {
 	fi
 
 	# system logs (btmp, syslog, kern.log)
-	lf=$(dk_path "$DK_F_SYSLOG")
+	lf=$QZOP_DK_ROOT$DK_F_SYSLOG
 	if [[ -f "$lf" ]] && have logrotate; then
 		local cap sz lst
-		if out=$(run_to 60 logrotate -d "$lf" 2>&1) && ! grep -q '^error:' <<<"$out"; then
+		if out=$(run_to 60 logrotate -d "$lf" 2>&1) && [[ $'\n'$out != *$'\nerror:'* ]]; then
 			_dk_vrow "system log caps" "-" "valid" OK "$DK_F_SYSLOG"
 		else
 			_dk_vrow "system log caps" "-" "rejected" FAIL "$(grep -m1 '^error:' <<<"$out" || true)"
 		fi
-		if has_systemd; then
+		if ((!QZ_VERIFY_QUIET)) && has_systemd; then
 			if ! qz_svc_active "$GD_LR_TIMER"; then
 				_dk_vrow "  checked every hour" "-" "no" WARN "$GD_LR_TIMER is off: qzop --guardian"
 			elif ! grep -qF "$DK_F_SYSLOG" "$(dk_path "$GD_UNIT_DIR/$GD_LR_SVC")" 2>/dev/null; then
@@ -1041,7 +1049,7 @@ disk_verify() {
 				_dk_vrow "  checked every hour" "-" "$GD_LR_TIMER" OK
 			fi
 		fi
-		while read -r lst; do
+		((QZ_VERIFY_QUIET)) || while read -r lst; do
 			[[ -f "$lst" ]] || continue
 			sz=$(stat -c %s -- "$lst" 2>/dev/null || echo 0)
 			cap=$(dk_syslog_cap "$lst" <"$lf")
@@ -1055,7 +1063,7 @@ disk_verify() {
 		_dk_vrow "system log caps" "-" "not managed" SKIP "$(dk_syslog_why | cut -f2)"
 	fi
 
-	_dk_vrow "apt cache" "$(_dk_hb "${st[apt]:-}")" "$(human_bytes "$(_dk_apt_cache)")" INFO
+	((QZ_VERIFY_QUIET)) || _dk_vrow "apt cache" "$(_dk_hb "${st[apt]:-}")" "$(human_bytes "$(_dk_apt_cache)")" INFO
 
 	# swap
 	if grep -qF "$DK_SWAPFILE " "$(dk_path "$DK_F_FSTAB")" 2>/dev/null || [[ -e "$DK_SWAPFILE" ]]; then

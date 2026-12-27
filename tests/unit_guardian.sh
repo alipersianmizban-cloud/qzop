@@ -671,5 +671,17 @@ if ((EUID == 0)); then
 	eq "unfreeze all: dead-man cleared" "$(gd_x_get global deadman)" ""
 fi
 
+# where a tick spends its time: one line for the run log
+says=$(
+	GD_T0=${EPOCHREALTIME/[.,]/} GD_LAPS=""
+	GD_LAP_AT=$GD_T0
+	sleep 0.2
+	gd_lap measure
+	gd_lap kernel
+	r_gd_timing
+	echo "$REPLY"
+)
+yes_ "timing: total, CPU, and each part" grep -qE '^tick timing: 2[0-9]{2} ms, [0-9]+ ms of them on the CPU; measure=2[0-9]{2} kernel=[0-9]$' <<<"$says"
+
 printf '\nguardian unit tests: %d passed, %d failed\n' "$pass" "$fail"
 ((fail == 0))

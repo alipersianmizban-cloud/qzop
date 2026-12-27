@@ -83,10 +83,13 @@ dz_path() { printf '%s%s\n' "$QZOP_DZ_ROOT" "$1"; }
 # ===========================================================================
 _dz_py_dns() {
 	cat <<'PY'
-import ipaddress, random, socket, statistics, struct, sys, threading, time
+# what only one mode needs is imported there: a tick of the guardian starts
+# this several times, and loading modules was a third of it
+import socket, struct, sys, time
+from os import urandom
 
 def build(name, qtype=1, qclass=1):
-    tid = random.randint(0, 65535)
+    tid = struct.unpack(">H", urandom(2))[0]
     q = b"".join(bytes([len(p)]) + p.encode() for p in name.rstrip(".").split(".")) + b"\0"
     return tid, struct.pack(">HHHHHH", tid, 0x0100, 1, 0, 0, 0) + q + struct.pack(">HH", qtype, qclass)
 
@@ -188,7 +191,27 @@ def chaos(spec, name, timeout):
         raise ValueError("no answer")
     return out
 
+# prints dz_parse_stats' key=value lines; raises before the first one
+def stats(spec, tmo):
+    v = [chaos(spec, n, tmo) for n in ("cachesize", "insertions", "evictions", "servers", "misses", "hits")]
+    out = ["source=chaos", "self=%d" % len(v)]
+    out += ["%s=%d" % (k, int(v[i][0])) for k, i in (
+        ("cache_size", 0), ("insertions", 1), ("reused", 2), ("forwarded", 4), ("local", 5))]
+    for line in v[3]:
+        w = line.split()
+        if len(w) == 3:
+            out.append("server=%s sent=%d retried=0 failed=%d" % (w[0], int(w[1]), int(w[2])))
+    print("\n".join(out), flush=True)
+
+def answer(spec, name, tmo):  # -> "RCODE MS" | "timeout"
+    try:
+        ms, rc, _ips = query(spec, name, tmo)
+        return "%d %.1f" % (rc, ms)
+    except Exception:
+        return "timeout"
+
 def classify(ip):
+    import ipaddress
     a = ipaddress.ip_address(ip)
     if a in ipaddress.ip_network("10.10.34.0/24"):
         return "iran-filter"
@@ -197,6 +220,7 @@ def classify(ip):
     return ""
 
 def bench(spec, kind, n, domains, poison, timeout, out):
+    import statistics
     times, to, sf, rf, other = [], 0, 0, 0, 0
     for i in range(n):
         try:
@@ -296,18 +320,34 @@ def main():
         print("silent")
         return
     if mode == "stats":  # stats SERVER TIMEOUT -> dz_parse_stats' key=value lines
-        spec, tmo = sys.argv[2], float(sys.argv[3])
         try:
-            v = [chaos(spec, n, tmo) for n in ("cachesize", "insertions", "evictions", "servers", "misses", "hits")]
-            print("source=chaos\nself=%d" % len(v))
-            print("cache_size=%d\ninsertions=%d\nreused=%d\nforwarded=%d\nlocal=%d" % tuple(
-                int(v[i][0]) for i in (0, 1, 2, 4, 5)))
-            for line in v[3]:
-                w = line.split()
-                if len(w) == 3:
-                    print("server=%s sent=%d retried=0 failed=%d" % (w[0], int(w[1]), int(w[2])))
+            stats(sys.argv[2], float(sys.argv[3]))
         except Exception:
             sys.exit(1)
+        return
+    if mode == "look":  # look CACHE NAME UPSTREAM|- -> the lines of "stats", then
+        # "cache=RCODE MS|timeout" and "upstream=...": all a status document
+        # says about DNS, from one process. The upstream may take its 2 s
+        # beside the rest; asked twice, the cache answers from its memory.
+        spec, name, up, got, th = sys.argv[2], sys.argv[3], sys.argv[4], [], None
+        if up != "-":
+            import threading
+            th = threading.Thread(target=lambda: got.append(answer(up, name, 2)), daemon=True)
+            th.start()
+        tmo = 2
+        try:
+            stats(spec, 1)
+        except socket.timeout:
+            tmo = 1  # silent: the caller allows 3 s for everything
+        except Exception:
+            pass
+        a = answer(spec, name, tmo)
+        if a.startswith("0 "):
+            a = answer(spec, name, tmo)
+        print("cache=" + a, flush=True)
+        if th:
+            th.join(2)
+            print("upstream=" + (got[0] if got else "timeout"))
         return
     if mode == "hit":  # hit SERVER NAME TIMEOUT REPEATS
         # -> "rc1 ms1 rc2 ms2 l1 l2 f0 f1 f2": a miss, then REPEATS repeats
@@ -345,6 +385,7 @@ def main():
     # bench N TIMEOUT "domains" "poison" kind=spec ...
     n, timeout = int(sys.argv[2]), float(sys.argv[3])
     domains, poison = sys.argv[4].split(), sys.argv[5].split()
+    import threading
     out, th = [], []
     for item in sys.argv[6:]:
         kind, spec = item.split("=", 1)
@@ -687,30 +728,36 @@ PY
 
 # dz_query SERVER NAME [TIMEOUT] -> "rcode ms ips" | "timeout"
 dz_query() {
-	run_to 10 python3 -I -c "$(_dz_py_dns)" q "$1" "$2" "${3:-2}" 2>/dev/null || echo timeout
+	run_to 10 python3 -I -S -c "$(_dz_py_dns)" q "$1" "$2" "${3:-2}" 2>/dev/null || echo timeout
+}
+
+# dz_look NAME UPSTREAM|- -> dnsmasq's counters, "cache=..." and "upstream=..."
+# (see the script)
+dz_look() {
+	run_to 10 python3 -I -S -c "$(_dz_py_dns)" look 127.0.0.1 "$1" "$2" 2>/dev/null || true
 }
 
 # dz_alive [SERVER] -> rc 0 when a DNS server process replies there, whatever
 # it says: dnsmasq answers this one from memory, so a dead upstream (or a dead
 # uplink) is not mistaken for a dead cache.
 dz_alive() {
-	[[ "$(run_to 10 python3 -I -c "$(_dz_py_dns)" alive "${1:-127.0.0.1}" "$QZOP_DNS_TEST_DOMAIN" 1.5 2>/dev/null || true)" == alive ]]
+	[[ "$(run_to 10 python3 -I -S -c "$(_dz_py_dns)" alive "${1:-127.0.0.1}" "$QZOP_DNS_TEST_DOMAIN" 1.5 2>/dev/null || true)" == alive ]]
 }
 
 # dz_hit_probe SERVER NAME -> "rc1 ms1 rc2 ms2 l1 l2 f0 f1 f2" (see the script)
 dz_hit_probe() {
-	run_to 30 python3 -I -c "$(_dz_py_dns)" hit "$1" "$2" 3 5 2>/dev/null || echo "timeout -1 timeout -1 - - - - -"
+	run_to 30 python3 -I -S -c "$(_dz_py_dns)" hit "$1" "$2" 3 5 2>/dev/null || echo "timeout -1 timeout -1 - - - - -"
 }
 
 # dz_chaos_stats -> the lines of dz_parse_stats, read from dnsmasq's
 # own counters; rc 1 when it does not offer them (--no-ident)
-dz_chaos_stats() { run_to 10 python3 -I -c "$(_dz_py_dns)" stats 127.0.0.1 1 2>/dev/null; }
+dz_chaos_stats() { run_to 10 python3 -I -S -c "$(_dz_py_dns)" stats 127.0.0.1 1 2>/dev/null; }
 
 # dz_bench N "kind=spec ..." -> benchmark TSV (see dz_select)
 dz_bench() {
 	local n=$1
 	shift
-	run_to 120 python3 -I -c "$(_dz_py_dns)" bench "$n" 2 "$QZOP_DNS_BENCH_DOMAINS" "$QZOP_DNS_POISON_DOMAINS" "$@" 2>/dev/null || true
+	run_to 120 python3 -I -S -c "$(_dz_py_dns)" bench "$n" 2 "$QZOP_DNS_BENCH_DOMAINS" "$QZOP_DNS_POISON_DOMAINS" "$@" 2>/dev/null || true
 }
 
 # ===========================================================================
@@ -959,7 +1006,7 @@ _dz_iran_here() {
 dz_nowhere() {
 	local -a names
 	read -r -a names <<<"$QZOP_DNS_PROBE_DOMAINS"
-	run_to 5 python3 -I -c "$(_dz_py_dns)" nowhere "$QZOP_DNS_PROBE_ADDR" 1 "${names[@]}" 2>/dev/null || true
+	run_to 5 python3 -I -S -c "$(_dz_py_dns)" nowhere "$QZOP_DNS_PROBE_ADDR" 1 "${names[@]}" 2>/dev/null || true
 }
 
 # dz_intercepted MAX_AGE [save] -> "1 NAME ADDRESS" = a server that does not
@@ -1168,7 +1215,12 @@ dz_render_resolv() {
 }
 
 # First nameserver of a resolv.conf-format file
-dz_first_ns() { awk '$1 == "nameserver" { print $2; exit }' "$1" 2>/dev/null || true; }
+dz_first_ns() {
+	local k v
+	while read -r k v _ || [[ -n "$k" ]]; do
+		[[ "$k" != nameserver ]] || { printf '%s\n' "$v" && break; }
+	done 2>/dev/null <"$1" || true
+}
 
 # Non-comment, non-blank lines (what dnsmasq / glibc actually read)
 _dz_sig() { grep -v '^[[:space:]]*#' | grep -v '^[[:space:]]*$' || true; }
@@ -2486,7 +2538,9 @@ _dz_vrow() { # CHECK BEFORE AFTER STATUS [detail]
 
 _dz_dnsmasq_pid() {
 	local p
-	p=$(cat /run/dnsmasq/dnsmasq.pid /var/run/dnsmasq.pid 2>/dev/null | head -n1 || true)
+	r_line /run/dnsmasq/dnsmasq.pid
+	[[ -n "$REPLY" ]] || r_line /var/run/dnsmasq.pid
+	p=$REPLY
 	if [[ -z "$p" ]] && has_systemd; then
 		p=$(run_to 5 systemctl show -p MainPID --value dnsmasq 2>/dev/null || true)
 	fi

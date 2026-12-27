@@ -521,6 +521,10 @@ ctv=$(
 	printf '|%s' "$KZ_V_FAIL"
 )
 eq "verify: buckets below target still FAIL (real drift)" "${ctv##*|}" 1
+eq "verify: the guardian's short form fails the same way" "$(
+	QZOP_KZ_ROOT=$T/ctroot KZ_V_FAIL=0 QZ_VERIFY_QUIET=1
+	_kz_v_sysctl | grep -c FAIL
+)" 1
 printf '130560\n' >"$P/net/netfilter/nf_conntrack_buckets"
 drift() { # what the re-assert engine would write back
 	local QZOP_RA_ROOT=$1
@@ -534,6 +538,24 @@ printf '65536\n' >"$P/net/netfilter/nf_conntrack_buckets"
 eq "re-assert: a reset hash is drift" "$(QZOP_PROC_SYS=$P drift "$T/ctroot")" "net.netfilter.nf_conntrack_buckets(65536->130304)"
 rm -rf -- "$T/ctroot" "$P/net/netfilter"
 unset QZOP_PAGESIZE
+
+# the order in which sysctl.d applies: by file name, whatever the directory and
+# the language; a name in an earlier directory hides the same one in a later
+mkdir -p "$T/ord"/{etc,run,usr/lib}/sysctl.d
+touch "$T/ord/usr/lib/sysctl.d"/{10-a,50-default,99-Z}.conf "$T/ord/run/sysctl.d"/{50-default,60-b}.conf "$T/ord/etc/sysctl.d"/{99-a,5-x,_u}.conf
+eq "sysctl.d: names in byte order, the first directory wins" \
+	"$(QZOP_KZ_ROOT=$T/ord QZOP_SYSCTL_DIRS="/etc/sysctl.d /run/sysctl.d /usr/lib/sysctl.d" kz_sysctl_files | cut -c$((${#T} + 5))- | paste -sd' ')" \
+	"/usr/lib/sysctl.d/10-a.conf /etc/sysctl.d/5-x.conf /run/sysctl.d/50-default.conf /run/sysctl.d/60-b.conf $(printf '%s\n' 99-Z:/usr/lib 99-a:/etc | LC_ALL=C sort | sed -E 's#(.*):(.*)#\2/sysctl.d/\1.conf#' | paste -sd' ') /etc/sysctl.d/_u.conf"
+printf '# a\n# qzop-saved:   net.core.somaxconn=4096 b\n# qzop-saved: second\nx = 1' >"$T/meta"
+r_meta "$T/meta" saved
+eq "r_meta: the first line of that name, without the blanks before it" "$REPLY" "net.core.somaxconn=4096 b"
+r_meta "$T/meta" other
+eq "r_meta: none" "$REPLY" ""
+r_meta "$T/no-such-file" saved
+eq "r_meta: no file" "$REPLY" ""
+# kz_tail keeps what `tail -n` keeps
+seq 1 9 >"$T/tail"
+eq "tail: the last lines, all of a short file, nothing of none" "$(kz_tail 3 "$T/tail" | paste -sd' ')/$(kz_tail 20 "$T/tail" | wc -l)/$(kz_tail 5 "$T/no-such-file")" "7 8 9/9/"
 
 printf '\nkernel unit tests: %d passed, %d failed\n' "$pass" "$fail"
 ((fail == 0))

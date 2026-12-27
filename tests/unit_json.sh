@@ -305,13 +305,11 @@ rm -f "$R/etc/sysctl.d/99-qzop-net.conf"
 # ---------------------------------------------------------------------------
 dns_stubs() {
 	_tm_dns_conf() { return 0; }
-	_tm_dns_stale_on() { return 0; }
-	_dz_conf_val() { echo 86400; }
-	_dz_our_upstreams() { echo "192.0.2.1 192.0.2.2"; }
+	_tm_dns_read() { TM_DNS_KEEP=86400 TM_DNS_UPS=(192.0.2.1 192.0.2.2); }
 	qz_svc_active() { return 0; }
 	_dz_dnsmasq_pid() { echo $$; }
 	dz_chaos_stats() { printf 'cache_size=10000\nlocal=900\nforwarded=100\n'; }
-	dz_query() { [[ "$1" == 127.0.0.1 ]] && echo "0 0.4 192.0.2.80" || echo "0 41.5 192.0.2.80"; }
+	dz_look() { dz_chaos_stats && printf 'cache=0 0.4\nupstream=0 41.5\n'; }
 	_dz_stats_signal() {
 		echo x >>"$T/signals"
 		printf 'local=900\nforwarded=100\nstale=50\n'
@@ -347,7 +345,7 @@ eq "dns: share, stale, latencies" "$(j "$T/doc" '[d["state"]["dns"][k] for k in 
 eq "dns: both answered" "$(j "$T/doc" '[d["state"]["dns"]["cache_answers"], d["state"]["dns"]["upstream_answers"]]')" "[True, True]"
 eq "dns: a dead upstream behind a live cache" "$(
 	dns_stubs
-	dz_query() { [[ "$1" == 127.0.0.1 ]] && echo "0 0.4 192.0.2.80" || echo timeout; }
+	dz_look() { dz_chaos_stats && printf 'cache=0 0.4\nupstream=timeout\n'; }
 	TM_FD=1 tm_sec_dns | js_render status >"$T/doc"
 	j "$T/doc" '[d["state"]["dns"][k] for k in ("cache_answers", "upstream_answers", "upstream_latency_ms")]'
 )" "[True, False, None]"
@@ -649,7 +647,7 @@ is_root() { return 0; }
 run_doc "complete" status "$FAST"
 eq "complete: rc 0" "$RC $(j "$T/doc" '[d["complete"], d["errors"], d["source"], round(d["window_s"])]')" "0 [True, [], 'live', 1]"
 eq "window: measured, the same in both places" "$(j "$T/doc" '[d["window_s"] == d["live_delta"]["window_s"], 1 <= d["window_s"] < 1.6]')" "[True, True]"
-run_doc "hung DNS" status "$FAST; dns_stubs; dz_query() { sleep 60; }"
+run_doc "hung DNS" status "$FAST; dns_stubs; dz_look() { dz_chaos_stats; sleep 60; }"
 eq "hung DNS: rc 3, only dns is missing" "$RC $(j "$T/doc" '[d["complete"], [(e["section"], e["code"]) for e in d["errors"]]]')" "3 [False, [('dns', 'deadline')]]"
 eq "hung DNS: the rest is there, and what dns had already" "$(j "$T/doc" '[len(d["cpus"]) > 0, d["boot_cumulative"]["dns"]["forwarded"], d["health"]["score"] is not None]')" "[True, 100, True]"
 yes_ "hung DNS: at the deadline ($MS ms)" test "$MS" -lt 4200

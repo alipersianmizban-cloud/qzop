@@ -274,5 +274,10 @@ DK_SWAP=1
 eq "rollback scope: vm.swappiness with one" "$(disk_rollback_scope)" $'sysctl\tvm.swappiness'
 DK_SWAP=0
 
+# sizes as journalctl, journald.conf and logrotate write them
+sizes=""
+for s in 512 4K 1.5G 200M 2T 16.0M 1.25K "" 3GiB 10MB; do r_dk_bytes "$s" && sizes+="$REPLY "; done
+eq "sizes in bytes" "$sizes" "512 4096 1610612736 209715200 2199023255552 16777216 1280 0 3221225472 10485760 "
+
 printf '\ndisk unit tests: %d passed, %d failed\n' "$pass" "$fail"
 ((fail == 0))

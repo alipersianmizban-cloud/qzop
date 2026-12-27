@@ -57,7 +57,8 @@ ra_hook_wanted() { [[ "$QZOP_REASSERT_HOOK" == 1 ]] && { has_systemd || [[ -n "$
 # %N is the unit's own full name without ".service". "-": a missing or failing
 # hook never fails the tunnel; "+": works for units with User= / sandboxing;
 # --no-block: the tunnel is not kept in "activating".
-ra_hook_line() { printf 'ExecStartPost=-+/usr/bin/systemctl --no-block restart qzop-reassert@%%N.service\n'; }
+RA_HOOK_LINE='ExecStartPost=-+/usr/bin/systemctl --no-block restart qzop-reassert@%N.service'
+ra_hook_line() { printf '%s\n' "$RA_HOOK_LINE"; }
 
 # ra_tunnel_dropin NOFILE -> the significant lines of a tunnel's 99-qzop.conf
 ra_tunnel_dropin() {
@@ -89,7 +90,11 @@ UNIT
 
 # ra_unit_has_hook UNIT -> rc 0 when the drop-in on disk starts the hook
 ra_unit_has_hook() {
-	grep -qxF -- "$(ra_hook_line)" "$QZOP_RA_ROOT$RA_UNIT_DIR/$1.d/99-qzop.conf" 2>/dev/null
+	local l
+	while IFS= read -r l || [[ -n "$l" ]]; do
+		[[ "$l" != "$RA_HOOK_LINE" ]] || return 0
+	done 2>/dev/null <"$QZOP_RA_ROOT$RA_UNIT_DIR/$1.d/99-qzop.conf" || true
+	return 1
 }
 
 # ---------------------------------------------------------------------------

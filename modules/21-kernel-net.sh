@@ -163,25 +163,22 @@ kz_net_file() { kz_path "$QZOP_KZ_NETSAMPLES"; }
 # NICs that carry the tunnels' outer packets: the default one, every real
 # device, and what QZOP_FQ_NICS names. Never a TUN.
 _kz_nics() {
-	local d i
-	{
-		[[ -n "${DEFAULT_NIC:-}" ]] && echo "$DEFAULT_NIC"
-		for d in /sys/class/net/*/device; do
-			[[ -e "$d" ]] || continue
-			i=${d%/device}
-			echo "${i##*/}"
-		done
-		for i in $QZOP_FQ_NICS; do echo "$i"; done
-	} | awk 'NF && !s[$0]++' | while IFS= read -r i; do
-		iface_exists "$i" && [[ ! -e "/sys/class/net/$i/tun_flags" ]] && echo "$i"
-	done || true
+	local i
+	local -A seen=()
+	for i in "${DEFAULT_NIC:-}" /sys/class/net/*/device $QZOP_FQ_NICS; do
+		i=${i%/device}
+		i=${i##*/}
+		[[ -n "$i" && "$i" != '*' && -z "${seen[$i]:-}" ]] || continue
+		seen[$i]=1
+		if iface_exists "$i" && [[ ! -e "/sys/class/net/$i/tun_flags" ]]; then echo "$i"; fi
+	done
 }
 
 _kz_now3() { # "BOOT EPOCH UPTIME"
-	local up boot
+	local up
 	read -r up _ </proc/uptime
-	boot=$(read_first_line /proc/sys/kernel/random/boot_id 2>/dev/null || echo -)
-	printf '%s %s %s\n' "$boot" "$(date +%s)" "${up%%.*}"
+	r_line /proc/sys/kernel/random/boot_id -
+	printf '%s %s %s\n' "$REPLY" "$EPOCHSECONDS" "${up%%.*}"
 }
 
 _kz_plimit_now() { run_to 5 tc -s qdisc show dev "$1" 2>/dev/null | kz_flows_plimit || echo 0; }
@@ -194,18 +191,18 @@ _kz_udp_errs() { mx_snmp_get /proc/net/snmp Udp RcvbufErrors; }
 #   BOOT EPOCH UPTIME IFACE FLOWS_PLIMIT TX_PACKETS RX_OOB ALLOC_FAIL RING_FULL
 #   BOOT EPOCH UPTIME udp   RCVBUF_ERRORS 0 0 0 0
 kz_net_record() {
-	local f t i c tx
-	f=$(kz_net_file)
-	mkdir -p -- "${f%/*}" 2>/dev/null || return 0
+	local f=$QZOP_KZ_ROOT$QZOP_KZ_NETSAMPLES t i c
+	[[ -d "${f%/*}" ]] || mkdir -p -- "${f%/*}" 2>/dev/null || return 0
 	t=$(_kz_now3)
 	{
-		tail -n "$KZ_NET_KEEP" -- "$f" 2>/dev/null || true
+		kz_tail "$KZ_NET_KEEP" "$f"
 		while IFS= read -r i; do
 			c=$(_kz_nic_now "$i")
-			tx=$(read_first_line "/sys/class/net/$i/statistics/tx_packets" 2>/dev/null || echo 0)
-			printf '%s %s %s %s %s\n' "$t" "$i" "$(_kz_plimit_now "$i")" "$tx" "${c:-0 0 0}"
+			r_line "/sys/class/net/$i/statistics/tx_packets" 0
+			printf '%s %s %s %s %s\n' "$t" "$i" "$(_kz_plimit_now "$i")" "$REPLY" "${c:-0 0 0}"
 		done < <(_kz_nics)
-		printf '%s udp %s 0 0 0 0\n' "$t" "$(_kz_udp_errs)"
+		r_snmp /proc/net/snmp Udp RcvbufErrors
+		printf '%s udp %s 0 0 0 0\n' "$t" "$REPLY"
 	} | qz_write_file "$f" 0644 || true
 	return 0
 }
@@ -404,16 +401,19 @@ _kz_apply_fq() {
 }
 
 _kz_v_fq() {
-	local e i want live
-	for e in $(sed -n 's/^# qzop-fq: *//p' "$(kz_path "$KZ_F_SYSCTL")" 2>/dev/null | head -n1); do
+	local e i want live nodes
+	r_meta "$QZOP_KZ_ROOT$KZ_F_SYSCTL" fq
+	for e in $REPLY; do
 		i=${e%%=*} want=${e#*=}
 		if ! iface_exists "$i"; then
 			_kz_vrow "fq flow_limit $i" "${KZ_FQ_BEFORE[$i]:--}" absent "-" SKIP "interface is down/gone"
 			continue
 		fi
-		live=$(ra_fq_nodes "$i" | ra_fq_min)
+		nodes=$(ra_fq_nodes "$i")
+		live=$(ra_fq_min <<<"$nodes")
 		if is_uint "$live" && ((live >= want)); then
-			_kz_vrow "fq flow_limit $i" "${KZ_FQ_BEFORE[$i]:--}" "$live" "hook" OK "$(ra_fq_nodes "$i" | wc -l) queue(s); set again by the start hook / guardian after a boot"
+			nodes=${nodes//[!$'\n']/}
+			_kz_vrow "fq flow_limit $i" "${KZ_FQ_BEFORE[$i]:--}" "$live" "hook" OK "$((${#nodes} + 1)) queue(s); set again by the start hook / guardian after a boot"
 		else
 			_kz_vrow "fq flow_limit $i" "${KZ_FQ_BEFORE[$i]:--}" "${live:-no fq}" "hook" FAIL "target $want"
 		fi

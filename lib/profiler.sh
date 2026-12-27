@@ -814,7 +814,8 @@ bh_tunnel_kind() {
 bh_resolve_ifaces() {
 	local id=$1 pid=${BH[$1/pid]:-} ifs="" i k v base o
 	if [[ -n "$pid" && -d "/proc/$pid" ]]; then
-		ifs=$(mx_pid_tun_ifaces "$pid" | tr '\n' ' ')
+		ifs=$(mx_pid_tun_ifaces "$pid")
+		ifs=${ifs//$'\n'/ }
 		[[ -n "$ifs" ]] && BH["$id/if_src"]=fd
 	fi
 	if [[ -z "$ifs" ]]; then

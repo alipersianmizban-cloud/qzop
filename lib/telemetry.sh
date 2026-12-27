@@ -563,7 +563,26 @@ tm_sec_logins() {
 }
 
 # --- DNS ---------------------------------------------------------------------
-_tm_dns_conf() { declare -F dz_path >/dev/null && [[ -f "$(dz_path "$DZ_F_CONF")" ]]; }
+_tm_dns_conf() { declare -F dz_path >/dev/null && [[ -f "$QZOP_DZ_ROOT$DZ_F_CONF" ]]; }
+TM_DNS_KEEP=""       # use-stale-cache of qzop's dnsmasq file, "" = off
+declare -ga TM_DNS_UPS=() # its servers, in order
+_tm_dns_read() {
+	local l
+	TM_DNS_KEEP="" TM_DNS_UPS=()
+	while IFS= read -r l || [[ -n "$l" ]]; do
+		if [[ "$l" == server=* ]]; then # "server=ADDRESS#PORT": no comment
+			TM_DNS_UPS+=("${l#*=}")
+			continue
+		fi
+		l=${l%%#*}
+		[[ "${l//[[:space:]]/}" != use-stale-cache=* ]] || { r_trim "${l#*=}" && TM_DNS_KEEP=$REPLY; }
+	done 2>/dev/null <"$QZOP_DZ_ROOT$DZ_F_CONF" || true
+}
+TM_DNS_ACT="" # whether dnsmasq runs, once per document ("" = not asked yet)
+_tm_dns_active() {
+	[[ -n "$TM_DNS_ACT" ]] || { qz_svc_active dnsmasq && TM_DNS_ACT=1; } || TM_DNS_ACT=0
+	((TM_DNS_ACT))
+}
 _tm_dnsmasq_start() { # -> TM_DNS_ID "PID STARTTICKS", TM_DNS_START (Unix time)
 	local pid l
 	local -a f=()
@@ -599,10 +618,8 @@ _tm_dns_pct() { # LOCAL FORWARDED STALE
 	tm_put state.dns.stale_pct "$s"
 }
 
-_tm_dns_stale_on() { [[ -n "$(_dz_conf_val use-stale-cache "$(dz_path "$DZ_F_CONF")" 2>/dev/null)" ]]; }
-
 tm_sec_dns() {
-	local k v first="" st l f u r fd="" ifd ms saved
+	local k v first="" l="" f="" u cache=timeout upstream=timeout fd ifd
 	local -a ns=()
 	while read -r k v _; do [[ "$k" == nameserver && -n "$v" ]] && ns+=("$v"); done 2>/dev/null </etc/resolv.conf || true
 	first=${ns[0]:-}
@@ -612,13 +629,12 @@ tm_sec_dns() {
 		return 0
 	fi
 	tm_put config.dns.managed_by_qzop 1
-	read -r -a ns <<<"$(_dz_our_upstreams)"
-	_tm_list config.dns.upstreams "${ns[@]}"
-	u=${ns[0]:-}
-	v=$(_dz_conf_val use-stale-cache "$(dz_path "$DZ_F_CONF")")
-	tm_put config.dns.stale_cache_s "${v:-0}"
+	_tm_dns_read
+	_tm_list config.dns.upstreams "${TM_DNS_UPS[@]}"
+	u=${TM_DNS_UPS[0]:-}
+	tm_put config.dns.stale_cache_s "${TM_DNS_KEEP:-0}"
 	if [[ "$first" == 127.0.0.1 ]]; then tm_put state.dns.resolv_conf_ok 1; else tm_put state.dns.resolv_conf_ok 0; fi
-	if ! qz_svc_active dnsmasq; then
+	if ! _tm_dns_active; then
 		tm_put state.dns.service_active 0
 		return 0
 	fi
@@ -630,36 +646,48 @@ tm_sec_dns() {
 	fi
 	# beside the other questions: it takes 1 s where nobody answers
 	((TM_NET)) && exec {ifd}< <(if ((TM_SAVE)); then dz_intercepted "$QZ_DNS_PROBE_AGE" save; else dz_intercepted "$QZ_DNS_PROBE_AGE"; fi)
-	if ((TM_NET)) && [[ -n "$u" ]]; then exec {fd}< <(dz_query "$u" "$QZOP_DNS_TEST_DOMAIN" 2); fi
-	st=$(dz_chaos_stats || true)
-	l=$(dz_stat local "$st") f=$(dz_stat forwarded "$st")
-	tm_put config.dns.cache_size "$(dz_stat cache_size "$st")"
-	tm_put boot_cumulative.dns.answered_from_cache "$l"
-	tm_put boot_cumulative.dns.forwarded "$f"
-	if is_uint "$l" && is_uint "$f"; then tm_put state.dns.queries_total $((l + f)); fi
-	if ! _tm_dns_stale_on; then
-		tm_put boot_cumulative.dns.stale_answers 0
-		_tm_dns_pct "$l" "$f" 0
-	elif saved=$(tm_stale_saved); then
-		_tm_dns_stale_put "$saved" "$l" "$f"
+	if ((TM_NET)); then
+		exec {fd}< <(dz_look "$QZOP_DNS_TEST_DOMAIN" "${u:--}")
+	else
+		exec {fd}< <(dz_chaos_stats || true)
 	fi
+	# each number goes out as it comes in: a document that reaches its deadline
+	# while one server is silent has the rest
+	while IFS='=' read -r k v; do
+		case "$k" in
+		cache_size) tm_put config.dns.cache_size "$v" ;;
+		local) l=$v ;;
+		forwarded) f=$v ;;
+		cache) cache=$v ;;
+		upstream) upstream=$v ;;
+		esac
+		[[ "$k" != local && "$k" != forwarded ]] || [[ -z "$l" || -z "$f" ]] || _tm_dns_counts "$l" "$f"
+	done <&"$fd"
+	exec {fd}<&-
+	[[ -n "$l" && -n "$f" ]] || _tm_dns_counts "$l" "$f"
 	((TM_NET)) || return 0
-	# asked twice: the second answer comes from the cache
-	r=$(dz_query 127.0.0.1 "$QZOP_DNS_TEST_DOMAIN" 2)
-	[[ "$r" == "0 "* ]] && r=$(dz_query 127.0.0.1 "$QZOP_DNS_TEST_DOMAIN" 2)
-	read -r k ms _ <<<"$r"
-	_tm_dns_answer cache "$k" "$ms"
-	if [[ -n "$fd" ]]; then
-		read -r k ms _ <&"$fd" || true
-		exec {fd}<&-
+	_tm_dns_answer cache "${cache%% *}" "${cache#* }"
+	if [[ -n "$u" ]]; then
 		tm_put state.dns.upstream "$u"
-		_tm_dns_answer upstream "$k" "$ms"
+		_tm_dns_answer upstream "${upstream%% *}" "${upstream#* }"
 	fi
 	v=""
 	read -r v _ <&"$ifd" || true
 	exec {ifd}<&-
 	tm_put state.dns.intercepted "$v"
 	return 0
+}
+_tm_dns_counts() { # LOCAL FORWARDED, "" = not known
+	local saved
+	tm_put boot_cumulative.dns.answered_from_cache "$1"
+	tm_put boot_cumulative.dns.forwarded "$2"
+	if is_uint "$1" && is_uint "$2"; then tm_put state.dns.queries_total $(($1 + $2)); fi
+	if [[ -z "$TM_DNS_KEEP" ]]; then
+		tm_put boot_cumulative.dns.stale_answers 0
+		_tm_dns_pct "$1" "$2" 0
+	elif saved=$(tm_stale_saved); then
+		_tm_dns_stale_put "$saved" "$1" "$2"
+	fi
 }
 _tm_dns_answer() { # cache|upstream RCODE|timeout MS
 	have python3 || return 0 # not asked
@@ -684,7 +712,7 @@ tm_sec_dns_stale() {
 	_tm_dns_stale_put "$r"
 }
 _tm_stale_needed() {
-	_tm_dns_conf && _tm_dns_stale_on && qz_svc_active dnsmasq && _tm_dnsmasq_start && ! tm_stale_saved >/dev/null
+	_tm_dns_conf && _tm_dns_read && [[ -n "$TM_DNS_KEEP" ]] && _tm_dns_active && _tm_dnsmasq_start && ! tm_stale_saved >/dev/null
 }
 
 tm_sec_xray() { # [M]
@@ -1145,7 +1173,8 @@ tm_sec_guardian() {
 	done <"$f"
 	[[ -r "$(gd_state_file)" ]] || return 0
 	gd_state_load
-	if [[ -n "$(gd_x_get global deadman)" ]]; then tm_put state.guardian.ssh_deadman 1; else tm_put state.guardian.ssh_deadman 0; fi
+	r_gd_x global deadman
+	if [[ -n "$REPLY" ]]; then tm_put state.guardian.ssh_deadman 1; else tm_put state.guardian.ssh_deadman 0; fi
 	now=$EPOCHSECONDS i=0
 	for k in "${GD_KEYS[@]}"; do
 		st="" ep=""
@@ -1284,7 +1313,7 @@ tm_collector() { # KIND WINDOW, in its own process group, records to TM_FD
 	# no single command may use up the time of all the others
 	QZ_RUN_MAX=3
 	QZ_RUN_FG=1 KZ_ABORT_SKIP=1 QZOP_QUIET=1 QZOP_LOG_FILE=""
-	TM_KIND=$1 TM_STALE=0 TM_JOBS=()
+	TM_KIND=$1 TM_STALE=0 TM_JOBS=() TM_DNS_ACT=""
 	for s in config guardian dns host role kernel network kernel_log sockets logins xray tunnels health; do tm_need "$s"; done
 	[[ "$TM_KIND" != audit ]] || tm_need probes
 	is_root || tm_err permissions not_root "process owners, sockets and the guardian's state need root"
@@ -1502,7 +1531,7 @@ tm_guardian_measured() {
 # At the end of the tick, with what it did: write the file. Never fails a tick.
 tm_guardian_write() {
 	local dir=${QZOP_STATUS_FILE%/*} doc r
-	TM_WINDOW=$W_ELAPSED TM_CUT=0
+	TM_WINDOW=$W_ELAPSED TM_CUT=0 TM_DNS_ACT=""
 	# the readers (group adm) must get through the directory, whatever the umask
 	[[ -d "$dir" ]] || { mkdir -p -- "$dir" && chmod 0755 -- "$dir"; } 2>/dev/null || return 0
 	if _tm_stale_needed && r=$(tm_stale_read); then

@@ -124,13 +124,17 @@ gd_backoff() {
 
 # gd_recent CSV NOW [WINDOW=3600] -> the epochs of CSV inside the window (csv)
 gd_recent() {
+	r_gd_recent "$@"
+	printf '%s\n' "$REPLY"
+}
+r_gd_recent() { # the same -> REPLY
 	local csv=${1:-} now=$2 win=${3:-3600} e out=""
 	local -a a=()
 	IFS=, read -r -a a <<<"$csv"
 	for e in "${a[@]}"; do
 		is_uint "$e" && ((now - e < win)) && out+="${out:+,}$e"
 	done
-	printf '%s\n' "$out"
+	REPLY=$out
 }
 
 # gd_count CSV -> number of entries
@@ -234,7 +238,10 @@ gd_ssh_parse() {
 			if ($0 ~ /users:\(\("(sshd|dropbear|sshd-session)"/) { p[a] = 1; next }
 			if (index(ENVIRON["CFG"], " " a " ") && ($0 ~ /users:\(\("systemd"/ || $0 !~ /users:/)) p[a] = 1
 		}
-		END { for (k in p) print k }' | sort -n | tr '\n' ' ' | sed 's/ $//'
+		END {
+			for (k in p) { for (i = n++; i > 0 && s[i - 1] + 0 > k + 0; i--) s[i] = s[i - 1]; s[i] = k }
+			for (i = 0; i < n; i++) printf "%s%s", (i ? " " : ""), s[i]
+		}'
 }
 
 # gd_ssh_ok BEFORE AFTER -> rc 0 when every SSH port of BEFORE still listens
@@ -283,12 +290,12 @@ gd_state_load() {
 gd_state_save() {
 	local k f
 	f=$(gd_state_file)
-	mkdir -p -- "${f%/*}"
 	{
 		printf '# qzop-guardian state (%s). key fails next_ok frozen_until reason actions streak hist extra\n' "$QZOP_VERSION"
 		for k in "${GD_KEYS[@]}"; do
+			r_gd_recent "${GD_ACTS[$k]:-}" "$GD_NOW" 86400
 			printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$k" "${GD_FAILS[$k]:-0}" "${GD_NEXT[$k]:-0}" \
-				"${GD_FROZEN[$k]:-0}" "${GD_REASON[$k]:--}" "$(gd_recent "${GD_ACTS[$k]:-}" "$GD_NOW" 86400 | sed 's/^$/-/')" \
+				"${GD_FROZEN[$k]:-0}" "${GD_REASON[$k]:--}" "${REPLY:--}" \
 				"${GD_STREAK[$k]:-0}" "${GD_HIST[$k]:--}" "${GD_EXTRA[$k]:--}"
 		done
 	} | qz_write_file "$f" 0600
@@ -296,11 +303,15 @@ gd_state_save() {
 
 # extra fields: "name=value;name=value"
 gd_x_get() { # KEY NAME
-	local kv
-	local -a a=()
-	IFS=';' read -r -a a <<<"${GD_EXTRA[$1]:-}"
-	for kv in "${a[@]}"; do [[ "$kv" == "$2="* ]] && printf '%s\n' "${kv#*=}" && return 0; done
-	return 0
+	r_gd_x "$1" "$2"
+	[[ -z "$REPLY" ]] || printf '%s\n' "$REPLY"
+}
+r_gd_x() { # the same -> REPLY; a tick asks dozens of times
+	local kv=";${GD_EXTRA[$1]:-};"
+	REPLY=""
+	[[ "$kv" == *";$2="* ]] || return 0
+	kv=${kv#*";$2="}
+	REPLY=${kv%%;*}
 }
 gd_x_set() { # KEY NAME VALUE
 	local kv out=""
@@ -395,7 +406,8 @@ _gd_hold() { # KEY WHY
 # The check found KEY healthy: whatever was counted against it is history
 _gd_healthy() { # KEY
 	local k=$1
-	[[ -n "$(gd_x_get "$k" hold)" ]] && gd_x_set "$k" hold ""
+	r_gd_x "$k" hold
+	[[ -z "$REPLY" ]] || gd_x_set "$k" hold ""
 	((${GD_FAILS[$k]:-0} || ${GD_NEXT[$k]:-0} || ${GD_FROZEN[$k]:-0})) || return 0
 	GD_FAILS[$k]=0 GD_NEXT[$k]=0 GD_FROZEN[$k]=0 GD_REASON[$k]=""
 	gd_x_set "$k" skip ""
@@ -423,7 +435,12 @@ gd_sshd_cfg_parse() {
 			a = $2
 			if (a ~ /^\[.*\]:[0-9]+$/ || a ~ /^[^:]+:[0-9]+$/) { sub(/.*:/, "", a); p[a] = 1; n++ }
 		}
-		END { if (!n) p[22] = 1; for (k in p) print k }' | sort -n | tr '\n' ' ' | sed 's/ $//'
+		END {
+			if (!n) p[22] = 1
+			n = 0
+			for (k in p) { for (i = n++; i > 0 && s[i - 1] + 0 > k + 0; i--) s[i] = s[i - 1]; s[i] = k }
+			for (i = 0; i < n; i++) printf "%s%s", (i ? " " : ""), s[i]
+		}'
 }
 
 # Effective SSH ports: `sshd -T` (the daemon's own view: drop-ins in
@@ -575,10 +592,10 @@ _gd_verify() { # MODULE_ID [ARGS...] -> prints the first failing rows
 	shift
 	out=$( (
 		_gd_subshell
-		QZ_MOD_MODE=verify
+		QZ_MOD_MODE=verify QZ_VERIFY_QUIET=1
 		"${id}_verify" "$@"
 	) 2>&1) || rc=$?
-	grep -E '[[:space:]]FAIL([[:space:]]|$)' <<<"$out" | sed -E 's/\x1b\[[0-9;]*m//g; s/[[:space:]]+/ /g; s/^ //' | head -n 3 | tr '\n' ';' || true
+	[[ "$out" != *FAIL* ]] || grep -E '[[:space:]]FAIL([[:space:]]|$)' <<<"$out" | sed -E 's/\x1b\[[0-9;]*m//g; s/[[:space:]]+/ /g; s/^ //' | head -n 3 | tr '\n' ';' || true
 	return "$rc"
 }
 
@@ -592,15 +609,14 @@ _gd_verify() { # MODULE_ID [ARGS...] -> prints the first failing rows
 # conflicting line, a missing rule or drop-in - is still found by
 # _gd_check_kernel afterwards and goes through the full transaction.
 GD_FAST=""
-_gd_ms() { local t=${EPOCHREALTIME/[.,]/}; echo $((t / 1000)); }
 _gd_kernel_fast() {
 	GD_FAST=""
 	[[ "$QZOP_GUARD_FAST" == 1 ]] || return 0
 	[[ -f "$(kz_path "$KZ_F_SYSCTL")" ]] || return 0
 	# an open breaker or a tripped dead-man switch means: hands off
-	if [[ -n "$(gd_x_get global deadman)" ]] || ((${GD_FROZEN[kernel]:-0} > 0)); then return 0; fi
-	local t0 ms i d
-	t0=$(_gd_ms)
+	r_gd_x global deadman
+	if [[ -n "$REPLY" ]] || ((${GD_FROZEN[kernel]:-0} > 0)); then return 0; fi
+	local t0=${EPOCHREALTIME/[.,]/} ms i d
 	ra_load || return 0
 	RA_FIXED=() RA_LEFT=() RA_BAD=() RA_DRY=$GD_DRY
 	qz_kstate_lock 2 || return 0
@@ -618,7 +634,7 @@ _gd_kernel_fast() {
 	qz_kstate_unlock
 	RA_DRY=0
 	((${#RA_FIXED[@]})) || return 0
-	ms=$(($(_gd_ms) - t0))
+	ms=$(((${EPOCHREALTIME/[.,]/} - t0) / 1000))
 	if ((GD_DRY)); then
 		gd_event kernel fastpath drift "would put back ${RA_FIXED[*]}"
 		return 0
@@ -798,7 +814,7 @@ _gd_dns_emergency() {
 # step 1): the system resolver must still point at it first.
 _gd_dns_light() { # -> rc 1 + the reason on stdout
 	local first
-	first=$(dz_first_ns "$(dz_path "$DZ_RESOLV")")
+	first=$(dz_first_ns "$QZOP_DZ_ROOT$DZ_RESOLV")
 	if [[ "$first" != 127.0.0.1 ]]; then
 		echo "resolv.conf first ns ${first:-none}"
 		return 1
@@ -811,16 +827,18 @@ _gd_check_dns() {
 		gd_last dns - "not managed by qzop"
 		return 0
 	fi
-	local g emerg why rc=0 seen
-	emerg=$(gd_x_get dns.svc emergency)
+	local g emerg why rc=0 seen up=1
+	r_gd_x dns.svc emergency
+	emerg=$REPLY
 	# 1) the cache itself
-	if ! qz_svc_active dnsmasq && qz_svc_pending dnsmasq; then
+	qz_svc_active dnsmasq || up=0
+	if ((!up)) && qz_svc_pending dnsmasq; then
 		# at boot its start job waits for network-online.target (up to 120 s on
 		# Ubuntu 26.04): systemd is on it
 		gd_last dns drift "dnsmasq is being started by systemd (job queued)"
 		return 0
 	fi
-	if ! qz_svc_active dnsmasq || ! _gd_dns_answers; then
+	if ((!up)) || ! _gd_dns_answers; then
 		_gd_key_add dns.svc
 		seen=$((${GD_STREAK[dns.svc]:-0} + 1))
 		GD_STREAK[dns.svc]=$seen
@@ -875,7 +893,8 @@ _gd_check_dns() {
 	# QZOP_GUARD_DNS_VERIFY s, while a drift is being confirmed, or when the
 	# light check sees a problem.
 	local vat light="" okmsg="cache answers, resolv.conf/x-ui in sync"
-	vat=$(gd_x_get dns.verify at)
+	r_gd_x dns.verify at
+	vat=$REPLY
 	# a half-open breaker is waiting for exactly this answer: look now, not
 	# up to half an hour later
 	local half=0
@@ -922,13 +941,15 @@ _gd_check_dns() {
 	fi
 	GD_STREAK[dns]=0
 	# only the full verify proves health (the light check sees two facts)
-	if [[ "$(gd_x_get dns.verify at)" == "$GD_NOW" ]] && ((rc == 0)); then
+	r_gd_x dns.verify at
+	if [[ "$REPLY" == "$GD_NOW" ]] && ((rc == 0)); then
 		gd_x_set dns uplink ""
 		_gd_healthy dns
 	fi
 	# 4) periodic upstream re-benchmark, 2-of-3 before a switch
 	local last now_set cur_set val
-	last=$(gd_x_get dns.bench at)
+	r_gd_x dns.bench at
+	last=$REPLY
 	if ((!GD_DRY && GD_NOW - ${last:-0} >= QZOP_GUARD_DNS_BENCH)); then
 		gd_x_set dns.bench at "$GD_NOW"
 		read -r now_set cur_set <<<"$( (
@@ -1004,14 +1025,16 @@ _gd_check_tunnels() {
 		act=${BH[$id/active]:-}
 		sub=${BH[$id/sub]:-}
 		rst=${BH[$id/restarts]:-0}
-		prev=$(gd_x_get "$k" nrst)
+		r_gd_x "$k" nrst
+		prev=$REPLY
 		d=0
 		is_uint "$rst" && is_uint "$prev" && ((rst >= prev)) && d=$((rst - prev))
 		[[ -n "$prev" || "$rst" != 0 ]] && gd_x_set "$k" nrst "$rst"
 		why=$(gd_tunnel_bad "$v" "$act" "$sub" "$d")
 		if [[ -z "$why" ]]; then
 			[[ -n "${GD_STREAK[$k]+x}" ]] && GD_STREAK[$k]=0
-			[[ -n "$(gd_x_get "$k" collides)" ]] && gd_x_set "$k" collides ""
+			r_gd_x "$k" collides
+			[[ -z "$REPLY" ]] || gd_x_set "$k" collides ""
 			continue
 		fi
 		# A leftover unit whose interface (or config file) a running tunnel
@@ -1067,7 +1090,8 @@ _gd_check_tunnels() {
 # the same target came out of 2 of the last 3 probes.
 _gd_check_pmtu() {
 	local last line u act new val k g
-	last=$(gd_x_get pmtu at)
+	r_gd_x pmtu at
+	last=$REPLY
 	((!GD_DRY && GD_NOW - ${last:-0} >= QZOP_GUARD_PMTU)) || return 0
 	gd_x_set pmtu at "$GD_NOW"
 	while IFS=$'\t' read -r u act new; do
@@ -1107,7 +1131,8 @@ _gd_journal_cap() {
 _gd_check_disk() {
 	local pct st active g before after cap ok=1 freed
 	pct=$(m_get disk/root_used_pct)
-	active=$(gd_x_get disk.pressure active)
+	r_gd_x disk.pressure active
+	active=$REPLY
 	st=$(gd_disk_state "$pct" "${active:-0}")
 	case "$st" in
 	act)
@@ -1190,6 +1215,26 @@ One closed-loop pass of qzop-guardian (what qzop-guardian.timer runs).
 EOF
 }
 
+# Where a tick spends its time, for the run log: the measurement is 2 s by
+# design, and a wall time far above the CPU time means the host kept it waiting
+# (a busy CPU, a slow disk), not that qzop worked.
+GD_LAPS="" GD_LAP_AT=0
+gd_lap() { # NAME: the time since the previous call was spent on NAME
+	local now=${EPOCHREALTIME/[.,]/}
+	GD_LAPS+=" $1=$(((now - GD_LAP_AT) / 1000))"
+	GD_LAP_AT=$now
+}
+r_gd_timing() { # -> REPLY
+	local l
+	local -a f=()
+	r_line /proc/$$/stat
+	l=${REPLY##*) }
+	read -r -a f <<<"$l"
+	# utime stime cutime cstime: this shell and every process it waited for
+	printf -v REPLY 'tick timing: %d ms, %d ms of them on the CPU;%s' $(((GD_LAP_AT - GD_T0) / 1000)) \
+		$(((f[11] + f[12] + f[13] + f[14]) * 1000 / QZ_CLK_TCK)) "$GD_LAPS"
+}
+
 guardian_tick_main() {
 	local only=$QZOP_GUARD_CHECKS c
 	GD_DRY=0
@@ -1211,9 +1256,10 @@ guardian_tick_main() {
 	done
 	require_root --guardian-tick
 	GD_T0=${EPOCHREALTIME/[.,]/} # how long a tick takes goes into the JSON document
+	GD_LAP_AT=$GD_T0 GD_LAPS=""
 	qz_enable_file_log
 	mkdir -p -- "$QZOP_GD_STATE_DIR" && chmod 0700 -- "$QZOP_GD_STATE_DIR"
-	GD_NOW=$(date +%s)
+	GD_NOW=$EPOCHSECONDS
 	GD_TICK="$GD_NOW-$$"
 	GD_LAST=() GD_DEADMAN=0
 	if ! qz_lock_try; then
@@ -1225,7 +1271,7 @@ guardian_tick_main() {
 		} | qz_write_file "$(gd_last_file)" 0644
 		return 0
 	fi
-	rm -f -- "$QZOP_GD_STATE_DIR/deadman"
+	[[ ! -e "$QZOP_GD_STATE_DIR/deadman" ]] || rm -f -- "$QZOP_GD_STATE_DIR/deadman"
 	gd_state_load
 	# a --tune-dns killed mid-install (kill -9, power loss) can leave its
 	# temporary policy-rc.d behind, which blocks every package's service
@@ -1235,17 +1281,21 @@ guardian_tick_main() {
 		gd_event dns.svc heal policy-rc.d "removed a stale $DZ_POLICY_RC left by an interrupted --tune-dns"
 	fi
 	GD_SSH0=$(gd_ssh_ports)
+	gd_lap ssh
 	if [[ ",$only," == *,kernel,* ]]; then
 		_gd_kernel_fast
 		((GD_DRY)) || kz_softnet_record
 		((GD_DRY)) || kz_net_record
 		((GD_DRY)) || nq_record
 	fi
+	gd_lap samples
 	AUDIT_SILENT=1
 	((GD_DRY)) || tm_guardian_begin
 	audit_collect 2 >/dev/null 2>&1
+	gd_lap measure
 	((GD_DRY)) || tm_guardian_measured
-	printf '\n=== tick %s (%s) ===\n' "$GD_TICK" "$(date -Is)" >>"$(gd_runlog_file)" 2>/dev/null || true
+	gd_lap records
+	printf '\n=== tick %s (%(%Y-%m-%dT%H:%M:%S%z)T) ===\n' "$GD_TICK" -1 >>"$(gd_runlog_file)" 2>/dev/null || true
 	for c in ${only//,/ }; do
 		case "$c" in
 		kernel) _gd_check_kernel ;;
@@ -1254,6 +1304,7 @@ guardian_tick_main() {
 		disk) _gd_check_disk ;;
 		*) log_warn "guardian: unknown check '$c'" ;;
 		esac
+		gd_lap "$c"
 	done
 	# a detection-only pass leaves the guardian's memory (streaks, timers,
 	# breakers) exactly as it was
@@ -1285,7 +1336,11 @@ guardian_tick_main() {
 		esac
 		log_info "guardian: ${s//$'\t'/ | }"
 	done
+	gd_lap save
 	((GD_DRY)) || tm_guardian_write
+	gd_lap document
+	r_gd_timing
+	printf '%s\n' "$REPLY" >>"$(gd_runlog_file)" 2>/dev/null || true
 	return 0
 }
 

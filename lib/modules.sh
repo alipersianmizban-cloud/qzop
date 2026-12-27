@@ -61,6 +61,8 @@ qz_module_by_flag() {
 
 # Runner mode, visible to modules: apply | dry-run | verify
 QZ_MOD_MODE=apply
+# shellcheck disable=SC2034  # read by the modules
+QZ_VERIFY_QUIET=0 # 1 = the guardian: it reads the FAIL rows, nobody the others
 
 # 1 while lib/converge.sh plans and applies. The modules then only add what is
 # missing or of an older qzop, and keep every value an earlier run saved:
