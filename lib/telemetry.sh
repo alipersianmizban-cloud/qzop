@@ -87,9 +87,17 @@ _tm_btime() { # -> TM_BTIME: Unix time of the boot
 # ===========================================================================
 # The measurement window: raw counters where it opens and where it closes
 # ===========================================================================
+TM_UP0=0 TM_ELAPSED="" # uptime at the first sample; seconds between the two
 tm_sample() { # 0|1
 	local -a l=()
 	local out="" s f
+	r_uptime
+	if (($1 == 0)); then
+		TM_UP0=$REPLY TM_ELAPSED=""
+	else
+		r_calc 2 "$REPLY" - "$TM_UP0"
+		fcmp "$REPLY" "<=" 0 || TM_ELAPSED=$REPLY
+	fi
 	for s in softnet:/proc/net/softnet_stat snmp:/proc/net/snmp netstat:/proc/net/netstat stat:/proc/stat dev:/proc/net/dev; do
 		f=${s#*:}
 		l=()
@@ -182,8 +190,10 @@ tm_counters() {
 				delta(o ".live_delta.softnet_packets", P[0, c], P[1, c]); delta(o ".live_delta.softnet_dropped", D[0, c], D[1, c]); delta(o ".live_delta.softnet_squeezed", Q[0, c], Q[1, c])
 			}
 			pct(o ".live_delta.softirq_pct", SI[1, c] - SI[0, c], T[1, c] - T[0, c])
+			t = T[1, c] - T[0, c]; if (t > 0 && (x = (SI[1, c] - SI[0, c]) * 100 / t) >= sib) { sib = x; anyc = 1 }
 			pct(o ".live_delta.idle_pct", ID[1, c] - ID[0, c], T[1, c] - T[0, c])
 		}
+		if (anyc) printf "live_delta.cpu.busiest_softirq_pct\t%.1f\n", sib
 		if (1 in Pt) {
 			out("boot_cumulative.softnet.packets", Pt[1]); out("boot_cumulative.softnet.dropped", Dt[1]); out("boot_cumulative.softnet.squeezed", Qt[1])
 			delta("live_delta.softnet.packets", Pt[0], Pt[1]); delta("live_delta.softnet.dropped", Dt[0], Dt[1]); delta("live_delta.softnet.squeezed", Qt[0], Qt[1])
@@ -201,6 +211,7 @@ tm_counters() {
 			o = "interfaces." I[dev]
 			if (seen[1, dev]) for (i = 1; i <= m; i++) {
 				out(o ".boot_cumulative." F[i], NV[1, dev, F[i]])
+				if (F[i] ~ /packets/) delta(o ".live_delta." F[i], NV[0, dev, F[i]], NV[1, dev, F[i]])
 				if (F[i] ~ /bytes|packets/) rate(o ".live_delta." F[i] "_per_s", NV[0, dev, F[i]], NV[1, dev, F[i]])
 				else delta(o ".live_delta." F[i], NV[0, dev, F[i]], NV[1, dev, F[i]])
 			}
@@ -346,6 +357,8 @@ tm_sec_role() { # [M]
 	[[ "$r" == mixed* ]] && r=mixed
 	tm_put host.role "$r"
 	tm_m host.role_confidence role/confidence
+	case "$r" in iran-relay) r=relay ;; kharej-exit) r=foreign ;; esac
+	tm_put host.role_class "$r"
 	[[ "$TM_KIND" == audit ]] || return 0
 	for ((k = 1; k <= 24; k++)); do
 		[[ -n "${M[role/signals/$k]+x}" ]] || break
@@ -411,7 +424,10 @@ _tm_rx_queues() {
 	for n in "${!TM_IFS[@]}"; do
 		[[ "${TM_IFS[n]}" == "$NQ_DEV" ]] || continue
 		p=interfaces.$n
-		((${#W_NQ[@]} == 0)) || tm_put "$p.state.rx_queues_active" "${#W_NQ[@]}"
+		if ((${#W_NQ[@]})); then
+			tm_put "$p.state.rx_queues_active" "${#W_NQ[@]}"
+			tm_put "$p.live_delta.rx_no_descriptor" "$NQ_LOST"
+		fi
 		tm_put "$p.state.rx_loss_cause" "${NQ_VERDICT#-}"
 		i=0
 		for row in "${W_NQ[@]}"; do
@@ -480,7 +496,7 @@ tm_sec_network() { # [M] interfaces and every counter of the window
 		fi
 	done
 	if [[ -n "${NQ_DEV:-}" ]]; then _tm_rx_queues; fi
-	v=$(tm_counters "${TM_IFS[*]}" "$W_ELAPSED" <<<"${TM_SAMPLE[0]}${TM_SAMPLE[1]}")
+	v=$(tm_counters "${TM_IFS[*]}" "${TM_ELAPSED:-$W_ELAPSED}" <<<"${TM_SAMPLE[0]}${TM_SAMPLE[1]}")
 	# the root qdisc per interface is the first one listed for it
 	v+=$'\n'$(awk -F'\t' '$1 ~ /^interfaces\.[0-9]+\.queues\.0\.kind$/ { split($1, a, "."); print "interfaces." a[2] ".config.qdisc\t" $2 }' <<<"$v")
 	while IFS= read -r s; do [[ -z "$s" ]] || printf '%s\n' "$s" >&"$TM_FD"; done <<<"$v"
@@ -645,6 +661,7 @@ tm_sec_dns() {
 	tm_put config.dns.cache_size "$(dz_stat cache_size "$st")"
 	tm_put boot_cumulative.dns.answered_from_cache "$l"
 	tm_put boot_cumulative.dns.forwarded "$f"
+	if is_uint "$l" && is_uint "$f"; then tm_put state.dns.queries_total $((l + f)); fi
 	if ! _tm_dns_stale_on; then
 		tm_put boot_cumulative.dns.stale_answers 0
 		_tm_dns_pct "$l" "$f" 0
@@ -744,10 +761,132 @@ tm_sec_xray() { # [M]
 	return 0
 }
 
+# When each Backhaul unit was last started again, and how its run before that
+# ended -> TM_RUN[UNIT] = "START/EXIT<TAB>RESTART<TAB>AT<TAB>REASON<TAB>CODE<TAB>SIGNAL"
+# ("-" = not known). systemd forgets an exit when it starts the unit again; from
+# then on only the journal has it. It is asked once per start, for all units
+# that started since the last look together, and the guardian keeps the answer:
+# a tick in which no tunnel started asks nothing. Read-only for the units.
+declare -gA TM_RUN=()
+_tm_runs_file() { printf '%s/tunnel-runs.tsv\n' "${QZOP_GD_STATE_DIR:-/var/lib/qzop/guardian}"; }
+_tm_runs() {
+	local boot id l key st ex at why code sig f old="" new="" re
+	local -a ask=()
+	local -A had=()
+	TM_RUN=()
+	_tm_rd boot /proc/sys/kernel/random/boot_id
+	f=$(_tm_runs_file)
+	{
+		IFS= read -r l && old=$l$'\n'
+		# of another boot: systemd's clock began again, too
+		[[ "$l" == "# $boot" ]] && while IFS= read -r l; do
+			old+=$l$'\n'
+			had[${l%%$'\t'*}]=${l#*$'\t'}
+		done
+	} 2>/dev/null <"$f" || true
+	for id in "${BH_IDS[@]}"; do
+		st=${BH[$id/start_us]:-0} ex=${BH[$id/exit_us]:-0}
+		if [[ "$id" != *.service ]] || ! is_uint "$st" || ! is_uint "$ex" || ((st == 0)); then continue; fi
+		key=$st/$ex l=${had[$id]:-}
+		if [[ "${l%%$'\t'*}" == "$key" ]]; then
+			TM_RUN[$id]=$l
+			continue
+		fi
+		re=- at=- why=- code=- sig=-
+		if [[ -n "$l" ]]; then
+			IFS=$'\t' read -r _ re at why code sig <<<"$l"
+			# the same run, and it has ended: it was started again when it was
+			[[ "${l%%/*}" == "$st" ]] || re=$((TM_BTIME + st / 1000000))
+		elif [[ "${BH[$id/restarts]:-0}" != 0 ]]; then
+			re=$((TM_BTIME + st / 1000000))
+		fi
+		if ((ex >= st)); then # not running: systemd still knows
+			at=$((TM_BTIME + ex / 1000000)) code=${BH[$id/exit_status]:--} sig=-
+			why=$(_tm_reason "${BH[$id/result]:-}")
+			# 1 = it exited, 2 and 3 = a signal ended it
+			[[ "${BH[$id/exit_code]:-}" == 1 ]] || { sig=$(_tm_signal "$code") code=-; }
+		else
+			ask+=("$id")
+		fi
+		TM_RUN[$id]="$key"$'\t'"$re"$'\t'"$at"$'\t'"$why"$'\t'"$code"$'\t'"$sig"
+	done
+	if ((${#ask[@]})); then
+		while IFS=$'\t' read -r id at why code sig; do
+			[[ -n "${TM_RUN[$id]:-}" ]] || continue
+			[[ "$sig" == - ]] || sig=$(_tm_signal "$sig")
+			key=${TM_RUN[$id]%%$'\t'*}
+			# it ran before in this boot: this start was a restart
+			TM_RUN[$id]="$key"$'\t'"$((TM_BTIME + ${key%/*} / 1000000))"$'\t'"$at"$'\t'"$(_tm_reason "$why")"$'\t'"$code"$'\t'"$sig"
+		done < <(_tm_journal_exits "${ask[@]}" | tm_exits)
+	fi
+	((TM_SAVE)) || return 0
+	new="# $boot"$'\n'
+	for id in "${BH_IDS[@]}"; do [[ -z "${TM_RUN[$id]:-}" ]] || new+=$id$'\t'${TM_RUN[$id]}$'\n'; done
+	[[ "$new" == "$old" ]] || printf '%s' "$new" | qz_write_file "$f" 0600 || true
+	return 0
+}
+_tm_journal_exits() { # UNIT...: systemd's own messages of this boot about them, oldest first
+	local u
+	local -a m=()
+	have journalctl || return 0
+	for u; do m+=("UNIT=$u"); done
+	# started, a process of it exited, failed, ended without an error, stopped
+	# (sd-messages.h). A live document has no time for a journal that is slow.
+	run_to "$((TM_SAVE ? 5 : 1))" journalctl -q --no-pager -b -n 600 -o export \
+		--output-fields=UNIT,MESSAGE_ID,COMMAND,EXIT_CODE,EXIT_STATUS,UNIT_RESULT _PID=1 "${m[@]}" \
+		MESSAGE_ID=39f53479d3a045ac8e11786248231fbf MESSAGE_ID=98e322203f7a4ed290d09fe03c09fe15 \
+		MESSAGE_ID=d9b373ed55a64feb8242e02dbe79a49c MESSAGE_ID=7ad2d189f7e94e70a38c781354912448 \
+		MESSAGE_ID=9d1aaa27d60140bd96365438aad20286 2>/dev/null || true
+}
+# tm_exits < journal export format -> "UNIT<TAB>AT<TAB>RESULT<TAB>CODE|-<TAB>SIGNAL NUMBER|-"
+# for every unit with a run that has ended: its last one. A stop on request is
+# "success": systemd reports the exit of a process only when it was none.
+tm_exits() {
+	awk '
+		{ p = index($0, "="); if (p) { F[substr($0, 1, p - 1)] = substr($0, p + 1); next } }
+		NF == 0 { rec() }
+		END { rec() }
+		function rec(   u, m) {
+			u = F["UNIT"]; m = F["MESSAGE_ID"]
+			if (u != "") {
+				if (m ~ /^39f5/) ended[u] = 0
+				else if (m ~ /^98e3/) {
+					# ExecStartPre and the like have a process of their own
+					if (F["COMMAND"] == "" || F["COMMAND"] == "ExecStart") {
+						x = (F["EXIT_CODE"] == "exited")
+						set(u, x ? "exit-code" : (F["EXIT_CODE"] == "dumped") ? "core-dump" : "signal", x ? F["EXIT_STATUS"] : "-", x ? "-" : F["EXIT_STATUS"])
+					}
+				}
+				else if (m ~ /^d9b3/) { if (ended[u]) R[u] = F["UNIT_RESULT"]; else set(u, F["UNIT_RESULT"], "-", "-") }
+				else if (m ~ /^(7ad2|9d1a)/ && !ended[u]) set(u, "success", "-", "-")
+			}
+			split("", F)
+		}
+		function set(u, r, c, s) {
+			if (!(u in A)) O[++n] = u
+			A[u] = substr(F["__REALTIME_TIMESTAMP"], 1, length(F["__REALTIME_TIMESTAMP"]) - 6)
+			R[u] = r; C[u] = c; S[u] = s; ended[u] = 1
+		}
+		function out(   i, u) { for (i = 1; i <= n; i++) { u = O[i]; print u "\t" A[u] "\t" R[u] "\t" C[u] "\t" S[u] } }
+		END { out() }'
+}
+_tm_reason() { # systemd's Result
+	case "$1" in
+	success) echo clean ;;
+	exit-code | signal | core-dump | oom-kill | watchdog | timeout | start-limit-hit | protocol | resources) echo "$1" ;;
+	"") echo - ;;
+	*) echo other ;;
+	esac
+}
+_tm_signal() { # NUMBER -> its name
+	local s
+	is_uint "$1" && s=$(kill -l "$1" 2>/dev/null) && [[ -n "$s" ]] && echo "SIG${s#SIG}" || echo -
+}
+
 # One entry per unit. Everything is looked up by the exact unit name and the
 # exact interfaces this unit owns, never by a pattern.
 tm_sec_tunnels() { # [M]
-	local id p n=0 k v i mss="" en pid
+	local id p n=0 k v i mss="" en pid at why code sig
 	local -a ifs=()
 	bh_tally
 	tm_put state.tunnels.live "$BH_N_LIVE"
@@ -764,6 +903,7 @@ tm_sec_tunnels() { # [M]
 		}
 	fi
 	[[ "$mss" != '!cut' ]] || tm_err tunnels deadline "nft did not answer in time: the MSS clamps are not known"
+	_tm_runs
 	for id in "${BH_IDS[@]}"; do
 		p=tunnels.$n
 		n=$((n + 1))
@@ -797,6 +937,14 @@ tm_sec_tunnels() { # [M]
 		fi
 		v=${BH[$id/collides]:-}
 		tm_put "$p.state.leftover_of" "${v#* }"
+		if [[ -n "${TM_RUN[$id]:-}" ]]; then
+			IFS=$'\t' read -r _ v at why code sig <<<"${TM_RUN[$id]}"
+			tm_put "$p.state.last_restart_unix" "${v#-}"
+			tm_put "$p.state.last_exit.at_unix" "${at#-}"
+			tm_put "$p.state.last_exit.reason" "${why#-}"
+			tm_put "$p.state.last_exit.code" "${code#-}"
+			tm_put "$p.state.last_exit.signal" "${sig#-}"
+		fi
 		tm_put "$p.boot_cumulative.restarts" "${BH[$id/restarts]:-}"
 
 		read -r -a ifs <<<"${BH[$id/ifaces]:-}"
@@ -804,23 +952,30 @@ tm_sec_tunnels() { # [M]
 		((${#ifs[@]})) || continue
 		_tm_rd v "/sys/class/net/${ifs[0]}/mtu"
 		tm_put "$p.state.mtu" "$v"
-		local rb=0 tb=0 rd=0 td=0 crb=0 ctb=0 crd=0 ctd=0 s
+		local rb=0 tb=0 rp=0 tp=0 rd=0 td=0 crb=0 ctb=0 crp=0 ctp=0 crd=0 ctd=0 s
 		for i in "${ifs[@]}"; do
 			s=/sys/class/net/$i/statistics
 			rb=$((rb + ${W_RX_BPS[$i]:-0})) tb=$((tb + ${W_TX_BPS[$i]:-0}))
+			rp=$((rp + ${W_RX_PPS[$i]:-0})) tp=$((tp + ${W_TX_PPS[$i]:-0}))
 			rd=$((rd + ${W_RX_DROP[$i]:-0})) td=$((td + ${W_TX_DROP[$i]:-0}))
 			_tm_rd v "$s/rx_bytes" && crb=$((crb + ${v:-0}))
 			_tm_rd v "$s/tx_bytes" && ctb=$((ctb + ${v:-0}))
+			_tm_rd v "$s/rx_packets" && crp=$((crp + ${v:-0}))
+			_tm_rd v "$s/tx_packets" && ctp=$((ctp + ${v:-0}))
 			_tm_rd v "$s/rx_dropped" && crd=$((crd + ${v:-0}))
 			_tm_rd v "$s/tx_dropped" && ctd=$((ctd + ${v:-0}))
 		done
 		tm_put "$p.live_delta.rx_bytes_per_s" "$rb"
 		tm_put "$p.live_delta.tx_bytes_per_s" "$tb"
+		tm_put "$p.live_delta.rx_packets_per_s" "$rp"
+		tm_put "$p.live_delta.tx_packets_per_s" "$tp"
 		tm_put "$p.live_delta.rx_dropped" "$rd"
 		tm_put "$p.live_delta.tx_dropped" "$td"
 		tm_put "$p.boot_cumulative.counted_from" interface_creation
 		tm_put "$p.boot_cumulative.rx_bytes" "$crb"
 		tm_put "$p.boot_cumulative.tx_bytes" "$ctb"
+		tm_put "$p.boot_cumulative.rx_packets" "$crp"
+		tm_put "$p.boot_cumulative.tx_packets" "$ctp"
 		tm_put "$p.boot_cumulative.rx_dropped" "$crd"
 		tm_put "$p.boot_cumulative.tx_dropped" "$ctd"
 		if ! have nft || [[ "$mss" == '!cut' ]]; then continue; fi
@@ -842,13 +997,55 @@ tm_mss_of() {
 		END { print on + 0, (a == "" ? "-" : a), (b == "" ? "-" : b) }'
 }
 
+# tm_since ID...: when the guardian first saw each of them -> TM_SINCE[ID]. One
+# that is away for a few ticks (a load that comes and goes) keeps its time.
+# File: "ID<TAB>FIRST SEEN<TAB>GONE SINCE|0"; written when something changed. At
+# most TM_FIND_KEEP lines: those that are away go first. A live document reads it and writes nothing.
+TM_FIND_GAP=900 TM_FIND_KEEP=96
+declare -gA TM_SINCE=()
+_tm_find_file() { printf '%s/findings.tsv\n' "${QZOP_GD_STATE_DIR:-/var/lib/qzop/guardian}"; }
+tm_since() {
+	local id first gone old="" new="" n=0 f now=$EPOCHSECONDS
+	local -A is=()
+	TM_SINCE=()
+	for id; do is[$id]=1; done
+	f=$(_tm_find_file)
+	# the lines keep their order: that of the findings changes with their numbers
+	while IFS=$'\t' read -r id first gone; do
+		if [[ -z "$id" || -n "${TM_SINCE[$id]:-}" ]] || ! is_uint "$first" || ! is_uint "$gone"; then continue; fi
+		old+=$id$'\t'$first$'\t'$gone$'\n'
+		((first <= now)) || first=$now # the clock was set back
+		((gone == 0 || now - gone <= TM_FIND_GAP)) || continue
+		if [[ -n "${is[$id]:-}" ]]; then
+			TM_SINCE[$id]=$first
+			new+=$id$'\t'$first$'\t'0$'\n'
+		elif ((n < TM_FIND_KEEP - $#)); then
+			((gone)) || gone=$now
+			new+=$id$'\t'$first$'\t'$gone$'\n'
+			n=$((n + 1))
+		fi
+	done 2>/dev/null <"$f" || true
+	((TM_SAVE)) || return 0
+	for id; do
+		[[ -z "${TM_SINCE[$id]:-}" ]] || continue
+		TM_SINCE[$id]=$now
+		new+=$id$'\t'$now$'\t'0$'\n'
+	done
+	[[ "$new" == "$old" ]] || printf '%s' "$new" | qz_write_file "$f" 0600 || true
+	return 0
+}
+
 tm_sec_health() { # [M] the score needs every section before it
-	local nc=0 nw=0 ni=0 i=0 cat pts sev title rec code
+	local nc=0 nw=0 ni=0 i=0 cat pts sev title rec code id
+	local -a ids=()
 	tm_put health.score "$SCORE_TOTAL"
 	tm_put health.grade "$SCORE_GRADE"
-	while IFS='|' read -r cat pts sev title rec _ code; do
+	while IFS='|' read -r cat pts sev title rec _ code id; do
 		[[ -n "$cat" ]] || continue
 		case "$sev" in CRIT) nc=$((nc + 1)) ;; WARN) nw=$((nw + 1)) ;; *) ni=$((ni + 1)) ;; esac
+		id=$code${id:+:$id}
+		ids+=("$id")
+		tm_put "findings.$i.id" "$id"
 		tm_put "findings.$i.code" "$code"
 		tm_put "findings.$i.severity" "$sev"
 		tm_put "findings.$i.category" "$cat"
@@ -857,6 +1054,8 @@ tm_sec_health() { # [M] the score needs every section before it
 		[[ "$TM_KIND" != audit ]] || tm_put "findings.$i.recommendation" "$rec"
 		i=$((i + 1))
 	done < <(sorted_findings)
+	tm_since "${ids[@]}"
+	for i in "${!ids[@]}"; do tm_put "findings.$i.since_unix" "${TM_SINCE[${ids[i]}]:-}"; done
 	tm_put health.critical "$nc"
 	tm_put health.warning "$nw"
 	tm_put health.info "$ni"
@@ -906,13 +1105,48 @@ _tm_interval() { # -> the timer's period in seconds
 	is_uint "$v" && echo $((v * 60))
 	return 0
 }
+# An integer of the guardian's last document -> REPLY, "" when there is none.
+# No process: every tick and every live document asks.
+_tm_last_doc() { # FIELD
+	local text=""
+	{ IFS= read -r -d '' text <"$QZOP_STATUS_FILE"; } 2>/dev/null || true
+	if [[ "$text" =~ \"$1\":\ ?([0-9]+) ]]; then REPLY=${BASH_REMATCH[1]}; else REPLY=""; fi
+}
+_tm_tick_times() { # LAST-TICK STATUS TIMER-ACTIVE: for a live document
+	local v
+	_tm_last_doc last_tick_unix
+	if [[ "$REPLY" == "$1" ]]; then
+		_tm_last_doc last_tick_duration_ms
+		tm_put state.guardian.last_tick_duration_ms "$REPLY"
+		_tm_last_doc next_tick_unix
+	elif [[ "$2" == busy ]]; then # that tick ended at once and wrote no document
+		v=$(_tm_interval)
+		REPLY=${v:+$(($1 + v))}
+	else
+		return 0
+	fi
+	(($3)) && tm_put state.guardian.next_tick_unix "$REPLY"
+	return 0
+}
+# When the timer is due again -> REPLY. It counts from the end of the service it
+# starts, and that end is now.
+_tm_next_tick() { # INTERVAL
+	if [[ "${SYSTEMD_EXEC_PID:-}" == "$$" ]]; then
+		REPLY=${1:+$((EPOCHSECONDS + $1))}
+		return 0
+	fi
+	# a tick by hand does not move the timer
+	_tm_last_doc next_tick_unix
+	((${REPLY:-0} > EPOCHSECONDS)) || REPLY=""
+}
 tm_sec_guardian() {
-	local f=/etc/systemd/system/${GD_TIMER:-qzop-guardian.timer} v ck st ep det i=0 k now
+	local f=/etc/systemd/system/${GD_TIMER:-qzop-guardian.timer} v ck st ep det i=0 k now on=0
 	tm_put config.guardian.fast_path "${QZOP_GUARD_FAST:-1}"
 	if [[ -f "$f" ]]; then
 		tm_put config.guardian.installed 1
 		tm_put config.guardian.interval_s "$(_tm_interval)"
-		if qz_svc_active "${f##*/}"; then tm_put state.guardian.timer_active 1; else tm_put state.guardian.timer_active 0; fi
+		if qz_svc_active "${f##*/}"; then on=1; fi
+		tm_put state.guardian.timer_active "$on"
 	else
 		tm_put config.guardian.installed 0
 		tm_put state.guardian.timer_active 0
@@ -924,6 +1158,8 @@ tm_sec_guardian() {
 		if [[ "$ck" == tick ]]; then
 			tm_put state.guardian.last_tick_unix "$ep"
 			tm_put state.guardian.last_tick_status "$st"
+			# the guardian itself: tm_assemble, when it is about to end
+			((TM_SAVE)) || _tm_tick_times "$ep" "$st" "$on"
 			continue
 		fi
 		[[ "$st" == - ]] && st=unmanaged
@@ -1033,6 +1269,7 @@ _tm_window() { # 0 = opens, found = the tunnels are known, 1 = closed
 	else
 		tm_sample 1
 		printf '!at\t%s\n' "$EPOCHSECONDS" >&"$TM_FD"
+		tm_put live_delta.window_s "$TM_ELAPSED"
 	fi
 	return 0
 }
@@ -1102,9 +1339,42 @@ _tm_kill() {
 	TM_PGID=""
 }
 
+# tm_config_hash < records -> 16 hex digits: the same settings give the same
+# hash, on every tick, in both documents and after a reboot. Of the document's
+# own fields, by name, sorted: the config.* groups, tunnels[].config of every
+# unit, and name, MTU and queue length of the uplink. Left out is what is no
+# setting (tcp_mem and conntrack_max are the kernel's, from the free memory at
+# boot; cache_size and rings need an answer that can be late; the reason texts).
+# Nothing secret: no token is ever in a record.
+tm_config_hash() {
+	local h
+	read -r h _ < <(LC_ALL=C awk -F'\t' '
+		$1 ~ /^config\./ {
+			if ($1 !~ /^config\.(kernel\.(tcp_mem_|conntrack_max)|dns\.cache_size|log_caps\.reason)/) L[++n] = $1 "=" $2
+			next
+		}
+		match($1, /^(tunnels|interfaces)\.[0-9]+\./) {
+			o = substr($1, 1, RLENGTH); f = substr($1, RLENGTH + 1)
+			if (f == "unit" || f == "name") { N[o] = $2; next }
+			if (f == "role") { UP[o] = ($2 == "uplink"); next }
+			if (o ~ /^t/ ? f ~ /^config\./ : f ~ /^config\.(mtu|txqueuelen)$/) { K[++m] = o; V[m] = f "=" $2 }
+		}
+		END {
+			for (o in UP) if (UP[o]) L[++n] = "uplink=" N[o]
+			for (i = 1; i <= m; i++) {
+				o = K[i]
+				if (o ~ /^t/) { if (N[o] ~ /\.service$/) L[++n] = "tunnel " N[o] " " V[i] }
+				else if (UP[o]) L[++n] = "uplink " V[i]
+			}
+			for (i = 2; i <= n; i++) { x = L[i]; for (j = i - 1; j && L[j] > x; j--) L[j + 1] = L[j]; L[j + 1] = x }
+			for (i = 1; i <= n; i++) print L[i]
+		}' | sha256sum 2>/dev/null) || true
+	printf '%s\n' "${h:0:16}"
+}
+
 # tm_assemble KIND SOURCE START_MS < collector lines -> the document; rc 3 = partial
 tm_assemble() {
-	local kind=$1 src=$2 t0=$3 l s c d k at="" ended=0 now ne=0 iso
+	local kind=$1 src=$2 t0=$3 l s c d k at="" ended=0 now ne=0 iso bad=" " timer=0
 	local -a out=() w=()
 	local -A need=()
 	while IFS= read -r l; do
@@ -1116,8 +1386,10 @@ tm_assemble() {
 		'!err'*)
 			IFS=$'\t' read -r _ s c d <<<"$l"
 			out+=("errors.$ne.section"$'\t'"$s" "errors.$ne.code"$'\t'"$c" "errors.$ne.detail"$'\t'"$d")
-			ne=$((ne + 1))
+			ne=$((ne + 1)) bad+="$s "
 			;;
+		'live_delta.window_s'*) TM_WINDOW=${l#*$'\t'} && out+=("$l") ;;
+		'state.guardian.timer_active'*1) timer=1 && out+=("$l") ;;
 		*$'\t'*) out+=("$l") ;;
 		esac
 	done
@@ -1128,7 +1400,7 @@ tm_assemble() {
 	for s in config guardian dns dns_stale host role kernel network kernel_log sockets logins probes xray tunnels health; do
 		[[ -n "${need[$s]:-}" ]] || continue
 		out+=("errors.$ne.section"$'\t'"$s" "errors.$ne.code"$'\t'"$c" "errors.$ne.detail"$'\t'"$d")
-		ne=$((ne + 1))
+		ne=$((ne + 1)) bad+="$s "
 	done
 	if ((!ended && ne == 0)); then
 		out+=("errors.0.section"$'\t'collector "errors.0.code"$'\t'"$c" "errors.0.detail"$'\t'"$d")
@@ -1154,7 +1426,19 @@ tm_assemble() {
 			for s in "${!w[@]}"; do out+=("converge.${k}_steps.$s"$'\t'"${w[s]}"); done
 		done
 	fi
-	[[ "$src" == guardian ]] && out+=("refresh_interval_s"$'\t'"$(_tm_interval)")
+	# half of the settings would give another hash: better none
+	if [[ ! "$bad" =~ \ (permissions|config|guardian|dns|network|tunnels)\  ]] && ((ended)); then
+		out+=("config_hash"$'\t'"$(printf '%s\n' "${out[@]}" | tm_config_hash)")
+	fi
+	if [[ "$src" == guardian ]]; then
+		k=$(_tm_interval)
+		out+=("refresh_interval_s"$'\t'"$k")
+		if ((timer)); then
+			_tm_next_tick "$k"
+			out+=("state.guardian.next_tick_unix"$'\t'"$REPLY")
+		fi
+		((${GD_T0:-0} == 0)) || out+=("state.guardian.last_tick_duration_ms"$'\t'"$(((${EPOCHREALTIME/[.,]/} - GD_T0) / 1000))")
+	fi
 	printf '%s\n' "${out[@]}" | js_render "$kind"
 	((ne == 0)) || return 3
 }
@@ -1232,22 +1516,24 @@ tm_guardian_measured() {
 		trap - EXIT INT TERM HUP ERR
 		set +eE
 		exec 2>/dev/null
-		TM_FD=1 TM_KIND=status TM_NET=1
+		TM_FD=1 TM_KIND=status TM_NET=1 TM_SAVE=1
 		for s in host role kernel network kernel_log sockets logins xray tunnels health; do
 			tm_need "$s"
 			tm_sec "$s"
 		done
 		_tm_cuts
 		printf '!at\t%s\n' "$TM_AT"
+		tm_put live_delta.window_s "${TM_ELAPSED:-$W_ELAPSED}"
 	)
 	KZ_ABORT_SKIP=0
 	return 0
 }
 # At the end of the tick, with what it did: write the file. Never fails a tick.
 tm_guardian_write() {
-	local dir=${QZOP_STATUS_FILE%/*} tmp doc r
+	local dir=${QZOP_STATUS_FILE%/*} doc r
 	TM_WINDOW=$W_ELAPSED TM_CUT=0
-	mkdir -p -- "$dir" 2>/dev/null || return 0
+	# the readers (group adm) must get through the directory, whatever the umask
+	[[ -d "$dir" ]] || { mkdir -p -- "$dir" && chmod 0755 -- "$dir"; } 2>/dev/null || return 0
 	if _tm_stale_needed && r=$(tm_stale_read); then
 		printf '%s %s\n' "$TM_DNS_ID" "$r" | qz_write_file "$QZOP_STALE_FILE" 0640 || true
 	fi
@@ -1268,17 +1554,25 @@ tm_guardian_write() {
 		} | tm_assemble status guardian "$TM_T0"
 	) || true
 	[[ "$doc" == "{"*"}" ]] || return 0
-	# readable for root and group adm (the readers of /var/log), not for
-	# everyone: it names the tunnel peers. Renamed into place: a reader sees the
-	# old document or the new one, never half of one.
+	_tm_publish "$doc"
+}
+# _tm_publish DOCUMENT: a reader sees the old document or the new one, never a
+# part and never one it may not read. In this order: a new file in the same
+# directory; owner and mode (for root and group adm, the readers of /var/log,
+# not for everyone: it names the tunnel peers); the text, on disk (fsync); only
+# then the name. Whatever fails, the old document stays.
+# (dd: "sync FILE" is no fsync of that file in every coreutils of the fleet.)
+_tm_publish() {
+	local dir=${QZOP_STATUS_FILE%/*} tmp
+	# left by a tick that was killed right here; the lock keeps others out
+	rm -f -- "$dir"/.qzop-status.?????? 2>/dev/null || true
 	tmp=$(mktemp "$dir/.qzop-status.XXXXXX" 2>/dev/null) || return 0
-	if printf '%s\n' "$doc" >"$tmp" 2>/dev/null; then
-		chgrp adm -- "$tmp" 2>/dev/null || true
-		chmod 0640 -- "$tmp"
-		mv -fT -- "$tmp" "$QZOP_STATUS_FILE" 2>/dev/null || rm -f -- "$tmp"
-	else
-		rm -f -- "$tmp"
+	if { chown root:adm -- "$tmp" || chown root -- "$tmp"; } 2>/dev/null && chmod 0640 -- "$tmp" 2>/dev/null &&
+		printf '%s\n' "$1" | dd of="$tmp" bs=64k conv=fsync status=none 2>/dev/null &&
+		mv -fT -- "$tmp" "$QZOP_STATUS_FILE" 2>/dev/null; then
+		return 0
 	fi
+	rm -f -- "$tmp"
 	return 0
 }
 # Without a guardian nobody refreshes it: an old file is worse than none

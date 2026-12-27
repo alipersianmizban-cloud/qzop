@@ -1,7 +1,7 @@
 {"$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "qzop.audit 1.3",
+  "title": "qzop.audit 1.4",
   "type": "object",
-  "required": ["schema", "schema_version", "qzop_version", "qzop_commit", "qzop_ref", "generated_at", "generated_at_unix", "source", "refresh_interval_s", "window_s", "duration_ms", "complete", "errors", "truncated", "converge", "host", "health", "config", "state", "live_delta", "boot_cumulative", "cpus", "interfaces", "tunnels", "findings", "audit"],
+  "required": ["schema", "schema_version", "qzop_version", "qzop_commit", "qzop_ref", "generated_at", "generated_at_unix", "config_hash", "source", "refresh_interval_s", "window_s", "duration_ms", "complete", "errors", "truncated", "converge", "host", "health", "config", "state", "live_delta", "boot_cumulative", "cpus", "interfaces", "tunnels", "findings", "audit"],
   "properties": {
     "schema": {"description": "qzop.status or qzop.audit", "type": "string"},
     "schema_version": {"description": "1.x only adds fields; a breaking change makes it 2.0", "type": "string"},
@@ -10,9 +10,10 @@
     "qzop_ref": {"description": "the branch, tag or commit it was installed from", "type": "string"},
     "generated_at": {"description": "when the measurement window ended, UTC (RFC 3339)", "type": "string"},
     "generated_at_unix": {"description": "the same as Unix time: now minus this is the age of the data", "type": "integer"},
+    "config_hash": {"description": "16 hex digits: the same settings give the same hash. Of config.* (without tcp_mem_*, conntrack_max, cache_size and the log_caps reason), tunnels[].config of every unit, and name, mtu and txqueuelen of the uplink. A new qzop_version may change it as well; null = a part of the settings could not be read", "type": ["string", "null"]},
     "source": {"description": "live = measured for this call; guardian = written by the timer to /run/qzop/status.json", "enum": ["live", "guardian"]},
     "refresh_interval_s": {"description": "how often the guardian rewrites the file; null for live", "type": ["integer", "null"]},
-    "window_s": {"description": "length of the live_delta measurement window", "type": ["number", "null"]},
+    "window_s": {"description": "the same as live_delta.window_s", "type": ["number", "null"]},
     "duration_ms": {"description": "how long collecting took", "type": ["integer", "null"]},
     "complete": {"description": "false = something is missing, see errors", "type": "boolean"},
     "errors": {"description": "what is missing and why", "type": "array", "maxItems": 32, "items": {"type": "object",
@@ -36,7 +37,7 @@
         "snapshot": {"description": "undo with qzop --rollback ID; null = nothing had to be changed", "type": ["string", "null"]}
       }},
     "host": {"type": "object",
-      "required": ["hostname", "boot_id", "uptime_s", "os", "os_version", "kernel", "arch", "virtualization", "container", "cpu_model", "vcpus", "effective_cpus", "role", "role_confidence"],
+      "required": ["hostname", "boot_id", "uptime_s", "os", "os_version", "kernel", "arch", "virtualization", "container", "cpu_model", "vcpus", "effective_cpus", "role", "role_class", "role_confidence"],
       "properties": {
         "hostname": {"type": ["string", "null"]},
         "boot_id": {"description": "changes at every boot: compare counters only between documents with the same boot_id", "type": ["string", "null"]},
@@ -51,6 +52,7 @@
         "vcpus": {"type": ["integer", "null"]},
         "effective_cpus": {"description": "vcpus, or the cgroup CPU quota when that is lower", "type": ["number", "null"]},
         "role": {"enum": ["iran-relay", "kharej-exit", "mixed", "unknown", null]},
+        "role_class": {"description": "relay = role iran-relay, foreign = role kharej-exit", "enum": ["relay", "foreign", "mixed", "unknown", null]},
         "role_confidence": {"description": "override = set with --role or QZOP_ROLE", "enum": ["high", "medium", "low", "none", "override", null]}
       }},
     "health": {"type": "object",
@@ -186,7 +188,7 @@
             "used_pct": {"type": ["number", "null"]}
           }},
         "dns": {"type": "object",
-          "required": ["service_active", "resolv_conf_ok", "cache_answers", "cache_latency_ms", "upstream", "upstream_answers", "upstream_latency_ms", "answered_without_waiting_pct", "stale_pct", "intercepted"],
+          "required": ["service_active", "resolv_conf_ok", "cache_answers", "cache_latency_ms", "upstream", "upstream_answers", "upstream_latency_ms", "answered_without_waiting_pct", "stale_pct", "queries_total", "intercepted"],
           "properties": {
             "service_active": {"type": ["boolean", "null"]},
             "resolv_conf_ok": {"description": "the first nameserver is the local cache", "type": ["boolean", "null"]},
@@ -197,6 +199,7 @@
             "upstream_latency_ms": {"type": ["number", "null"]},
             "answered_without_waiting_pct": {"description": "from cache or stale cache, since dnsmasq started", "type": ["number", "null"]},
             "stale_pct": {"description": "the stale part of it", "type": ["number", "null"]},
+            "queries_total": {"description": "how many queries these two shares are taken from: all since dnsmasq started (boot_cumulative.dns.service_start_unix)", "type": ["integer", "null"]},
             "intercepted": {"description": "192.0.2.1, an address no server has, answered a DNS query for one of a few names that are often filtered: the network answers in place of the resolvers, at least for such names, so another upstream does not help. Measured about every 30 min; null = not asked (not an Iran network, no local cache, no python3, --quick)", "type": ["boolean", "null"]}
           }},
         "ssh": {"type": "object",
@@ -208,11 +211,13 @@
             "source_count": {"description": "different addresses in the sample", "type": ["integer", "null"]}
           }},
         "guardian": {"type": "object",
-          "required": ["timer_active", "last_tick_unix", "last_tick_status", "ssh_deadman", "checks", "breakers", "fast_path"],
+          "required": ["timer_active", "last_tick_unix", "last_tick_status", "last_tick_duration_ms", "next_tick_unix", "ssh_deadman", "checks", "breakers", "fast_path"],
           "properties": {
             "timer_active": {"type": ["boolean", "null"]},
             "last_tick_unix": {"type": ["integer", "null"]},
             "last_tick_status": {"description": "busy = skipped, another qzop run held the lock", "enum": ["ok", "deadman", "busy", null]},
+            "last_tick_duration_ms": {"description": "from its start until this document was written", "type": ["integer", "null"]},
+            "next_tick_unix": {"description": "when the timer is due again: refresh_interval_s after the end of the last tick; it may start up to 35 s later. In the past by more than that = the guardian does not run. null = no active timer, or not known after a tick by hand", "type": ["integer", "null"]},
             "ssh_deadman": {"description": "true = tripped: every automatic action is frozen", "type": ["boolean", "null"]},
             "checks": {"type": "array", "maxItems": 8, "items": {"type": "object",
               "required": ["name", "status", "detail"],
@@ -257,15 +262,17 @@
           }}
       }},
     "live_delta": {"type": "object",
-      "required": ["cpu", "softnet", "tcp", "udp", "ip", "xray"],
+      "required": ["window_s", "cpu", "softnet", "tcp", "udp", "ip", "xray"],
       "properties": {
+        "window_s": {"description": "seconds between the two readings all counters under live_delta come from, to 0.01 s. For rates over minutes or hours take the difference of two polls of boot_cumulative instead: this window is about 2 s of every refresh_interval_s", "type": ["number", "null"]},
         "cpu": {"type": "object",
-          "required": ["user_pct", "system_pct", "iowait_pct", "softirq_pct", "steal_pct", "idle_pct", "qzop_self_pct", "busiest_ksoftirqd_pct"],
+          "required": ["user_pct", "system_pct", "iowait_pct", "softirq_pct", "busiest_softirq_pct", "steal_pct", "idle_pct", "qzop_self_pct", "busiest_ksoftirqd_pct"],
           "properties": {
             "user_pct": {"type": ["number", "null"]},
             "system_pct": {"type": ["number", "null"]},
             "iowait_pct": {"type": ["number", "null"]},
             "softirq_pct": {"type": ["number", "null"]},
+            "busiest_softirq_pct": {"description": "of the CPU that spends most time in softirq: one full CPU limits the NIC queue it serves", "type": ["number", "null"]},
             "steal_pct": {"type": ["number", "null"]},
             "idle_pct": {"description": "what qzop itself used while it measured counts as idle here: the average of cpus[].live_delta.idle_pct plus qzop_self_pct", "type": ["number", "null"]},
             "qzop_self_pct": {"description": "of all CPUs together: used by qzop itself while it measured; contained in idle_pct, not in user_pct and system_pct", "type": ["number", "null"]},
@@ -418,12 +425,15 @@
             "ifindex": {"description": "changes when the interface is created again: its counters restart", "type": ["integer", "null"]}
           }},
         "live_delta": {"type": "object",
-          "required": ["rx_bytes_per_s", "tx_bytes_per_s", "rx_packets_per_s", "tx_packets_per_s", "rx_dropped", "tx_dropped", "rx_errors", "tx_errors", "fq_flows_plimit"],
+          "required": ["rx_bytes_per_s", "tx_bytes_per_s", "rx_packets_per_s", "tx_packets_per_s", "rx_packets", "tx_packets", "rx_no_descriptor", "rx_dropped", "tx_dropped", "rx_errors", "tx_errors", "fq_flows_plimit"],
           "properties": {
             "rx_bytes_per_s": {"type": ["integer", "null"]},
             "tx_bytes_per_s": {"type": ["integer", "null"]},
             "rx_packets_per_s": {"type": ["integer", "null"]},
             "tx_packets_per_s": {"type": ["integer", "null"]},
+            "rx_packets": {"description": "in live_delta.window_s, like rx_dropped", "type": ["integer", "null"]},
+            "tx_packets": {"type": ["integer", "null"]},
+            "rx_no_descriptor": {"description": "vmxnet3 uplink: packets lost because no receive buffer was free, sum of rx_queues[]; not in rx_dropped", "type": ["integer", "null"]},
             "rx_dropped": {"type": ["integer", "null"]},
             "tx_dropped": {"type": ["integer", "null"]},
             "rx_errors": {"type": ["integer", "null"]},
@@ -521,13 +531,22 @@
             "start_hook": {"description": "qzop-reassert@ runs at every start of this unit", "type": ["boolean", "null"]}
           }},
         "state": {"type": "object",
-          "required": ["verdict", "active_state", "sub_state", "main_pid", "active_since_unix", "interfaces", "mtu", "established", "rss_bytes", "leftover_of", "mss_clamp"],
+          "required": ["verdict", "active_state", "sub_state", "main_pid", "active_since_unix", "last_restart_unix", "last_exit", "interfaces", "mtu", "established", "rss_bytes", "leftover_of", "mss_clamp"],
           "properties": {
             "verdict": {"enum": ["LIVE", "IDLE", "IDLE-BURNING", "STALLED", "FAILED", "CRASH-LOOP", "STOPPED", "DISABLED", "UNKNOWN", null]},
             "active_state": {"description": "systemd ActiveState", "type": ["string", "null"]},
             "sub_state": {"description": "systemd SubState", "type": ["string", "null"]},
             "main_pid": {"type": ["integer", "null"]},
             "active_since_unix": {"type": ["integer", "null"]},
+            "last_restart_unix": {"description": "when it was last started again since the boot, by systemd (Restart=) or by hand; null = not since the boot, or not known", "type": ["integer", "null"]},
+            "last_exit": {"type": "object",
+              "required": ["at_unix", "reason", "code", "signal"],
+              "properties": {
+                "at_unix": {"description": "when its last run ended. All of last_exit is null when none has ended since the boot, or the journal no longer has it", "type": ["integer", "null"]},
+                "reason": {"description": "the Result systemd gave it; clean = stopped or restarted on request, or exit code 0", "enum": ["clean", "exit-code", "signal", "core-dump", "oom-kill", "watchdog", "timeout", "start-limit-hit", "protocol", "resources", "other", null]},
+                "code": {"description": "exit code of the process; null when a signal ended it or it is not known", "type": ["integer", "null"]},
+                "signal": {"description": "e.g. SIGKILL", "type": ["string", "null"]}
+              }},
             "interfaces": {"description": "names; their queues are in interfaces[]", "type": "array", "maxItems": 8, "items": {"type": "string"}},
             "mtu": {"description": "of the interface", "type": ["integer", "null"]},
             "established": {"description": "TCP connections of the process", "type": ["integer", "null"]},
@@ -542,30 +561,36 @@
               }}
           }},
         "live_delta": {"type": "object",
-          "required": ["rx_bytes_per_s", "tx_bytes_per_s", "rx_dropped", "tx_dropped", "cpu_pct", "io_bytes_per_s"],
+          "required": ["rx_bytes_per_s", "tx_bytes_per_s", "rx_packets_per_s", "tx_packets_per_s", "rx_dropped", "tx_dropped", "cpu_pct", "io_bytes_per_s"],
           "properties": {
             "rx_bytes_per_s": {"type": ["integer", "null"]},
             "tx_bytes_per_s": {"type": ["integer", "null"]},
+            "rx_packets_per_s": {"type": ["integer", "null"]},
+            "tx_packets_per_s": {"type": ["integer", "null"]},
             "rx_dropped": {"type": ["integer", "null"]},
             "tx_dropped": {"type": ["integer", "null"]},
             "cpu_pct": {"description": "of one core", "type": ["number", "null"]},
             "io_bytes_per_s": {"type": ["integer", "null"]}
           }},
         "boot_cumulative": {"type": "object",
-          "required": ["counted_from", "rx_bytes", "tx_bytes", "rx_dropped", "tx_dropped", "restarts"],
+          "required": ["counted_from", "rx_bytes", "tx_bytes", "rx_packets", "tx_packets", "rx_dropped", "tx_dropped", "restarts"],
           "properties": {
-            "counted_from": {"description": "for the byte and drop counters", "enum": ["interface_creation", null]},
+            "counted_from": {"description": "for the byte, packet and drop counters", "enum": ["interface_creation", null]},
             "rx_bytes": {"type": ["integer", "null"]},
             "tx_bytes": {"type": ["integer", "null"]},
+            "rx_packets": {"type": ["integer", "null"]},
+            "tx_packets": {"type": ["integer", "null"]},
             "rx_dropped": {"type": ["integer", "null"]},
             "tx_dropped": {"type": ["integer", "null"]},
             "restarts": {"description": "systemd NRestarts", "type": ["integer", "null"]}
           }}
       }}},
     "findings": {"description": "most severe first: what health.critical, .warning and .info count", "type": "array", "maxItems": 48, "items": {"type": "object",
-      "required": ["code", "severity", "category", "points", "title", "recommendation"],
+      "required": ["id", "code", "since_unix", "severity", "category", "points", "title", "recommendation"],
       "properties": {
+        "id": {"description": "this one finding, for as long as it is there: its code, or code:subject where one kind can be there more than once (the unit, the interface, ...)", "type": ["string", "null"]},
         "code": {"description": "short name of the kind of finding; stays the same between versions, the title does not", "type": ["string", "null"]},
+        "since_unix": {"description": "when the guardian first saw this id; a gap of up to 15 minutes does not end it. null = no guardian tick has seen it yet", "type": ["integer", "null"]},
         "severity": {"enum": ["CRIT", "WARN", "INFO", null]},
         "category": {"type": ["string", "null"]},
         "points": {"description": "taken off the score", "type": ["integer", "null"]},

@@ -15,6 +15,7 @@
 # profile: at every start it writes its own kernel sysctls over the host's.
 #   late = N        writes them a second time N seconds after the start
 #   strict = true   exits when the kernel refuses such a write
+# SIGUSR2: exits with code 3, like a tunnel that gives up.
 # rename = true: the TUN is created as qzren%d and then renamed (udev "move").
 import fcntl
 import os
@@ -100,6 +101,7 @@ def main():
     subprocess.run(["ip", "link", "set", "dev", name, "mtu", cfg.get("mtu", "1500"), "up"], check=True)
     subprocess.run(["ip", "addr", "add", cfg.get("tun_local", "10.77.0.1/30"), "dev", name], check=True)
     signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+    signal.signal(signal.SIGUSR2, lambda *_: os._exit(3))
     while True:
         ready, _, _ = select.select([fd], [], [], 0 if burn else 1.0)
         if burn:

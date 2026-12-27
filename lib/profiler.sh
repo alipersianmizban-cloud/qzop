@@ -72,14 +72,16 @@ m_set() {
 }
 m_get() { printf '%s' "${M[$1]-}"; }
 
-# finding CODE CATEGORY POINTS SEVERITY "title" "recommendation" "phase"
+# finding CODE CATEGORY POINTS SEVERITY "title" "recommendation" "phase" [SUBJECT]
 # CODE names the kind of finding in the JSON documents: monitoring matches on
-# it, so it never changes. The title may.
+# it, so it never changes. The title may. SUBJECT is what it is about where one
+# kind can be there more than once: the unit, the interface, ... "CODE:SUBJECT"
+# names this one finding for as long as it is there (never a pid or a number).
 finding() {
-	local code=$1 cat=$2 pts=$3 sev=$4 title=${5//|//} rec=${6//|//} phase=${7:-}
+	local code=$1 cat=$2 pts=$3 sev=$4 title=${5//|//} rec=${6//|//} phase=${7:-} subj=${8:-}
 	# the phase is its own field: drop a trailing " - Phase N" from the text
 	[[ "$rec" =~ ^(.*[^[:space:]])[[:space:]]+-[[:space:]]+Phase[[:space:]][0-9/]+$ ]] && rec=${BASH_REMATCH[1]}
-	FINDINGS+=("$cat|$pts|$sev|$title|$rec|$phase|$code")
+	FINDINGS+=("$cat|$pts|$sev|$title|$rec|$phase|$code|${subj//[|$'\t\n']/ }")
 }
 
 # ---------------------------------------------------------------------------
@@ -625,7 +627,8 @@ _bh_show() { # UNIT... -> BH, bh_seen[] of bh_unit_props
 	done < <(
 		_timed 10 systemctl show "$@" --no-pager -p Id -p Names \
 			-p LoadState -p ActiveState -p SubState -p UnitFileState -p MainPID \
-			-p NRestarts -p ActiveEnterTimestampMonotonic -p WorkingDirectory -p FragmentPath -p LimitNOFILE -p ExecStart 2>/dev/null
+			-p NRestarts -p ActiveEnterTimestampMonotonic -p ExecMainStartTimestampMonotonic \
+			-p ExecMainExitTimestampMonotonic -p ExecMainCode -p ExecMainStatus -p Result -p WorkingDirectory -p FragmentPath -p LimitNOFILE -p ExecStart 2>/dev/null
 		echo
 	)
 }
@@ -635,7 +638,8 @@ _bh_show_one() { # UNIT...: b[] -> BH of the units it names (an alias has two na
 		[[ " ${b[Id]:-} ${b[Names]:-} " == *" $u "* ]] || continue
 		bh_seen[$u]=1
 		for n in LoadState:load ActiveState:active SubState:sub UnitFileState:enabled MainPID:pid NRestarts:restarts \
-			ActiveEnterTimestampMonotonic:active_us WorkingDirectory:wd FragmentPath:fragment LimitNOFILE:limit_nofile; do
+			ActiveEnterTimestampMonotonic:active_us ExecMainStartTimestampMonotonic:start_us \
+			ExecMainExitTimestampMonotonic:exit_us ExecMainCode:exit_code ExecMainStatus:exit_status Result:result WorkingDirectory:wd FragmentPath:fragment LimitNOFILE:limit_nofile; do
 			[[ -z "${b[${n%:*}]+x}" ]] || BH["$u/${n#*:}"]=${b[${n%:*}]}
 		done
 		if [[ "${b[ExecStart]:-}" =~ argv\[\]=([^\;]*) ]]; then
@@ -1704,6 +1708,14 @@ section_sockets() {
 	rpt_kv "TCP retransmits" "window ${W_TCP_RETRANS_PCT}% of $W_TCP_OUTSEGS segs, boot ${rt_boot_pct}%" "$st"
 }
 
+_pid_unit() { # PID NAME -> REPLY: the Backhaul unit it is the process of, else NAME
+	local id
+	REPLY=$2
+	for id in "${BH_IDS[@]}"; do
+		if [[ "${BH[$id/pid]:-}" == "$1" && "$id" == *.service ]]; then REPLY=$id; fi
+	done
+}
+
 section_fds() {
 	local fnr alloc fmax nropen sh_ulimit st=OK
 	r_sysctl fs.file-nr "0 0 0"
@@ -1735,14 +1747,15 @@ section_fds() {
 		st=OK
 		if is_uint "$limit" && ((limit > 0)); then
 			pct=$((open * 100 / limit))
+			_pid_unit "$pid" "$name"
 			if ((pct > 70)); then
 				st=CRIT
 				finding process_fds_high kernel 4 CRIT "$name (pid $pid) uses $open/$limit FDs (${pct}%)" \
-					"Raise LimitNOFILE for its unit before it hits EMFILE - Phase 2" "2"
+					"Raise LimitNOFILE for its unit before it hits EMFILE - Phase 2" "2" "$REPLY"
 			elif ((limit < 65536)) && ((open > 1000)); then
 				st=WARN
 				finding process_fd_limit_low kernel 2 WARN "$name (pid $pid) LimitNOFILE=$limit with $open open" \
-					"Set LimitNOFILE=1048576 via a unit drop-in - Phase 2" "2"
+					"Set LimitNOFILE=1048576 via a unit drop-in - Phase 2" "2" "$REPLY"
 			fi
 		fi
 		rpt_kv "FDs ${name}[$pid]" "$open open / limit $limit" "$st"
@@ -1862,21 +1875,21 @@ section_nic() {
 			if [[ "$kind" == tun ]] && ((txd > 0)); then
 				# TUN TX = kernel -> tunnel process: its queue overflowed.
 				finding tun_queue_overflow tunnels 3 WARN "$i TUN queue overflow: $txd packet(s) dropped in ${W_ELAPSED}s (${dpct}%)" \
-					"The tunnel process is not draining its TUN fd (see section 6 verdict); raise txqueuelen only if it is busy, not stalled" "audit"
+					"The tunnel process is not draining its TUN fd (see section 6 verdict); raise txqueuelen only if it is busy, not stalled" "audit" "$i"
 			elif fcmp "$dpct" ">" 1; then
 				finding interface_drops tunnels 4 CRIT "$i dropping packets NOW: $wd in ${W_ELAPSED}s (${dpct}%)" \
-					"Check txqueuelen / ring buffers / CPU (softirq) - Phase 2" "2"
+					"Check txqueuelen / ring buffers / CPU (softirq) - Phase 2" "2" "$i"
 			else
 				finding interface_drops tunnels 2 WARN "$i dropped $wd packet(s) in ${W_ELAPSED}s (${dpct}%)" \
-					"Watch with qzop --status; raise txqueuelen/rings if persistent - Phase 2" "2"
+					"Watch with qzop --status; raise txqueuelen/rings if persistent - Phase 2" "2" "$i"
 			fi
 		fi
 		if ((rxe + txe > 0)); then
-			finding interface_errors tunnels 2 WARN "$i interface errors in window ($((rxe + txe)))" "Check driver/link; for TUN: userspace reader too slow" "audit"
+			finding interface_errors tunnels 2 WARN "$i interface errors in window ($((rxe + txe)))" "Check driver/link; for TUN: userspace reader too slow" "audit" "$i"
 		fi
 		local tp=$((rxp + txp)) td=$((rxdt + txdt))
 		if ((tp > 10000)) && ((td * 100 > tp)); then
-			finding interface_drops_since_boot tunnels 1 INFO "$i since-boot drop ratio $(fpct "$td" "$tp")%" "Historical drops; correlate with peak hours" "audit"
+			finding interface_drops_since_boot tunnels 1 INFO "$i since-boot drop ratio $(fpct "$td" "$tp")%" "Historical drops; correlate with peak hours" "audit" "$i"
 		fi
 
 		# MTU sanity for raw-IP encapsulation
@@ -1884,7 +1897,7 @@ section_nic() {
 		oh=$(encap_overhead "$kind")
 		if [[ -n "$oh" ]] && is_uint "$mtu" && ((mtu + oh > DEFAULT_MTU)); then
 			finding interface_mtu_too_large tunnels 3 WARN "$i ($kind) MTU $mtu + ${oh}B overhead > underlay MTU $DEFAULT_MTU" \
-				"Inner packets will fragment or black-hole: set MTU <= $((DEFAULT_MTU - oh)) - qzop --tune-tunnels" "4"
+				"Inner packets will fragment or black-hole: set MTU <= $((DEFAULT_MTU - oh)) - qzop --tune-tunnels" "4" "$i"
 			m_set "$k/mtu_risk" "yes"
 		fi
 	done
@@ -1908,17 +1921,17 @@ _nic_queues() {
 	fi
 	if ((${#W_NQ[@]} < rxq)); then
 		finding rx_queues_missing tunnels 2 WARN "$nic runs ${#W_NQ[@]} of its $rxq RX queues: the driver gave the others up for want of memory" \
-			"They come back with a reboot, nothing else brings them back" "audit"
+			"They come back with a reboot, nothing else brings them back" "audit" "$nic"
 	fi
 	case "$NQ_VERDICT" in
 	none) return 0 ;;
 	ring)
 		finding rx_queue_loss tunnels 1 INFO "RX queue $NQ_HOT of $nic loses packets: $(nq_text ring)" \
-			"Opt-in, on Iran relays, at a quiet hour: qzop --nic-ring --dry-run" "2"
+			"Opt-in, on Iran relays, at a quiet hour: qzop --nic-ring --dry-run" "2" "$nic"
 		;;
 	*)
 		finding rx_queue_loss tunnels 1 INFO "RX queue $NQ_HOT of $nic loses packets: $(nq_text "$NQ_VERDICT")" \
-			"A larger RX ring does not help here" "audit"
+			"A larger RX ring does not help here" "audit" "$nic"
 		;;
 	esac
 	return 0
@@ -1948,7 +1961,7 @@ section_nic_driver() {
 	st=OK
 	if [[ "$drv" == e1000* && "${M[system/virtualization]-}" == vmware ]]; then
 		st=WARN
-		finding emulated_nic tunnels 2 WARN "Emulated $drv NIC on VMware" "Ask provider for vmxnet3 (paravirtual, multiqueue)" "provider"
+		finding emulated_nic tunnels 2 WARN "Emulated $drv NIC on VMware" "Ask provider for vmxnet3 (paravirtual, multiqueue)" "provider" "$nic"
 	fi
 	rpt_kv "Driver / speed" "${drv:-unknown} / $speed" "$st"
 	st=OK
@@ -2069,7 +2082,7 @@ section_pmtu() {
 		elif is_uint "$res" && ((res < DEFAULT_MTU)); then
 			rpt_kv "PMTU $QZ_ARROW $t" "$res (< NIC MTU $DEFAULT_MTU)" WARN
 			finding path_mtu_low tunnels 3 WARN "Path MTU to $t is $res (< NIC MTU $DEFAULT_MTU)" \
-				"Size tunnel MTU/MSS to the path, enable tcp_mtu_probing - qzop --tune-kernel / --tune-tunnels" "4"
+				"Size tunnel MTU/MSS to the path, enable tcp_mtu_probing - qzop --tune-kernel / --tune-tunnels" "4" "$t"
 		else
 			rpt_kv "PMTU $QZ_ARROW $t" "$res" OK
 		fi
@@ -2396,10 +2409,10 @@ section_backhaul() {
 		verdict="UNKNOWN" st=INFO
 		if [[ "$act" == failed ]]; then
 			verdict="FAILED" st=CRIT
-			finding backhaul_failed tunnels 6 CRIT "Backhaul $id is FAILED" "Check 'journalctl -u $id -n 50'; fix config or disable the unit" "audit"
+			finding backhaul_failed tunnels 6 CRIT "Backhaul $id is FAILED" "Check 'journalctl -u $id -n 50'; fix config or disable the unit" "audit" "$id"
 		elif [[ "$act" == activating || "${BH[$id/sub]:-}" == auto-restart ]] || { is_uint "$rst" && ((rst >= 5)); }; then
 			verdict="CRASH-LOOP" st=CRIT
-			finding backhaul_restart_loop tunnels 4 CRIT "Backhaul $id is restart-looping (NRestarts=$rst)" "Peer unreachable or bad config: each restart drops every user on it" "audit"
+			finding backhaul_restart_loop tunnels 4 CRIT "Backhaul $id is restart-looping (NRestarts=$rst)" "Peer unreachable or bad config: each restart drops every user on it" "audit" "$id"
 		elif [[ "$act" == active || "$act" == running ]]; then
 			local io_i
 			r_round "$io"
@@ -2407,40 +2420,40 @@ section_backhaul() {
 			if ((txdrop > 0 && txbytes == 0)); then
 				verdict="STALLED" st=CRIT
 				finding backhaul_stalled tunnels 6 CRIT "Backhaul $id is STALLED: kernel queued traffic for ${ifs// /,} but the process read nothing ($txdrop drops in ${W_ELAPSED}s)" \
-					"Users on this tunnel are blackholed: restart it and check its peer/log" "audit"
+					"Users on this tunnel are blackholed: restart it and check its peer/log" "audit" "$id"
 			elif ((rate >= QZOP_LIVE_BPS || io_i >= QZOP_LIVE_BPS * 2)); then
 				verdict="LIVE" st=OK
 			elif fcmp "$cpu" ">=" "$QZOP_IDLE_BURN_CPU"; then
 				verdict="IDLE-BURNING" st=CRIT
 				finding backhaul_idle_cpu tunnels 5 CRIT "Backhaul $id idle but burning ${cpu}% CPU" \
-					"No traffic in window yet CPU busy (spin/reconnect loop): stop or fix it - frees CPU for live tunnels" "audit"
+					"No traffic in window yet CPU busy (spin/reconnect loop): stop or fix it - frees CPU for live tunnels" "audit" "$id"
 			else
 				verdict="IDLE" st=WARN
-				finding backhaul_no_traffic tunnels 1 INFO "Backhaul $id carried no traffic in ${W_ELAPSED}s window" "If permanently unused, disable it (re-check at peak hours)" "audit"
+				finding backhaul_no_traffic tunnels 1 INFO "Backhaul $id carried no traffic in ${W_ELAPSED}s window" "If permanently unused, disable it (re-check at peak hours)" "audit" "$id"
 			fi
 		elif [[ "$act" == inactive ]]; then
 			if [[ "$en" == enabled ]]; then
 				verdict="STOPPED" st=WARN
-				finding backhaul_not_running tunnels 2 WARN "Backhaul $id is enabled but not running" "Start it or disable it so boot state matches intent" "audit"
+				finding backhaul_not_running tunnels 2 WARN "Backhaul $id is enabled but not running" "Start it or disable it so boot state matches intent" "audit" "$id"
 			else
 				verdict="DISABLED" st=INFO
 			fi
 		fi
 		[[ "${BH[$id/config_state]}" == missing ]] && {
 			st=CRIT
-			finding backhaul_config_missing tunnels 3 CRIT "Backhaul $id config missing: $cfg" "Unit will fail on next restart" "audit"
+			finding backhaul_config_missing tunnels 3 CRIT "Backhaul $id config missing: $cfg" "Unit will fail on next restart" "audit" "$id"
 		}
 		if [[ -n "$cfg" && -z "${cfg_reported[$cfg]:-}" && "${cfg_users[$cfg]}" == *" "*" "* ]]; then
 			cfg_reported[$cfg]=1
-			finding backhaul_config_shared tunnels 2 WARN "Config $cfg shared by:${cfg_users[$cfg]}" "Two tunnels on one config fight for the same ports/token" "audit"
+			finding backhaul_config_shared tunnels 2 WARN "Config $cfg shared by:${cfg_users[$cfg]}" "Two tunnels on one config fight for the same ports/token" "audit" "$cfg"
 		fi
 		local ll=${BH[$id/cfg/log_level]:-}
-		[[ "$ll" == debug || "$ll" == trace ]] && finding backhaul_loglevel disk 1 INFO "Backhaul $id log_level=$ll" "Use 'info' or 'warn' in production - Phase 4" "4"
+		[[ "$ll" == debug || "$ll" == trace ]] && finding backhaul_loglevel disk 1 INFO "Backhaul $id log_level=$ll" "Use 'info' or 'warn' in production - Phase 4" "4" "$id"
 
 		# MTU of TUN-based transports vs underlay
 		if is_uint "$mtu" && [[ "$tr" =~ ^(gre|ipx|ip|udp|tun|faketcptun)$ ]] && ((mtu + 28 > DEFAULT_MTU)); then
 			finding backhaul_mtu_too_large tunnels 3 WARN "Backhaul $id mtu=$mtu + encapsulation > underlay MTU $DEFAULT_MTU" \
-				"Lower tunnel mtu (measured PMTU minus overhead) - qzop --tune-tunnels" "4"
+				"Lower tunnel mtu (measured PMTU minus overhead) - qzop --tune-tunnels" "4" "$id"
 		fi
 
 		local k="backhaul/$id"

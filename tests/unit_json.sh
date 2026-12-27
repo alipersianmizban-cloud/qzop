@@ -69,11 +69,19 @@ eq "only known types" "$(js_fields | cut -d'|' -f2 | grep -vE '^((str|int|num|bo
 eq "scope is S or A, four columns" "$(js_fields | awk -F'|' 'NF != 4 || $3 !~ /^[SA]$/' || true)" ""
 eq "the version in the title" "$(j "$REPO/docs/schema/qzop-status-1.json" 'd["title"]')" "qzop.status $JS_SCHEMA_VERSION"
 no_ "the status document names findings, but gives no advice" grep -q '"recommendation"' "$REPO/docs/schema/qzop-status-1.json"
-# additive only: every field of the schema 1.2 that hosts already publish
-eq "nothing that schema 1.2 published is gone or has another type" "$(
-	js_fields | cut -d'|' -f1,2 | sort >"$T/now"
-	sort "$REPO/tests/fixtures/schema-1.2-fields.txt" | comm -23 - "$T/now"
-)" ""
+# additive only: every field of the schemas that hosts already publish, with
+# its type and (1.1, 1.3: third column) still in the status document if it was
+eq "this is schema 1.4" "$JS_SCHEMA_VERSION" 1.4
+for v in 1.1 1.2 1.3; do
+	eq "nothing that schema $v published is gone or has another type" "$(
+		js_fields | awk -F'|' '
+			FNR == NR { T[$1] = $2; S[$1] = $3; next }
+			!($1 in T) { print $1 ": gone"; next }
+			T[$1] != $2 { print $1 ": " $2 " -> " T[$1] }
+			$3 == "S" && S[$1] != "S" { print $1 ": not in the status document" }
+		' - "$REPO/tests/fixtures/schema-$v-fields.txt"
+	)" ""
+done
 eq "the checker notices an unpublished field" "$(
 	echo '{"x": 1}' >"$T/x"
 	valid status "$T/x" 2>&1 | grep -c 'x: not in the schema' || true
@@ -386,6 +394,217 @@ done
 eq "findings: only the audit has the advice" "$(j "$T/doc" 'd["findings"][1]["recommendation"]')" "restart it"
 eq "findings: every call has a code, category, points and severity" "$(grep -nE '(^|[^_[:alnum:]$])finding [^A-Z]' "$REPO"/lib/profiler.sh | grep -vE '^[0-9]+:(#|.*rpt_note)' | grep -vE 'finding [a-z][a-z0-9_]+ (compute|disk|kernel|tunnels|dns) [0-9]+ (CRIT|WARN|INFO) "' || true)" ""
 
+# since when, and which one: kept by the guardian, read by everybody
+since_doc() { # GUARDIAN(1|0) SECONDS CODE[:SUBJECT]... -> $T/doc, like a tick or a live run at that time
+	local save=$1 at=$2 f
+	shift 2
+	(
+		FINDINGS=()
+		for f; do finding "${f%%:*}" tunnels 1 WARN "title $RANDOM" "x" audit "$([[ "$f" != *:* ]] || echo "${f#*:}")"; done
+		compute_score
+		unset EPOCHSECONDS # special until then: bash ignores what is assigned to it
+		EPOCHSECONDS=$at
+		TM_FD=1 TM_KIND=status TM_SAVE=$save
+		tm_sec_health
+	) | js_render status >"$T/doc"
+	j "$T/doc" 'sorted((f["id"], f["since_unix"]) for f in d["findings"])'
+}
+FF=$T/state/findings.tsv
+rm -f "$FF"
+eq "since: a live run before the first tick does not know" "$(since_doc 0 1000 backhaul_stalled:a.service)" "[('backhaul_stalled:a.service', None)]"
+no_ "since: and writes nothing" test -e "$FF"
+eq "since: first tick" "$(since_doc 1 1000 backhaul_stalled:a.service cpu_load)" "[('backhaul_stalled:a.service', 1000), ('cpu_load', 1000)]"
+eq "since: one tunnel is not the other" "$(since_doc 1 1180 backhaul_stalled:a.service backhaul_stalled:b.service cpu_load)" \
+	"[('backhaul_stalled:a.service', 1000), ('backhaul_stalled:b.service', 1180), ('cpu_load', 1000)]"
+i=$(stat -c %i "$FF")
+eq "since: nothing new" "$(since_doc 1 1360 backhaul_stalled:a.service backhaul_stalled:b.service cpu_load | wc -l)" 1
+eq "since: ... nothing written" "$(stat -c %i "$FF")" "$i"
+eq "since: a live run reads it" "$(since_doc 0 1400 backhaul_stalled:b.service dns_new)" "[('backhaul_stalled:b.service', 1180), ('dns_new', None)]"
+eq "since: ... and leaves it alone" "$(stat -c %i "$FF")" "$i"
+since_doc 1 1540 backhaul_stalled:a.service >/dev/null
+eq "since: away for a few ticks is no new one" "$(since_doc 1 2400 backhaul_stalled:a.service cpu_load)" "[('backhaul_stalled:a.service', 1000), ('cpu_load', 1000)]"
+since_doc 1 2580 backhaul_stalled:a.service >/dev/null
+since_doc 1 3500 backhaul_stalled:a.service >/dev/null
+eq "since: gone for 15 minutes is forgotten" "$(cut -f1 "$FF")" "backhaul_stalled:a.service"
+eq "since: and new when it comes back" "$(since_doc 1 3600 cpu_load backhaul_stalled:a.service)" "[('backhaul_stalled:a.service', 1000), ('cpu_load', 3600)]"
+eq "since: the clock was set back: never in the future" "$(since_doc 1 500 cpu_load)" "[('cpu_load', 500)]"
+for i in {1..40}; do since_doc 1 $((4000 + i)) f_{1..5}:"x$i" >/dev/null; done
+yes_ "since: the file stays small whatever comes and goes ($(wc -l <"$FF") lines)" test "$(wc -l <"$FF")" -le 96
+printf 'garbage\n\t\t\ncpu_load\tx\t0\ncpu_load\t4100\t0\n\377\n' >"$FF"
+eq "since: a damaged file" "$(since_doc 1 4200 cpu_load dns_x)" "[('cpu_load', 4100), ('dns_x', 4200)]"
+eq "since: a name with odd characters is text" "$(since_doc 1 4200 'backhaul_config_shared:/etc/$(id)/a]b|c.toml')" "[('backhaul_config_shared:/etc/\$(id)/a]b c.toml', 4200)]"
+eq "since: 0600" "$(stat -c %a "$FF")" 600
+rm -f "$FF"
+eq "ids: every finding about one of several things says which" "$(
+	awk '/(^|[^_[:alnum:]])finding (tun_queue_overflow|interface_|backhaul_|process_fd|path_mtu_low)/ && !/^[[:space:]]*#/ { l = $0; while (l ~ /\\$/) { getline; l = l $0 }; if (l !~ /"\$(i|id|t|cfg|REPLY)"( ;;)?$/) print l }' "$REPO/lib/profiler.sh"
+)" ""
+
+# ---------------------------------------------------------------------------
+# How the last run of each tunnel ended
+# ---------------------------------------------------------------------------
+# what systemd 255 writes: MESSAGE_ID UNIT AT [FIELD=VALUE...]
+jrec() {
+	local m=$1 u=$2 at=$3
+	shift 3
+	printf '__CURSOR=s=x\n__REALTIME_TIMESTAMP=%s123456\n__MONOTONIC_TIMESTAMP=5\nMESSAGE_ID=%s\nUNIT=%s\n' "$at" "$m" "$u"
+	(($# == 0)) || printf '%s\n' "$@"
+	printf '_PID=1\n\n'
+}
+STARTED=39f53479d3a045ac8e11786248231fbf EXITED=98e322203f7a4ed290d09fe03c09fe15
+FAILED=d9b373ed55a64feb8242e02dbe79a49c STOPPED=9d1aaa27d60140bd96365438aad20286 ENDED=7ad2d189f7e94e70a38c781354912448
+{
+	jrec $STARTED a.service 100
+	jrec $STARTED b.service 100
+	jrec $EXITED a.service 200 COMMAND=ExecStart EXIT_CODE=exited EXIT_STATUS=3
+	jrec $FAILED a.service 200 UNIT_RESULT=exit-code
+	jrec $STARTED a.service 203
+	jrec $EXITED b.service 300 COMMAND=ExecStart EXIT_CODE=killed EXIT_STATUS=9
+	jrec $FAILED b.service 300 UNIT_RESULT=oom-kill
+	jrec $STARTED b.service 303
+	jrec $EXITED a.service 390 COMMAND=ExecStartPost EXIT_CODE=exited EXIT_STATUS=1
+	jrec $STOPPED a.service 400
+	jrec $STARTED a.service 401
+	jrec $STARTED c.service 500
+	jrec $STARTED d.service 500
+	jrec $EXITED d.service 600 COMMAND=ExecStart EXIT_CODE=dumped EXIT_STATUS=11
+	jrec $FAILED d.service 600 UNIT_RESULT=core-dump
+	jrec $STOPPED d.service 601
+	jrec $FAILED e.service 700 UNIT_RESULT=resources
+	jrec $STARTED f.service 100
+	jrec $ENDED f.service 800
+	jrec $STARTED f.service 803
+} >"$T/journal"
+want=$'a.service\t400\tsuccess\t-\t-\nb.service\t300\toom-kill\t-\t9\nd.service\t600\tcore-dump\t-\t11\ne.service\t700\tresources\t-\t-\nf.service\t800\tsuccess\t-\t-'
+eq "exits: the last one of each, by exact unit" "$(tm_exits <"$T/journal" | sort)" "$want"
+eq "exits: no journal, no statement" "$(tm_exits </dev/null)" ""
+eq "exits: names of signals" "$(_tm_signal 9) $(_tm_signal 15) $(_tm_signal x) $(_tm_signal 999)" "SIGKILL SIGTERM - -"
+eq "exits: reasons" "$(for i in success oom-kill exec-condition ''; do _tm_reason "$i"; done | paste -sd' ')" "clean oom-kill other -"
+
+RF=$T/state/tunnel-runs.tsv
+runs() { # GUARDIAN(1|0) UNIT:START_US:EXIT_US:RESULT:CODE:STATUS:RESTARTS... -> one line per unit; asked units in $T/asked
+	local save=$1 s
+	shift
+	: >"$T/asked"
+	(
+		BH=() BH_IDS=() TM_BTIME=1000000 TM_SAVE=$save
+		for s; do
+			IFS=: read -r u st ex re co sta nr <<<"$s"
+			BH_IDS+=("$u")
+			BH["$u/start_us"]=$st BH["$u/exit_us"]=$ex BH["$u/result"]=$re BH["$u/exit_code"]=$co BH["$u/exit_status"]=$sta BH["$u/restarts"]=$nr
+		done
+		_tm_journal_exits() {
+			echo "$*" >>"$T/asked"
+			cat "$T/journal"
+		}
+		_tm_runs
+		for u in "${BH_IDS[@]}"; do echo "$u ${TM_RUN[$u]:-none}" | tr '\t' ' '; done
+	)
+}
+rm -f "$RF"
+A=a.service:401000000:0:success:0:0:1 B=b.service:303000000:0:success:0:0:1 C=c.service:500000000:0:success:0:0:0
+want="a.service 401000000/0 1000401 400 clean - -
+b.service 303000000/0 1000303 300 oom-kill - SIGKILL
+c.service 500000000/0 - - - - -"
+eq "runs: a live document reads the journal" "$(runs 0 $A $B $C)" "$want"
+no_ "runs: ... and keeps nothing" test -e "$RF"
+eq "runs: the guardian as well" "$(runs 1 $A $B $C)" "$want"
+eq "runs: all units in one question" "$(cat "$T/asked")" "a.service b.service c.service"
+i=$(stat -c %i "$RF")
+eq "runs: next tick, same answer" "$(runs 1 $A $B $C)" "$want"
+eq "runs: ... the journal is not asked again, nothing is written" "$(cat "$T/asked")$(stat -c %i "$RF")" "$i"
+eq "runs: a live document uses it, too" "$(runs 0 $A $B $C)$(cat "$T/asked")" "$want"
+eq "runs: one tunnel started again: only that one is asked for" "$(runs 1 $A ${B/303000000/900000000} $C | sed -n 2p) | $(cat "$T/asked")" "b.service 900000000/0 1000900 300 oom-kill - SIGKILL | b.service"
+eq "runs: down now: systemd knows, no journal" "$(runs 1 a.service:401000000:950000000:exit-code:1:7:1 b.service:900000000:960000000:signal:2:15:1 $C)$(cat "$T/asked")" "a.service 401000000/950000000 1000401 1000950 exit-code 7 -
+b.service 900000000/960000000 1000900 1000960 signal - SIGTERM
+c.service 500000000/0 - - - - -"
+runs 1 $C >/dev/null
+eq "runs: a unit that is gone is forgotten" "$(cut -f1 "$RF" | tail -n +2)" c.service
+sed -i '1s/.*/# another-boot/' "$RF"
+runs 1 $C >/dev/null
+eq "runs: after a reboot nothing old is believed" "$(cat "$T/asked") $(head -1 "$RF")" "c.service # $(cat /proc/sys/kernel/random/boot_id)"
+eq "runs: never started: nothing" "$(runs 0 x.service:0:0:success:0:0:0 pid5:7:0:success:0:0:0)" "x.service none
+pid5 none"
+eq "runs: in the document" "$(
+	printf 'tunnels.0.state.last_exit.reason\toom-kill\ntunnels.0.state.last_exit.signal\tSIGKILL\ntunnels.0.state.last_restart_unix\t5\ntunnels.1.unit\tx.service\n' | js_render status >"$T/doc"
+	j "$T/doc" '[(t["state"]["last_restart_unix"], t["state"]["last_exit"]) for t in d["tunnels"]]'
+)" "[(5, {'at_unix': None, 'reason': 'oom-kill', 'code': None, 'signal': 'SIGKILL'}), (None, {'at_unix': None, 'reason': None, 'code': None, 'signal': None})]"
+yes_ "runs: valid" valid status "$T/doc"
+
+# ---------------------------------------------------------------------------
+# config_hash
+# ---------------------------------------------------------------------------
+cat >"$T/cfg" <<'EOF'
+config.kernel.swappiness	10
+config.kernel.tcp_mem_max_pages	100
+config.kernel.conntrack_max	65536
+config.dns.cache_size	10000
+config.dns.resolvers.0	127.0.0.1
+interfaces.0.name	ens160
+interfaces.0.role	uplink
+interfaces.0.config.mtu	1500
+interfaces.0.config.rx_ring	1024
+interfaces.1.name	tun1
+interfaces.1.role	tunnel
+interfaces.1.config.mtu	1320
+tunnels.0.unit	a.service
+tunnels.0.state.main_pid	77
+tunnels.0.config.mtu	1320
+tunnels.1.unit	b.service
+tunnels.1.config.mtu	1420
+tunnels.2.unit	pid:4711
+tunnels.2.config.mode	client
+state.cpu.load1	0.5
+EOF
+h=$(tm_config_hash <"$T/cfg")
+yes_ "hash: 16 hex digits" test -n "$([[ "$h" =~ ^[0-9a-f]{16}$ ]] && echo y)"
+eq "hash: the order of the records does not matter" "$(shuf "$T/cfg" | tm_config_hash)" "$h"
+eq "hash: nor that of the tunnels" "$(sed 's/^tunnels\.0/tunnels.9/; s/^interfaces\.0/interfaces.5/' "$T/cfg" | tm_config_hash)" "$h"
+eq "hash: counters, states and pids do not matter" "$(sed -E 's/^(state.cpu.load1|tunnels.0.state.main_pid)\t.*/\1\t9/; s/pid:4711/pid:4712/; s/^(config.kernel.(tcp_mem_max_pages|conntrack_max)|config.dns.cache_size|interfaces.0.config.rx_ring)\t.*/\1\t1/' "$T/cfg" | tm_config_hash)" "$h"
+for i in 's/^(config.kernel.swappiness)\t.*/\1\t60/' 's/^(config.dns.resolvers.0)\t.*/\1\t1.1.1.1/' 's/^(interfaces.0.config.mtu)\t.*/\1\t9000/' 's/^(tunnels.1.config.mtu)\t.*/\1\t1400/' 's/^(tunnels.1.unit)\t.*/\1\tc.service/'; do
+	yes_ "hash: another setting, another hash ($i)" test "$(sed -E "$i" "$T/cfg" | tm_config_hash)" != "$h"
+done
+# the two tunnels swap their settings: not the same
+yes_ "hash: a setting belongs to its tunnel" test "$(sed -E 's/^(tunnels.0.config.mtu)\t.*/\1\t1420/; s/^(tunnels.1.config.mtu)\t.*/\1\t1320/' "$T/cfg" | tm_config_hash)" != "$h"
+hashed() { # SETUP -> config_hash of a document put together from $T/cfg
+	(
+		eval "$1"
+		{
+			cat "$T/cfg"
+			printf '!at\t5\n!end\n'
+		} | tm_assemble status live 0 || true
+	) >"$T/doc"
+	j "$T/doc" 'd["config_hash"]'
+}
+eq "hash: in the document" "$(hashed :)" "$h"
+eq "hash: a part of the settings is missing: null" "$(printf '!err\ttunnels\tdeadline\tx\n' >>"$T/cfg" && hashed :)" None
+
+# ---------------------------------------------------------------------------
+# Counters of the window, and the role in the monitoring's words
+# ---------------------------------------------------------------------------
+# ens160: 5000 packets in and 3000 out in 2.5 s; CPU 1 spends 80% in softirq
+printf '@dev %s\n' "0
+ens160: 1000 100 0 7 0 0 0 0 2000 200 0 1 0 0 0 0" "1
+ens160: 9000 5100 0 9 0 0 0 0 8000 3200 0 1 0 0 0 0" >"$T/net"
+printf '@stat %s\n' "0
+cpu0 0 0 0 100 0 0 10 0 0 0
+cpu1 0 0 0 100 0 0 10 0 0 0" "1
+cpu0 0 0 0 190 0 0 20 0 0 0
+cpu1 0 0 0 120 0 0 90 0 0 0" >>"$T/net"
+{
+	printf 'interfaces.0.name\tens160\n'
+	tm_counters ens160 2.5 <"$T/net"
+} | js_render status >"$T/doc"
+yes_ "window: valid" valid status "$T/doc"
+eq "window: packets as counts and as rates" "$(j "$T/doc" '[d["interfaces"][0]["live_delta"][k] for k in ("rx_packets", "tx_packets", "rx_packets_per_s", "tx_packets_per_s", "rx_dropped", "rx_no_descriptor")] + [d["interfaces"][0]["boot_cumulative"]["rx_packets"]]')" "[5000, 3000, 2000, 1200, 2, None, 5100]"
+eq "window: the busiest CPU's softirq share" "$(j "$T/doc" '[d["live_delta"]["cpu"]["busiest_softirq_pct"], [c["live_delta"]["softirq_pct"] for c in d["cpus"]]]')" "[80.0, [10.0, 80.0]]"
+eq "dns: all queries, next to the shares" "$(dns_stubs; TM_FD=1 tm_sec_dns | js_render status >"$T/doc"; j "$T/doc" 'd["state"]["dns"]["queries_total"] == d["boot_cumulative"]["dns"]["answered_from_cache"] + d["boot_cumulative"]["dns"]["forwarded"] > 0')" True
+eq "role: in the monitoring's words" "$(for i in iran-relay kharej-exit mixed unknown; do printf 'host.role_class\t%s\n' "$(
+	(
+		M=([role/detected]=$i) TM_FD=1
+		tm_sec_role
+	) | sed -n 's/^host.role_class\t//p'
+)"; done | cut -f2 | paste -sd' ')" "relay foreign mixed unknown"
+
 # ---------------------------------------------------------------------------
 # Idle time: one total with, one without qzop's own use
 # ---------------------------------------------------------------------------
@@ -425,7 +644,8 @@ run_doc() { # NAME KIND SETUP -> $T/doc, RC, MS
 FAST='audit_collect() { _tm_window 0; sleep "$1"; _tm_window 1; for s in hardware role kernel nic dns xui backhaul disk score; do _tm_on_section $s; done; }'
 is_root() { return 0; }
 run_doc "complete" status "$FAST"
-eq "complete: rc 0" "$RC $(j "$T/doc" '[d["complete"], d["errors"], d["source"], d["window_s"]]')" "0 [True, [], 'live', 1]"
+eq "complete: rc 0" "$RC $(j "$T/doc" '[d["complete"], d["errors"], d["source"], round(d["window_s"])]')" "0 [True, [], 'live', 1]"
+eq "window: measured, the same in both places" "$(j "$T/doc" '[d["window_s"] == d["live_delta"]["window_s"], 1 <= d["window_s"] < 1.6]')" "[True, True]"
 run_doc "hung DNS" status "$FAST; dns_stubs; dz_query() { sleep 60; }"
 eq "hung DNS: rc 3, only dns is missing" "$RC $(j "$T/doc" '[d["complete"], [(e["section"], e["code"]) for e in d["errors"]]]')" "3 [False, [('dns', 'deadline')]]"
 eq "hung DNS: the rest is there, and what dns had already" "$(j "$T/doc" '[len(d["cpus"]) > 0, d["boot_cumulative"]["dns"]["forwarded"], d["health"]["score"] is not None]')" "[True, 100, True]"
@@ -546,6 +766,72 @@ yes_ "guardian: replaced, not rewritten in place" test "$(stat -c %i "$QZOP_STAT
 cat <&7 >"$T/doc"
 exec 7<&-
 yes_ "guardian: who had the old one open reads it whole" valid status "$T/doc"
+
+# publishing: at no moment is there a file that is half written, not on disk or
+# not readable for its readers under the name status.json
+steps() { # SETUP: what _tm_publish does, in order
+	(
+		eval "$1"
+		chown() { echo "owner $1" >>"$T/steps" && command chown "$@"; }
+		chmod() { echo "mode $1" >>"$T/steps" && command chmod "$@"; }
+		dd() { echo "write $(stat -c %a "${1#of=}") $(printf '%s ' "$@" | grep -o conv=fsync)" >>"$T/steps" && command dd "$@"; }
+		mv() { echo "rename $(stat -c %a "${*: -2:1}") $(tail -c 1 "${*: -2:1}" | od -An -c | tr -d ' ')" >>"$T/steps" && command mv "$@"; }
+		: >"$T/steps"
+		_tm_publish '{"new": 1}'
+	)
+	paste -sd';' "$T/steps"
+}
+if [[ $EUID -eq 0 ]]; then
+	eq "publish: owner, mode, text with fsync, name" "$(steps :)" 'owner root:adm;mode 0640;write 640 conv=fsync;rename 640 \n'
+	eq "publish: the new document" "$(cat "$QZOP_STATUS_FILE")" '{"new": 1}'
+	for f in chown chmod dd mv; do
+		printf '{"old": 1}\n' >"$QZOP_STATUS_FILE"
+		(
+			eval "$f() { return 1; }"
+			_tm_publish '{"new": 1}'
+		) && ok=1 || ok=0
+		eq "publish: $f fails: the old document stays, no temp file, no failed tick" "$ok $(cat "$QZOP_STATUS_FILE") $(find "$T/run" -name '.qzop-status*')" '1 {"old": 1} '
+	done
+	(
+		ulimit -f 0
+		trap '' XFSZ
+		_tm_publish '{"new": 1}'
+	) 2>/dev/null || true
+	eq "publish: no space left: the old document stays" "$(cat "$QZOP_STATUS_FILE") $(find "$T/run" -name '.qzop-status*')" '{"old": 1} '
+	: >"$T/run/.qzop-status.aBc123"
+	: >"$T/run/other"
+	_tm_publish '{"new": 1}'
+	eq "publish: what a killed tick left is removed, nothing else" "$(find "$T/run" -name '.qzop-status*')$(ls "$T/run/other")" "$T/run/other"
+	rm -f -- "$T/run/other"
+	(
+		umask 077
+		QZOP_STATUS_FILE=$T/newrun/status.json tm_guardian_write
+	)
+	eq "publish: a strict umask does not lock the readers out" "$(stat -c '%a %n' "$T/newrun" "$T/newrun/status.json" | sed "s|$T/||" | paste -sd' ')" "755 newrun 640 newrun/status.json"
+fi
+
+GD_T0=${EPOCHREALTIME/[.,]/}
+tm_guardian_write
+[[ $EUID -ne 0 ]] || eq "monitor: finds everything it needs" "$(python3 -I "$REPO/tests/fixtures/monitor_contract.py" "$QZOP_STATUS_FILE")" ok
+i=$(j "$QZOP_STATUS_FILE" 'd["config_hash"]')
+"$REPO/qzop" --status --json >"$T/doc" 2>/dev/null || true
+[[ $EUID -ne 0 ]] || eq "config_hash: a live document has the guardian's" "$(j "$T/doc" 'd["config_hash"]')" "$i"
+# when is the next tick due
+next() { # SETUP -> next tick - now, or null
+	(
+		_tm_interval() { echo 180; }
+		eval "$1"
+		printf 'state.guardian.timer_active\t%s\n!at\t5\n!end\n' "${TIMER:-1}" | tm_assemble status guardian 0 || true
+	) >"$T/doc"
+	j "$T/doc" '"null" if d["state"]["guardian"]["next_tick_unix"] is None else round((d["state"]["guardian"]["next_tick_unix"] - '"$EPOCHSECONDS"') / 5) * 5'
+}
+printf '{"state":{"guardian":{"next_tick_unix": %s}}}\n' $((EPOCHSECONDS + 60)) >"$QZOP_STATUS_FILE"
+eq "next tick: from the timer: one interval from now" "$(next 'SYSTEMD_EXEC_PID=$$')" 180
+eq "next tick: by hand: the timer goes on as before" "$(next 'SYSTEMD_EXEC_PID=1')" 60
+printf '{"state":{"guardian":{"next_tick_unix": %s}}}\n' $((EPOCHSECONDS - 60)) >"$QZOP_STATUS_FILE"
+eq "next tick: by hand, and the last one is overdue: not known" "$(next 'unset SYSTEMD_EXEC_PID')" null
+eq "next tick: no timer: none" "$(next 'SYSTEMD_EXEC_PID=$$ TIMER=0')" null
+tm_guardian_write
 (QZOP_STATUS_FILE=/proc/nope/status.json tm_guardian_write) && ok=1 || ok=0
 eq "guardian: a file it cannot write does not fail the tick" "$ok" 1
 tm_guardian_forget

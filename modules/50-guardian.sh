@@ -1210,6 +1210,7 @@ guardian_tick_main() {
 		shift
 	done
 	require_root --guardian-tick
+	GD_T0=${EPOCHREALTIME/[.,]/} # how long a tick takes goes into the JSON document
 	qz_enable_file_log
 	mkdir -p -- "$QZOP_GD_STATE_DIR" && chmod 0700 -- "$QZOP_GD_STATE_DIR"
 	GD_NOW=$(date +%s)

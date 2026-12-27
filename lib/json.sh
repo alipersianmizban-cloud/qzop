@@ -26,7 +26,7 @@
 [[ -n "${_QZOP_JSON_LOADED:-}" ]] && return 0
 _QZOP_JSON_LOADED=1
 
-JS_SCHEMA_VERSION="1.3"
+JS_SCHEMA_VERSION="1.4"
 : "${JS_MAX_BYTES:=65536}"
 
 # PATH | TYPE | SCOPE | DESCRIPTION
@@ -44,9 +44,10 @@ qzop_commit|str!|S|the installed commit (40 hex digits), unknown for a manual co
 qzop_ref|str!|S|the branch, tag or commit it was installed from
 generated_at|str!|S|when the measurement window ended, UTC (RFC 3339)
 generated_at_unix|int!|S|the same as Unix time: now minus this is the age of the data
+config_hash|str|S|16 hex digits: the same settings give the same hash. Of config.* (without tcp_mem_*, conntrack_max, cache_size and the log_caps reason), tunnels[].config of every unit, and name, mtu and txqueuelen of the uplink. A new qzop_version may change it as well; null = a part of the settings could not be read
 source|enum!:live,guardian|S|live = measured for this call; guardian = written by the timer to /run/qzop/status.json
 refresh_interval_s|int|S|how often the guardian rewrites the file; null for live
-window_s|num|S|length of the live_delta measurement window
+window_s|num|S|the same as live_delta.window_s
 duration_ms|int|S|how long collecting took
 complete|bool!|S|false = something is missing, see errors
 errors|list:32|S|what is missing and why
@@ -75,6 +76,7 @@ host.cpu_model|str|A|
 host.vcpus|int|S|
 host.effective_cpus|num|S|vcpus, or the cgroup CPU quota when that is lower
 host.role|enum:iran-relay,kharej-exit,mixed,unknown|S|
+host.role_class|enum:relay,foreign,mixed,unknown|S|relay = role iran-relay, foreign = role kharej-exit
 host.role_confidence|enum:high,medium,low,none,override|S|override = set with --role or QZOP_ROLE
 health.score|int|S|0 to 100
 health.grade|enum:A,B,C,D,F|S|
@@ -156,6 +158,7 @@ state.dns.upstream_answers|bool|S|
 state.dns.upstream_latency_ms|num|S|
 state.dns.answered_without_waiting_pct|num|S|from cache or stale cache, since dnsmasq started
 state.dns.stale_pct|num|S|the stale part of it
+state.dns.queries_total|int|S|how many queries these two shares are taken from: all since dnsmasq started (boot_cumulative.dns.service_start_unix)
 state.dns.intercepted|bool|S|192.0.2.1, an address no server has, answered a DNS query for one of a few names that are often filtered: the network answers in place of the resolvers, at least for such names, so another upstream does not help. Measured about every 30 min; null = not asked (not an Iran network, no local cache, no python3, --quick)
 state.ssh.failed_logins_per_hour|num|S|from btmp, over at most the last 24 hours
 state.ssh.failed_logins_sampled|int|S|
@@ -164,6 +167,8 @@ state.ssh.source_count|int|S|different addresses in the sample
 state.guardian.timer_active|bool|S|
 state.guardian.last_tick_unix|int|S|
 state.guardian.last_tick_status|enum:ok,deadman,busy|S|busy = skipped, another qzop run held the lock
+state.guardian.last_tick_duration_ms|int|S|from its start until this document was written
+state.guardian.next_tick_unix|int|S|when the timer is due again: refresh_interval_s after the end of the last tick; it may start up to 35 s later. In the past by more than that = the guardian does not run. null = no active timer, or not known after a tick by hand
 state.guardian.ssh_deadman|bool|S|true = tripped: every automatic action is frozen
 state.guardian.checks|list:8|S|
 state.guardian.checks[].name|str|S|
@@ -187,10 +192,12 @@ state.tunnels.idle|int|S|
 state.tunnels.down|int|S|
 state.tunnels.leftover|int|S|
 state.tunnels.disabled|int|S|
+live_delta.window_s|num|S|seconds between the two readings all counters under live_delta come from, to 0.01 s. For rates over minutes or hours take the difference of two polls of boot_cumulative instead: this window is about 2 s of every refresh_interval_s
 live_delta.cpu.user_pct|num|S|
 live_delta.cpu.system_pct|num|S|
 live_delta.cpu.iowait_pct|num|S|
 live_delta.cpu.softirq_pct|num|S|
+live_delta.cpu.busiest_softirq_pct|num|S|of the CPU that spends most time in softirq: one full CPU limits the NIC queue it serves
 live_delta.cpu.steal_pct|num|S|
 live_delta.cpu.idle_pct|num|S|what qzop itself used while it measured counts as idle here: the average of cpus[].live_delta.idle_pct plus qzop_self_pct
 live_delta.cpu.qzop_self_pct|num|S|of all CPUs together: used by qzop itself while it measured; contained in idle_pct, not in user_pct and system_pct
@@ -268,6 +275,9 @@ interfaces[].live_delta.rx_bytes_per_s|int|S|
 interfaces[].live_delta.tx_bytes_per_s|int|S|
 interfaces[].live_delta.rx_packets_per_s|int|S|
 interfaces[].live_delta.tx_packets_per_s|int|S|
+interfaces[].live_delta.rx_packets|int|S|in live_delta.window_s, like rx_dropped
+interfaces[].live_delta.tx_packets|int|S|
+interfaces[].live_delta.rx_no_descriptor|int|S|vmxnet3 uplink: packets lost because no receive buffer was free, sum of rx_queues[]; not in rx_dropped
 interfaces[].live_delta.rx_dropped|int|S|
 interfaces[].live_delta.tx_dropped|int|S|
 interfaces[].live_delta.rx_errors|int|S|
@@ -331,6 +341,11 @@ tunnels[].state.active_state|str|S|systemd ActiveState
 tunnels[].state.sub_state|str|S|systemd SubState
 tunnels[].state.main_pid|int|S|
 tunnels[].state.active_since_unix|int|S|
+tunnels[].state.last_restart_unix|int|S|when it was last started again since the boot, by systemd (Restart=) or by hand; null = not since the boot, or not known
+tunnels[].state.last_exit.at_unix|int|S|when its last run ended. All of last_exit is null when none has ended since the boot, or the journal no longer has it
+tunnels[].state.last_exit.reason|enum:clean,exit-code,signal,core-dump,oom-kill,watchdog,timeout,start-limit-hit,protocol,resources,other|S|the Result systemd gave it; clean = stopped or restarted on request, or exit code 0
+tunnels[].state.last_exit.code|int|S|exit code of the process; null when a signal ended it or it is not known
+tunnels[].state.last_exit.signal|str|S|e.g. SIGKILL
 tunnels[].state.interfaces|str:8|S|names; their queues are in interfaces[]
 tunnels[].state.mtu|int|S|of the interface
 tunnels[].state.established|int|S|TCP connections of the process
@@ -341,18 +356,24 @@ tunnels[].state.mss_clamp.ipv4|int|S|null while active = follows the route MTU
 tunnels[].state.mss_clamp.ipv6|int|S|
 tunnels[].live_delta.rx_bytes_per_s|int|S|
 tunnels[].live_delta.tx_bytes_per_s|int|S|
+tunnels[].live_delta.rx_packets_per_s|int|S|
+tunnels[].live_delta.tx_packets_per_s|int|S|
 tunnels[].live_delta.rx_dropped|int|S|
 tunnels[].live_delta.tx_dropped|int|S|
 tunnels[].live_delta.cpu_pct|num|S|of one core
 tunnels[].live_delta.io_bytes_per_s|int|S|
-tunnels[].boot_cumulative.counted_from|enum:interface_creation|S|for the byte and drop counters
+tunnels[].boot_cumulative.counted_from|enum:interface_creation|S|for the byte, packet and drop counters
 tunnels[].boot_cumulative.rx_bytes|int|S|
 tunnels[].boot_cumulative.tx_bytes|int|S|
+tunnels[].boot_cumulative.rx_packets|int|S|
+tunnels[].boot_cumulative.tx_packets|int|S|
 tunnels[].boot_cumulative.rx_dropped|int|S|
 tunnels[].boot_cumulative.tx_dropped|int|S|
 tunnels[].boot_cumulative.restarts|int|S|systemd NRestarts
 findings|list:48|S|most severe first: what health.critical, .warning and .info count
+findings[].id|str|S|this one finding, for as long as it is there: its code, or code:subject where one kind can be there more than once (the unit, the interface, ...)
 findings[].code|str|S|short name of the kind of finding; stays the same between versions, the title does not
+findings[].since_unix|int|S|when the guardian first saw this id; a gap of up to 15 minutes does not end it. null = no guardian tick has seen it yet
 findings[].severity|enum:CRIT,WARN,INFO|S|
 findings[].category|str|S|
 findings[].points|int|S|taken off the score
