@@ -8,7 +8,7 @@ qzop never applies static templates. Every finding and (from Phase 2 on) every
 change is derived from live measurements taken on the server itself. Every
 state-changing action is snapshotted first and can be rolled back.
 
-> **Status: v2.3.1 (`--nic-ring --yes`: one command that keeps the change or undoes it; a cheaper guardian tick).** Deep read-only profiler with a
+> **Status: v2.4.0 (`--anti-flood`: an opt-in limit on connections per outside address; `conn_flood` in every audit).** Deep read-only profiler with a
 > health score; snapshots and rollback; an adaptive kernel / socket / conntrack /
 > NIC+TUN tuner (`--tune-kernel`); a measured local DNS cache that xray uses
 > through the OS resolver (`--tune-dns`); a Backhaul tunnel optimizer
@@ -38,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/in
 Options go after `bash -s --`, for example to install a specific branch or tag:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash -s -- --ref v2.3.1
+curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash -s -- --ref v2.4.0
 ```
 
 That one command also **sets the server up**: after the files are in place it runs
@@ -51,7 +51,7 @@ only missing lightweight packages (`iproute2`, `dnsutils`, `jq`, `iputils-ping`,
 `bash -n`, swaps the install directory with renames, and verifies the result.
 Uninstall with `sudo bash /opt/qzop/install.sh --uninstall`: the command, `/opt/qzop`
 the qzop-guardian/qzop-logrotate timers, the tunnel start hook and the opt-in
-units go, without restarting a tunnel (a running guardian tick is waited for,
+units go (also the limits of `--anti-flood`), without restarting a tunnel (a running guardian tick is waited for,
 never killed half way); snapshots and logs are kept, and tuning
 stays in effect. `--uninstall --purge` first runs `qzop --rollback baseline --yes`
 (every qzop change undone, resolv.conf back to what it was), then removes qzop.
@@ -61,7 +61,7 @@ Each release (`vX.Y.Z` tag) also publishes `qzop-vX.Y.Z.tar.gz`, `install.sh` an
 `SHA256SUMS` on the GitHub release page, for offline installs:
 
 ```bash
-sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v2.3.1.tar.gz
+sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v2.4.0.tar.gz
 ```
 
 ### Converge: the same setup everywhere
@@ -95,7 +95,7 @@ sudo qzop --converge               # do it (--yes: do not ask)
   first snapshot is the baseline that `--uninstall --purge` goes back to.
 - **Never**: a tunnel or rtun restart, an MTU, `x-ui.db`, sshd, or an opt-in
   (`--fast-boot`, `--lock-sysctl`, `--udp-rcvbuf`, `--rps-tun`, `--max-orphans`,
-  `--nic-ring`, `--force-xui-dns`). Opt-ins somebody enabled stay as they are.
+  `--nic-ring`, `--anti-flood`, `--force-xui-dns`). Opt-ins somebody enabled stay as they are.
 - **Leave steps out on one host**: `QZOP_CONVERGE_SKIP=dns,disk` in
   `/etc/qzop/qzop.conf` (e.g. `guardian` where you removed it), or once with `--skip`.
 
@@ -105,7 +105,7 @@ the reason) or `failed` (with the reason).
 One line for a fleet check:
 
 ```bash
-qzop --version    # qzop 2.3.1 (commit <40 hex digits>, ref main)
+qzop --version    # qzop 2.4.0 (commit <40 hex digits>, ref main)
 ```
 
 ### Updating
@@ -115,7 +115,7 @@ sudo qzop --update                 # same ref as installed (or QZOP_UPDATE_REF),
 sudo qzop --update --dry-run       # download and check it, show what it would change here; installs nothing
 sudo qzop --update --code-only     # only qzop itself (also --no-converge)
 sudo qzop --update --check         # is there a newer commit? (rc 10 = yes)
-sudo qzop --update --ref v2.3.1    # a specific branch / tag / commit
+sudo qzop --update --ref v2.4.0    # a specific branch / tag / commit
 sudo qzop --update --from qzop.tar.gz   # offline / air-gapped servers
 sudo qzop --update --revert        # swap back to the previous install (code only)
 ```
@@ -143,7 +143,7 @@ keys are accepted, with safe characters only, and environment variables win:
 `QZOP_LIVE_BPS`, `QZOP_IDLE_BURN_CPU`, `QZOP_REPO`, `QZOP_UPDATE_REF`, `QZOP_TXQUEUELEN`,
 `QZOP_BASELINE_KEEP`, `QZOP_GUARD_KEEP`, `QZOP_REASSERT_HOOK` (`0` = no start hook),
 `QZOP_REASSERT_SECS` (30), `QZOP_LOCK_WAIT`, `QZOP_DNS_STALE` (3600, `0` = off),
-`QZOP_CONVERGE_SKIP` (steps `--converge` leaves out), `QZOP_SYSLOG_CAP` (`0` = off), `QZOP_FQ_NICS` (a further NIC to watch), and the guardian's `QZOP_GUARD_*` keys (see
+`QZOP_CONVERGE_SKIP` (steps `--converge` leaves out), `QZOP_SYSLOG_CAP` (`0` = off), `QZOP_FQ_NICS` (a further NIC to watch), `QZOP_FLOOD_ALLOW` (addresses that may hold any number of connections), and the guardian's `QZOP_GUARD_*` keys (see
 below). Numeric keys accept whole numbers only; anything else is reported and
 ignored.
 
@@ -304,6 +304,7 @@ Files it may create (all contain `qzop`, so rollback removes exactly these):
 | one CPU saturated with network softirq, others idle, low steal | **opt-in** `--rps-tun UNIT`: RPS on that unit's own TUN only, set again by that unit's start hook |
 | `TCPAbortOnMemory`, told apart in the kernel log: `too many orphaned sockets` or `out of memory -- consider tuning tcp_mem` | report only, with `tcp_max_orphans` and `tcp_mem`. **Opt-in** `--max-orphans`: 32768 (2–4 GiB) or 65536 (> 4 GiB), only when orphans are the cause |
 | vmxnet3 `pkts rx OOB` rising, on an Iran relay | per RX queue in `--audit`, with its cause; **opt-in** `--nic-ring` (below) |
+| one outside address with 250 connections or more | finding `conn_flood`; **opt-in** `--anti-flood` (below) |
 
 Queues the kernel made itself (`mq 0:`) cannot be changed in place: the plan says
 so before the one rebuild per queue they need, in which packets waiting at that
@@ -413,6 +414,124 @@ five days: run it one to four days after the change.
 rings, with the same script and another NIC reset. A plain `--uninstall` removes
 the rule only. RX queues the driver gave up come back with a reboot, nothing else
 brings them back; the check for unbroken memory is there to avoid that.
+
+### `--anti-flood`: one address with thousands of connections
+
+An attacker, or a broken client that reconnects in a loop, can hold thousands of
+connections and send thousands of SYNs from one address. Every audit, `--status`
+and guardian tick looks for that (nothing to switch on): the finding **`conn_flood`**
+names each outside address with 250 connections or more to ports of this server,
+or 100 half-open ones. Tunnels, their ports and their other ends, SSH, private
+networks, and connections this server opened itself do not count.
+
+The limits themselves are **opt-in**. Nothing sets them by itself: not `--converge`,
+not `install.sh`, `--apply` or the guardian.
+
+```bash
+sudo qzop --anti-flood --dry-run
+```
+
+Shows who is over the limit now, and every port, network and address that is exempt.
+
+```bash
+sudo qzop --anti-flood --observe --yes
+```
+
+The same rules, but they only count and **drop nothing**. After some hours, with the
+busiest time of the day in them, `--verify` shows whom they would have limited:
+
+```bash
+sudo qzop --anti-flood --verify
+```
+
+```bash
+sudo qzop --anti-flood --yes --cap 203.0.113.9
+```
+
+From here on they limit. `--cap` names an address that is over the limit already and
+is meant to be limited; without it (or `--allow`, for a customer or a CDN) qzop refuses
+to guess what it is.
+
+```bash
+sudo qzop --anti-flood --revert
+```
+
+| Limit, per outside address | Default | Option |
+|---|---|---|
+| connections at the same time | 300 | `--max-conn N` (100 or more) |
+| new connections | 40 per second, after 100 at once | `--rate N`, `--burst N` |
+| penalty: no new connection for S seconds after going over a limit | off | `--penalty S` (10–600) |
+
+What is over a limit is dropped, and the address gets in again as soon as it is
+under it. Nobody is banned. Options that are not given stay as they were set before.
+
+**Never limited**
+
+- anything that comes in over another interface than the uplink: `tun*`, `backhaul*`, `wg*`, ...
+- every packet of a connection that exists, UDP, GRE and IPIP, and what this server opens
+  itself. A tunnel that connects from here (`client`) is therefore never touched
+- 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16,
+  `::1`, `fc00::/7`, `fe80::/10`
+- the ports of sshd (whatever they are), of a Backhaul server (`bind_addr`) and every port of
+  `rtun*` processes, for everybody
+- the public addresses of the tunnels' other ends: from the configs of Backhaul and
+  rtun, and whoever is connected to a tunnel port when the limits are set
+- `--allow`, and `QZOP_FLOOD_ALLOW=` in `/etc/qzop/qzop.conf` (addresses or networks,
+  comma separated; those are no `conn_flood` either)
+
+**How it works.** One nftables table of its own, `inet qzop_shield`, in prerouting after
+connection tracking and before DNAT, so forwarded ports count too. nftables and not
+iptables: Ubuntu 24.04 and 26.04 both ship it, a rule set is loaded in one transaction,
+and one rule per address family counts all addresses for all ports. The table decides
+for itself only: rules of rtun, ufw, fail2ban, Docker or an admin are not read or
+written, and still apply to everything that passes here.
+
+**How it is set.** Like a ring change: a systemd timer that undoes it is armed first
+(300 s). Then qzop loads the rules and watches: sshd takes connections and yours
+answers, the tunnels carry packets, traffic and new connections come in as before, and
+no more than two addresses nobody expected are over a limit (more only if they are at
+most 2 % of all). If all of it holds, the rules stay, also after a reboot
+(`qzop-shield.service`). Anything else, a lost session or `kill` undoes them at once.
+Rules that are in place already are not loaded again; a change is made inside one
+transaction and keeps the counts, except for another `--max-conn`.
+
+If something flushes nftables later (`nft flush ruleset`, a restart of
+`nftables.service`), the guardian reports `anti_flood_missing`, and `anti_flood_ports`
+if a tunnel or sshd listens on a port that was not there before. It repairs neither:
+run `--anti-flood --yes` again.
+
+**What was open before the rules were loaded stays open**, and does not count towards
+the limit. (`--observe` counts from its first moment, and going from there to `--yes`
+keeps the counts: after some hours of it nearly everything is counted.) This closes
+all connections of one address at once, without a restart of xray (also printed by
+`--dry-run` and `--verify`); the second line is for clients of a dual-stack socket:
+
+```bash
+sudo ss -K dst 203.0.113.9
+```
+
+```bash
+sudo ss -K dst '[::ffff:203.0.113.9]'
+```
+
+**Many customers behind one address (CGNAT).** Mobile networks in Iran put hundreds of
+people behind one IPv4 address, and the limits cannot tell them apart:
+
+- the default of 300 is about three times the busiest ordinary address seen on
+  the relays it was made for (77 to 122). `--dry-run` warns when the busiest one holds
+  more than half of the limit. Look at `--observe` over a whole evening first
+- while an attacker holds the 300 of an address, others behind the same address get no
+  *new* connection. `--penalty` makes that worse, which is why it is off
+- after a short outage everybody comes back at once: 97 connections of one address get in
+  immediately, 150 within about 2 s, 300 within about 5 s (clients repeat a lost SYN)
+- a CDN or a reverse proxy in front of the server is a few addresses with very many
+  connections: `--allow` its networks
+- IPv6 counts per /64, which is one customer
+
+**Not covered**: a flood from many addresses with few connections each, forged
+source addresses (SYN cookies, on by default in Ubuntu, are for those), UDP, and a
+link that is full. `conn_flood` sees connections that end on this server; ports that
+are only forwarded (DNAT) have no socket here, but the limits apply to them.
 
 ## Phase 3: local DNS cache + 3x-ui sync (`--tune-dns`)
 
@@ -768,6 +887,15 @@ Since schema 1.4, for monitoring that reads the file every few minutes:
   minutes are a small sample, though: for a rate per hour use the difference of
   `boot_cumulative` between two polls (see **Rates**).
 
+Since schema 1.5, connection floods: the finding `conn_flood` (one, whoever it is
+about: the `id` has no address in it) and `state.flood`, with `sources[]` (`address`,
+`connections`, `syn_recv`, `port`) for the addresses over a threshold and only for them,
+the `busiest_connections` of any address, and how many `addresses` are connected. An
+ordinary client's address is never in the document. `config.anti_flood` and
+`state.anti_flood` say what `--anti-flood` is set to (`off`, `observe`, `enforce`),
+whether it is `in_kernel`, and what it has let through and dropped. A flooder that is held at
+the limit is an `INFO` without points: nobody has to do anything.
+
 Some numbers need care: `live_delta.cpu` leaves out what qzop itself used while it
 measured: `idle_pct` counts it as idle and `qzop_self_pct` says how much it is.
 `cpus[].live_delta.idle_pct` and `rx_queues[].live_delta.cpu_idle_pct` come straight from
@@ -840,7 +968,10 @@ backhaul unit file, drop-in directory and config file. (Not xray's
   Unit drop-ins (e.g. `LimitNOFILE`) only trigger a `daemon-reload`: no restart.
 - A file created after the snapshot is removed only if its name contains `qzop`.
   Files added by packages or admins are listed and kept.
-- sshd, firewall rules, interfaces and packages are never touched.
+- sshd, firewall rules of others, interfaces and packages are never touched. qzop's own
+  nftables tables (MSS clamp, `--anti-flood`) go when the snapshot is from before them;
+  a full rollback never switches the limits of `--anti-flood` on. Undoing
+  `--anti-flood --revert` with `--rollback` does: they come back as they were.
 
 ## Module contract (Phases 2–5)
 
@@ -871,6 +1002,7 @@ sudo tests/test_update.sh  # updater: staging, corrupt/truncated archives, rever
 tests/unit_drift.sh        # re-assert engine, fast path, snapshot pools, sticky keys, /etc/hosts, opt-ins
 sudo tests/unit_net.sh      # packet path: fq flow_limit, snapshot formats, opt-in gates (fake tc)
 sudo tests/unit_nicq.sh     # RX queues and the ring change: evidence, gates, scripts, who may confirm (fake ethtool)
+sudo tests/unit_shield.sh   # connections per address: who counts, who is exempt, the rules, refusals (fake ss and nft)
 sudo tests/unit_json.sh     # JSON documents: published schema, hostile values, size and time limits, hung tools, privacy
 sudo tests/unit_converge.sh # --converge: one step undone alone, saved values, strict no-op, lock hand-over
 sudo tests/test_systemd.sh # test VM / CI only: 125 s network-online.target, x-ui untouched by foreign
@@ -878,6 +1010,7 @@ sudo tests/test_systemd.sh # test VM / CI only: 125 s network-online.target, x-u
                            # two tunnels + crash loop, renamed TUN, uninstall, opt-in lock + boot unit,
                            # flow_limit on a real sch_fq, log caps, stale DNS cache, ring change (timer,
                            # SSH sessions, udev, dead NIC at boot, silent driver failures),
+                           # --anti-flood against real floods next to tunnels, rtun and SSH,
                            # new install, failing steps, upgrades from v1.0.4 and v2.0.0
 sudo tests/smoke.sh        # test VM / CI only: really applies and rolls back Phases 2-5
                            # (fake TUN tunnels + a veth peer in a netns for --tune-tunnels,
@@ -887,11 +1020,11 @@ sudo tests/smoke.sh        # test VM / CI only: really applies and rolls back Ph
 ### Releasing
 
 ```bash
-git tag -a v2.3.1 -m "qzop v2.3.1" && git push origin v2.3.1
+git tag -a v2.4.0 -m "qzop v2.4.0" && git push origin v2.4.0
 ```
 
 The `release` workflow re-runs ShellCheck and the unit tests, checks that the
-tag equals `QZOP_VERSION`, and publishes `qzop-v2.3.1.tar.gz`, `install.sh` and
+tag equals `QZOP_VERSION`, and publishes `qzop-v2.4.0.tar.gz`, `install.sh` and
 `SHA256SUMS` on the GitHub release. A release created in the browser (which creates
 the tag as well) keeps its text and gets the same files a few minutes later.
 
