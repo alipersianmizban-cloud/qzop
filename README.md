@@ -8,7 +8,7 @@ qzop never applies static templates. Every finding and (from Phase 2 on) every
 change is derived from live measurements taken on the server itself. Every
 state-changing action is snapshotted first and can be rolled back.
 
-> **Status: v2.2.0 (RX queues of vmxnet3 relays: what each one loses, and an opt-in larger ring).** Deep read-only profiler with a
+> **Status: v2.3.0 (`status.json` for monitoring: why a tunnel went down, since when a finding is there, when the next tick is due).** Deep read-only profiler with a
 > health score; snapshots and rollback; an adaptive kernel / socket / conntrack /
 > NIC+TUN tuner (`--tune-kernel`); a measured local DNS cache that xray uses
 > through the OS resolver (`--tune-dns`); a Backhaul tunnel optimizer
@@ -38,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/in
 Options go after `bash -s --`, for example to install a specific branch or tag:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash -s -- --ref v2.2.0
+curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash -s -- --ref v2.3.0
 ```
 
 That one command also **sets the server up**: after the files are in place it runs
@@ -61,7 +61,7 @@ Each release (`vX.Y.Z` tag) also publishes `qzop-vX.Y.Z.tar.gz`, `install.sh` an
 `SHA256SUMS` on the GitHub release page, for offline installs:
 
 ```bash
-sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v2.2.0.tar.gz
+sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v2.3.0.tar.gz
 ```
 
 ### Converge: the same setup everywhere
@@ -105,7 +105,7 @@ the reason) or `failed` (with the reason).
 One line for a fleet check:
 
 ```bash
-qzop --version    # qzop 2.2.0 (commit <40 hex digits>, ref main)
+qzop --version    # qzop 2.3.0 (commit <40 hex digits>, ref main)
 ```
 
 ### Updating
@@ -115,7 +115,7 @@ sudo qzop --update                 # same ref as installed (or QZOP_UPDATE_REF),
 sudo qzop --update --dry-run       # download and check it, show what it would change here; installs nothing
 sudo qzop --update --code-only     # only qzop itself (also --no-converge)
 sudo qzop --update --check         # is there a newer commit? (rc 10 = yes)
-sudo qzop --update --ref v2.2.0    # a specific branch / tag / commit
+sudo qzop --update --ref v2.3.0    # a specific branch / tag / commit
 sudo qzop --update --from qzop.tar.gz   # offline / air-gapped servers
 sudo qzop --update --revert        # swap back to the previous install (code only)
 ```
@@ -646,8 +646,9 @@ Two ways to the same document:
 
 - **`/run/qzop/status.json`**: the guardian writes it at every tick (3 minutes)
   from what it measured anyway. Read it for polling: no wait, no load. It is
-  replaced by a rename, so a reader never sees half a file. Mode 0640
-  `root:adm`, like the system logs: a collector needs root or group `adm`.
+  replaced by a rename once it is complete and on disk (fsync), so a reader never
+  sees half a file. Mode 0640 `root:adm`, like the system logs: a collector needs
+  root or group `adm`.
 - **`qzop --status --json`** measures now: about 3 s, never more than 5 s.
 
 `qzop --audit --json` is the same document with advice per finding and full detail.
@@ -662,7 +663,7 @@ the names (`_bytes`, `_ms`, `_pct`, `_per_s`, `_unix`).
 |---|---|---|
 | `config` | settings (sysctls, upstreams, mtu, caps) | drift between servers |
 | `state` | how things are at this moment | gauges, alerts |
-| `live_delta` | what happened in the measurement window (`window_s`, 2 s) | a look at one server |
+| `live_delta` | what happened in the measurement window (`live_delta.window_s`, about 2 s) | a look at one server |
 | `boot_cumulative` | counters | rates between two polls |
 
 The entries of `cpus[]`, `interfaces[]` (with `queues[]`) and `tunnels[]` carry
@@ -709,6 +710,31 @@ Also since schema 1.3, `findings[]` is in the status document, too (`code`,
 `severity`, `category`, `points`, `title`; the advice only in the audit), so
 `health.critical: 1` always has a name. Match on `code`: it stays the same, titles
 carry numbers and may be reworded.
+
+Since schema 1.4, for monitoring that reads the file every few minutes:
+
+- **Tunnels**: `state.last_restart_unix`, and in `state.last_exit` when and why the
+  run before that ended (`reason`, exit `code`, `signal`). systemd forgets this
+  when it starts the unit again, so qzop asks the journal: once per start, not on
+  every tick. Packets next to the bytes, in total and per second.
+- **Findings**: `id` names one finding (`backhaul_stalled:tunnel-7.service`; the
+  `code` alone where there can be only one), `since_unix` is when the guardian first
+  saw it. A finding that comes back within 15 minutes keeps its time; one that stays
+  away longer is a new one. A reboot does not reset it.
+- **The guardian itself**: `state.guardian.next_tick_unix` (the timer adds up to
+  35 s) and `last_tick_duration_ms`.
+- **The server**: `host.role_class` is `relay` for the role `iran-relay` and `foreign`
+  for `kharej-exit`. `config_hash` is the same as long as the settings are: sysctls,
+  resolvers and upstreams, opt-ins, guardian, log caps, every tunnel's config, MTU
+  and queue length of the uplink. Compare it with the server's own last value; a
+  new qzop version may change it, and `null` means that a part could not be read.
+- **Shares with their base**: `state.dns.queries_total` for the DNS percentages;
+  `interfaces[].live_delta.rx_packets` and `rx_no_descriptor` (vmxnet3: lost for want
+  of a receive buffer) next to `config.rx_ring` and `rx_ring_max`;
+  `live_delta.cpu.busiest_softirq_pct` for the one CPU that serves a busy queue.
+- **`live_delta.window_s`** is measured, not assumed. Two seconds of every three
+  minutes are a small sample, though: for a rate per hour use the difference of
+  `boot_cumulative` between two polls (see **Rates**).
 
 Some numbers need care: `live_delta.cpu` leaves out what qzop itself used while it
 measured: `idle_pct` counts it as idle and `qzop_self_pct` says how much it is.
@@ -829,11 +855,11 @@ sudo tests/smoke.sh        # test VM / CI only: really applies and rolls back Ph
 ### Releasing
 
 ```bash
-git tag -a v2.2.0 -m "qzop v2.2.0" && git push origin v2.2.0
+git tag -a v2.3.0 -m "qzop v2.3.0" && git push origin v2.3.0
 ```
 
 The `release` workflow re-runs ShellCheck and the unit tests, checks that the
-tag equals `QZOP_VERSION`, and publishes `qzop-v2.2.0.tar.gz`, `install.sh` and
+tag equals `QZOP_VERSION`, and publishes `qzop-v2.3.0.tar.gz`, `install.sh` and
 `SHA256SUMS` on the GitHub release. A release created in the browser (which creates
 the tag as well) keeps its text and gets the same files a few minutes later.
 
