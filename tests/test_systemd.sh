@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 #
-# Regression tests on a real systemd (v1.0.5 to v2.3.1), for throw-away VMs only: it
+# Regression tests on a real systemd (v1.0.5 to v2.4.0), for throw-away VMs only: it
 # installs/purges dnsmasq, creates fake Backhaul units and a fake x-ui.
 #
 #   tests/test_systemd.sh [dnsboot] [xui] [tunnels] [outage]
 #                          [drift] [lock] [bootfix] [fq] [logs] [stale] [nicring] [nicauto] [nicdeny]
-#                          [nicfail]
+#                          [nicfail] [shield] [shielddeny]
 #                          [json] [converge] [upgrade]
 #                          (default: all)
 #
@@ -40,6 +40,13 @@
 #            sshd, a dead SSH connection of the operator, nobody coming in
 #   nicfail  every way the driver fails without saying so; lost addresses,
 #            routes, rules, sshd: undone at once. --rollback, --uninstall
+#   shield   --anti-flood on an Iran relay with a Backhaul server, rtun and other
+#            people's rules: who is found, who is refused, counting, limiting;
+#            10.10.x.x, tunnel ends, tunnel ports and SSH take any number; nothing is
+#            left after --revert
+#   shielddeny  ... undone at once by a signal, a mute sshd, a silent tunnel, too many
+#            strangers over a limit, a failed verify; by its timer after kill -9;
+#            full rollback and uninstall take it along
 #   json     --status/--audit --json and /run/qzop/status.json against the
 #            published schema with two live tunnels: exact values per unit, 5 s
 #            also on half a CPU and with a hung dnsmasq, complete with 10,000
@@ -115,7 +122,10 @@ cleanup() {
 	ip link del qzt0 2>/dev/null || true
 	ip link del qztmq 2>/dev/null || true
 	ip link del qztring 2>/dev/null || true
-	systemctl stop qzop-nicring-revert.timer 2>/dev/null || true
+	systemctl stop qzop-nicring-revert.timer qzop-shield-revert.timer 2>/dev/null || true
+	systemctl disable --now qzop-shield.service 2>/dev/null || true
+	nft delete table inet qzop_shield 2>/dev/null || true
+	rm -f -- /etc/qzop/qzop-shield.nft "$U/qzop-shield.service" /run/qzop-shield*
 	ip rule del pref 7977 2>/dev/null || true
 	rm -f -- /etc/udev/rules.d/99-qzop-nicring.rules /etc/qzop/qzop-nicring-* "$U/qzop-nicring-boot.service" /run/qzop-nicring*
 	kill "$(cat /run/qzop-test-sshd.pid 2>/dev/null)" 2>/dev/null || true
@@ -1201,6 +1211,283 @@ t_nicring() {
 	nr_end
 }
 
+# --- the limits per outside address (--anti-flood) ----------------------------
+# The NIC is qztring, everybody outside lives in qztpeer: 198.51.100.x and
+# 203.0.113.x are strangers and tunnel ends, 10.10.1.2 is inside a tunnel.
+SH_C=/etc/qzop/qzop-shield.nft SH_U=$U/qzop-shield.service
+sh_table() { nft list table inet qzop_shield >/dev/null 2>&1; }
+sh_none() { # nothing of it anywhere
+	! sh_table && [[ ! -e "$SH_C" && ! -e "$SH_U" && ! -e /etc/systemd/system/multi-user.target.wants/qzop-shield.service ]] && sh_idle
+}
+sh_idle() { inactive qzop-shield-revert.timer && ! compgen -G '/run/qzop-shield*' >/dev/null; }
+sh_others() { # every rule that is not of the shield, with its handles
+	nft -a list ruleset | awk '/^table inet qzop_shield / { skip = 1 } /^table / && !/^table inet qzop_shield / { skip = 0 } !skip'
+}
+sh_same() { [[ "$(sh_others)" == "$SH_RULES" ]]; }
+sh_open() { ip netns exec qztpeer python3 -I "$HERE/fixtures/conns.py" open "$1" 10.97.0.1 "${@:2}"; } # SRC PORT N RATE WAIT HOLD
+sh_hold() { # NAME SRC PORT N RATE WAIT: in the background until sh_end; the number goes to $T/n.NAME
+	sh_open "${@:2}" 600 >"$T/n.$1" &
+	SH_PIDS+=" $!"
+}
+sh_got() { # NAME SECONDS -> how many
+	local _
+	for _ in $(seq $(($2 * 5))); do
+		[[ ! -s "$T/n.$1" ]] || break
+		sleep 0.2
+	done
+	cat "$T/n.$1"
+}
+sh_held() { ss -Htn state established | awk -v a="$1" -v p="$2" '$3 ~ ":" p "$" && index($4, a ":") { n++ } END { print n + 0 }'; } # ADDRESS PORT
+sh_conns() { nft list set inet qzop_shield conns4 | tr ',' '\n' | grep -o "$1 ct count.*" | wc -l; }
+sh_yes() { # rc, output in $T/out
+	local rc=0
+	"$QZ" --anti-flood --dev qztring --yes "$@" >"$T/out" 2>&1 || rc=$?
+	return "$rc"
+}
+sh_snaps() { find /var/backups/qzop -mindepth 1 -maxdepth 1 -name '2*' -printf '%f\n' | sort; }
+sh_between() { (($2 >= $1 && $2 <= $3)); } # MIN N MAX
+sh_json() { "$QZ" --status --json >"$T/s.json" 2>/dev/null && python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$T/s.json" "$1"; }
+
+sh_setup() {
+	local a
+	SH_PIDS=""
+	command -v nft >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nftables >/dev/null
+	ulimit -n "$(ulimit -Hn)"
+	export QZOP_TEST_AF_WAIT="4 6 5"
+	nr_setup
+	for a in 198.51.100.{7,10,50,97,77,60,61,62,200,201,211,212,213,249} 203.0.113.7 10.10.1.2; do ip -n qztpeer addr add "$a/32" dev lo; done
+	ip -n qztpeer link set lo up
+	for a in 198.51.100.0/24 203.0.113.0/24 10.10.1.0/24; do ip route replace "$a" via 10.97.0.2 dev qztring; done
+	sysctl -qw net.core.somaxconn=8192 net.ipv4.tcp_max_syn_backlog=8192
+	# a Backhaul server: its port, and the other end by address
+	printf '[server]\nbind_addr = "0.0.0.0:3080"\ntransport = "wsmux"\nremote_addr = "203.0.113.7:3080"\nports = ["443=443"]\n' >"$D/backhaulqc.toml"
+	cp "$HERE/fixtures/conns.py" "$L/backhaul.py"
+	printf '[Unit]\nDescription=qzop test server\n[Service]\nLimitNOFILE=100000\nExecStart=/bin/bash -c '\''exec -a %s/backhaul python3 -I %s/backhaul.py listen 3080 -c %s/backhaulqc.toml'\''\n' "$L" "$L" "$D" >"$U/backhaulqc.service"
+	sed -i 's/^    listen(sys.argv\[2:\])/    listen([a for a in sys.argv[2:] if a.isdigit()])/' "$L/backhaul.py"
+	# rtun: two ports, its other end in a config file, and a table of its own
+	cp "$(readlink -f "$(command -v python3)")" "$L/rtun"
+	printf 'token: qzop-secret\ngateway_url: wss://198.51.100.77:443/ws\n# old: 198.51.100.78\n' >"$D/rtun.yml"
+	printf '[Unit]\nDescription=qzop test rtun\n[Service]\nLimitNOFILE=100000\nEnvironment=PYTHONHOME=/usr\nExecStart=%s/rtun %s/backhaul.py listen 2087 1313 -f %s/rtun.yml\n' "$L" "$L" "$D" >"$U/rtunqa.service"
+	systemctl daemon-reload
+	systemctl start backhaulqc.service rtunqa.service
+	python3 -I "$HERE/fixtures/conns.py" listen 443 8010 &
+	SH_PIDS+=" $!"
+	nft -f - <<'NFT'
+table inet rtun {
+	chain in {
+		type filter hook input priority 0; policy accept;
+		tcp dport { 2087, 1313 } accept
+	}
+}
+table inet f2b-table {
+	set a { type ipv4_addr
+		elements = { 192.0.2.99 } }
+	chain f {
+		type filter hook input priority -1; policy accept;
+		ip saddr @a tcp dport 2005 reject
+	}
+}
+table ip nat {
+	chain PREROUTING {
+		type nat hook prerouting priority dstnat; policy accept;
+		tcp dport 9443 redirect to :443
+	}
+}
+table ip filter {
+	chain INPUT {
+		type filter hook input priority filter; policy accept;
+		ip saddr 192.0.2.98 drop
+	}
+}
+NFT
+	SH_RULES=$(sh_others)
+	SH_WAS="$(both) $(one backhaulqc) $(one rtunqa)"
+	sleep 1
+	must "the test host: SSH, a Backhaul server, rtun and user ports answer" eval '[ "$(sh_open 198.51.100.10 443 2 0 3 0) $(sh_open 198.51.100.10 3080 2 0 3 0) $(sh_open 198.51.100.10 2087 2 0 3 0) $(sh_open 198.51.100.10 2005 2 0 3 0)" == "2 2 2 2" ]'
+}
+sh_end() {
+	must "rules of rtun, fail2ban, nat and filter: byte for byte as before" sh_same
+	must "rtun and all tunnels: the same processes" [ "$(both) $(one backhaulqc) $(one rtunqa)" == "$SH_WAS" ]
+	must "no failed qzop unit" bash -c '! systemctl --failed --no-legend | grep -q qzop'
+	# shellcheck disable=SC2086  # a list
+	kill $SH_PIDS "$NR_PA" "$NR_PB" 2>/dev/null || true
+	wait 2>/dev/null || true
+	for u in inet\ rtun inet\ f2b-table ip\ nat ip\ filter; do nft delete table "$u" 2>/dev/null || true; done
+}
+
+# shellcheck disable=SC2034  # h, snaps: used in eval
+t_shield() {
+	local n h snaps
+	sh_setup
+	# as on the relays: a flooder, a tunnel's other end with thousands, clients
+	sh_hold tun 10.10.1.2 8010 2562 3000 15
+	sh_hold flood 198.51.100.249 443 650 1000 10
+	sh_hold c97 198.51.100.97 443 97 0 5
+	sh_hold peer 203.0.113.7 443 400 1000 10
+	must "10.10.1.2 holds 2,562, a flooder 650, a client 97, a tunnel end 400" eval '[ "$(sh_got tun 20) $(sh_got flood 20) $(sh_got c97 10) $(sh_got peer 20)" == "2562 650 97 400" ]'
+
+	# (1) seen without the limits: only the flooder
+	must "conn_flood: a WARN with the one address, by a fixed id" [ "$(sh_json '[(f["id"], f["severity"]) for f in d["findings"] if "flood" in f["id"]], [(s["address"], s["connections"], s["port"]) for s in d["state"]["flood"]["sources"]], d["config"]["anti_flood"]["mode"], d["state"]["anti_flood"]["in_kernel"]')" == "([('conn_flood', 'WARN')], [('198.51.100.249', 650, 443)], 'off', None)" ]
+	must "... no client's address is in the document" hasnt '198\.51\.100\.97' "$T/s.json"
+
+	# (2) looking, and refusing to guess
+	"$QZ" --anti-flood --dev qztring --dry-run >"$T/out" 2>&1 || bad "dry-run: rc $?"
+	must "--dry-run: exempt ports (SSH 2005, Backhaul 3080, rtun 2087 and 1313)" grep -qE 'ports: 1313, 2005, 2087, 3080 \(SSH: 2005; tunnels: 3080 (2087 1313|1313 2087)\)' "$T/out"
+	must "--dry-run: exempt tunnel ends, from the configs of Backhaul and rtun" grep -q 'other ends of the tunnels: 198.51.100.77,203.0.113.7$' "$T/out"
+	must "--dry-run: 10.0.0.0/8 is exempt, no token is shown" eval 'grep -q "10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8" "$T/out" && ! grep -q qzop-secret "$T/out"'
+	must "--dry-run: says how to close what is open" grep -qF "sudo ss -K dst 198.51.100.249; sudo ss -K dst '[::ffff:198.51.100.249]'" "$T/out"
+	must "--dry-run changed nothing" eval 'sh_none && sh_same'
+	sh_yes || bad "refusal: rc $?"
+	must "--yes with an address over the limit that nobody named: refused" eval 'grep -q "nobody has said what it is: 198.51.100.249" "$T/out" && grep -q -- "--cap 198.51.100.249" "$T/out" && sh_none'
+	QZOP_RUN_RESULT_FILE=$T/res sh_yes --cap 198.51.100.249 || bad "automatic: rc $?"
+	must "from an automatic run: refused" eval 'grep -q "never part of an automatic run" "$T/out" && sh_none'
+
+	# (3) only counting
+	sh_yes --observe || bad "observe: rc $?"
+	must "--observe: kept, the timer is gone" eval 'sh_table && [ -e "$SH_C" ] && systemctl is-enabled --quiet qzop-shield.service && systemctl is-active --quiet qzop-shield.service && sh_idle'
+	must "--observe: 50 more of the flooder get in" [ "$(sh_open 198.51.100.249 443 50 0 4 0)" == 50 ]
+	must "--observe: 250 at once of somebody else get in" [ "$(sh_open 198.51.100.200 443 250 0 4 0)" == 250 ]
+	"$QZ" --anti-flood --verify >"$T/out" 2>&1 || bad "verify: rc $?"
+	must "--verify: counted, not dropped, with the address" eval 'grep -qE "198.51.100.200 +1[0-9][0-9] new connections counted, not dropped" "$T/out"'
+	sh_hold c50 198.51.100.50 443 50 0 5
+	must "a client opens 50 at once" [ "$(sh_got c50 10)" == 50 ]
+	h=$(nft -a list table inet qzop_shield | grep -oE 'set conns4 .*handle [0-9]+')
+
+	# (4) limiting
+	sh_yes --cap 198.51.100.249 || bad "enforce: rc $?"
+	must "--yes: in one step, who holds how many is still known" eval '[ "$(nft -a list table inet qzop_shield | grep -oE "set conns4 .*handle [0-9]+")" == "$h" ] && [ "$(sh_conns 198.51.100.50)" == 1 ]'
+	must "the flooder: its open ones stay" [ "$(sh_held 198.51.100.249 443)" == 650 ]
+	sh_hold f2 198.51.100.200 443 500 60 14
+	sh_hold f3 198.51.100.201 443 250 0 0.8
+	sh_hold c10 198.51.100.10 443 10 0 5
+	must "clients with 10 and, after a cut, with 97 at once: all in" eval '[ "$(sh_got c10 6) $(sh_open 198.51.100.61 443 97 0 0.9 0)" == "10 97" ]'
+	n=$(sh_got f3 5)
+	must "250 at once: about the burst of 100 gets in ($n)" sh_between 95 "$n" 145
+	n=$(sh_got f2 20)
+	must "500 wanted, slowly: 300 get in ($n)" sh_between 295 "$n" 300
+	must "10.10.1.2: 300 more at once, 2,862 in all" eval 'sh_hold tun2 10.10.1.2 8010 300 0 8; [ "$(sh_got tun2 10)" == 300 ] && [ "$(sh_held 10.10.1.2 8010)" == 2862 ]'
+	must "the public ends of the tunnels: 400 more at once" [ "$(sh_open 203.0.113.7 443 400 0 6 0) $(sh_open 198.51.100.77 443 400 0 6 0)" == "400 400" ]
+	must "SSH 2005, Backhaul 3080, rtun 2087 and 1313: 400 at once from anybody" [ "$(sh_open 198.51.100.62 2005 400 0 8 0) $(sh_open 198.51.100.60 3080 400 0 8 0) $(sh_open 198.51.100.60 2087 400 0 8 0) $(sh_open 198.51.100.60 1313 400 0 8 0)" == "400 400 400 400" ]
+	must "a port that is forwarded by DNAT counts, too" [ "$(sh_open 198.51.100.200 9443 20 0 2 0)" == 0 ]
+	must "SSH still lets us in" nr_ssh root@127.0.0.1 true
+	"$QZ" --anti-flood --verify >"$T/out" 2>&1 || bad "verify: rc $?"
+	must "--verify: what was dropped, and for which of the two reasons" eval 'grep -qE "passed; [1-9][0-9]* dropped for too many at the same time, [1-9][0-9]* for too many per second" "$T/out" && grep -qE "198.51.100.200 +[0-9]+ new connections dropped" "$T/out"'
+	must "status.json: the numbers; the flooder is still open, so still a WARN" [ "$(sh_json 'd["config"]["anti_flood"]["mode"], d["config"]["opt_ins"]["anti_flood"], d["state"]["anti_flood"]["in_kernel"], d["state"]["anti_flood"]["over_max_connections"] > 0, d["state"]["anti_flood"]["over_rate"] > 0, d["state"]["anti_flood"]["limited_addresses"], [f["severity"] for f in d["findings"] if f["code"] == "conn_flood"]')" == "('enforce', True, True, True, True, 2, ['WARN'])" ]
+
+	# what --dry-run and --verify print for the operator
+	grep -qF "sudo ss -K dst 198.51.100.249; sudo ss -K dst '[::ffff:198.51.100.249]'" "$T/out" || bad "--verify: how to close them"
+	ss -K dst 198.51.100.249 >/dev/null || true
+	ss -K dst '[::ffff:198.51.100.249]' >/dev/null || true
+	must "... those lines close the flooder's connections, nobody else's" [ "$(sh_held 198.51.100.249 443) $(sh_held 198.51.100.97 443) $(sh_held 10.10.1.2 8010)" == "0 97 2862" ]
+
+	# (5) again: nothing to do, nothing loaded
+	h=$(nft list chain inet qzop_shield guard | grep -cE 'counter packets [1-9]') snaps=$(sh_snaps | wc -l)
+	sh_yes || bad "again: rc $?"
+	must "again: already in place, no snapshot, no reload, counts kept" eval 'grep -q "already in place (enforce)" "$T/out" && [ "$(sh_snaps | wc -l)" == "$snaps" ] && [ "$(nft list chain inet qzop_shield guard | grep -cE "counter packets [1-9]")" -ge "$h" ]'
+
+	# (6) somebody flushes it: said, not repaired; a new port of rtun as well
+	nft delete table inet qzop_shield
+	"$QZ" --guardian-tick >"$T/out" 2>&1 || bad "guardian: rc $?"
+	must "table gone: the guardian says so and loads nothing" eval '! sh_table && grep -q "\"id\":\"anti_flood_missing\"" /run/qzop/status.json'
+	"$QZ" --anti-flood --verify >"$T/out" 2>&1 && bad "verify must report the missing table"
+	systemctl restart qzop-shield.service
+	must "... its unit loads it (as a boot does)" sh_table
+	sed -i 's/listen 2087 1313/listen 2087 1313 2099/' "$U/rtunqa.service"
+	systemctl daemon-reload
+	systemctl restart rtunqa.service
+	sleep 1
+	must "a new port of rtun is not exempt: a finding" [ "$(sh_json '[f["title"][-4:] for f in d["findings"] if f["code"] == "anti_flood_ports"]')" == "['2099']" ]
+	sh_yes || bad "new port: rc $?"
+	must "... and --yes adds it" grep -q 'ports=1313,2005,2087,2099,3080 ' "$SH_C"
+	sed -i 's/ 2099//' "$U/rtunqa.service"
+	systemctl daemon-reload
+	systemctl restart rtunqa.service
+	SH_WAS="$(both) $(one backhaulqc) $(one rtunqa)"
+
+	# (7) and away with it
+	"$QZ" --anti-flood --revert >"$T/out" 2>&1 || bad "revert: rc $?"
+	must "--revert: nothing is left" sh_none
+	must "--revert: no connection was closed" [ "$(sh_held 10.10.1.2 8010) $(sh_held 198.51.100.97 443)" == "2862 97" ]
+	must "--revert: everybody gets in again" [ "$(sh_open 198.51.100.249 443 400 0 5 0)" == 400 ]
+	"$QZ" --anti-flood --revert >"$T/out" 2>&1 || bad "second revert: rc $?"
+	must "--revert twice: nothing to undo" grep -q 'nothing to undo' "$T/out"
+	sh_end
+}
+
+# shellcheck disable=SC2034  # first: used in eval
+t_shielddeny() {
+	local p sig first
+	sh_setup
+	sh_yes_bg() { # start it, wait until the table is loaded -> p
+		"$QZ" --anti-flood --dev qztring --yes "$@" >"$T/out" 2>&1 &
+		p=$!
+		nr_says 'loaded: table' 40 || bad "not loaded"
+	}
+	# (1) ended before it has decided
+	export QZOP_TEST_AF_WAIT="30 6 5"
+	for sig in TERM HUP; do
+		sh_yes_bg
+		must "SIG$sig: the timer was armed first" eval 'systemctl is-active --quiet qzop-shield-revert.timer && [ ! -e "$SH_C" ] && sh_table'
+		kill -"$sig" "$p"
+		wait "$p" && bad "SIG$sig: must not be reported as done"
+		must "SIG$sig: undone at once" sh_none
+	done
+	sh_yes_bg --revert-after 120
+	kill -9 "$p"
+	wait "$p" 2>/dev/null || true
+	must "kill -9: the timer is still there, in less than 120 s" eval 'sh_table && systemctl is-active --quiet qzop-shield-revert.timer && [ "$(systemctl show -p Unit --value qzop-shield-revert.timer)" == qzop-shield-revert.service ]'
+	systemctl start qzop-shield-revert.service
+	systemctl stop qzop-shield-revert.timer
+	rm -f /run/qzop-shield-revert.sh
+	must "... and what it runs undoes it, without qzop" sh_none
+
+	# (2) one of the checks says no
+	sh_yes_bg
+	kill "$NR_PA"
+	kill "$(cat /run/qzop-test-sshd.pid)"
+	wait "$p" && bad "no sshd: must not be reported as done"
+	must "sshd gone, a tunnel silent: undone, with the reason" eval 'grep -qE "sshd (listened|answered)|nothing comes in over" "$T/out" && sh_none'
+	/usr/sbin/sshd -o Port=2005 -o PidFile=/run/qzop-test-sshd.pid -o AuthorizedKeysFile="$T/key.pub" -o StrictModes=no -o PermitRootLogin=yes -o PubkeyAuthentication=yes
+	export QZOP_TEST_AF_WAIT="3 4 5"
+	sh_yes || bad "a tunnel that was silent before: rc $?"
+	must "a tunnel that was silent before: no reason to undo it" sh_table
+	"$QZ" --anti-flood --revert >"$T/out" 2>&1 || bad "revert: rc $?"
+	ping -q -i 0.2 10.78.0.2 >/dev/null 2>&1 &
+	NR_PA=$!
+	export QZOP_TEST_AF_WAIT="12 6 5"
+	sh_yes_bg
+	for p in 211 212 213; do sh_hold "x$p" "198.51.100.$p" 443 160 0 1; done
+	for _ in $(seq 60); do
+		! grep -q 'undoing it now\|kept, also' "$T/out" || break
+		sleep 0.5
+	done
+	sleep 2
+	must "three strangers over a limit at once: undone, they are named" eval 'grep -q "3 addresses of .* --cap 198.51.100" "$T/out" && sh_none'
+	export QZOP_TEST_AF_WAIT="3 6 5"
+
+	# (3) the closed loop says no: back to nothing, or to the rules before
+	QZOP_TEST_FAIL_VERIFY=1 sh_yes && bad "failed verify: must not be reported as done"
+	must "a failed verify: rolled back to nothing" eval 'grep -q "rolled back and verified" "$T/out" && sh_none'
+	sh_yes --max-conn 400 --allow 198.51.100.60 --penalty 30 || bad "400: rc $?"
+	first=$(grep -v '^#' "$SH_C")
+	QZOP_TEST_FAIL_VERIFY=1 sh_yes --max-conn 200 && bad "failed verify 2: must not be reported as done"
+	must "a failed verify of a change: the rules of before, in the kernel and at boot" eval '[ "$(grep -v "^#" "$SH_C")" == "$first" ] && nft list chain inet qzop_shield guard | grep -q "ct count over 400" && systemctl is-enabled --quiet qzop-shield.service && sh_idle'
+	must "a penalty: over the burst once, then nothing for a while" eval '[ "$(sh_open 198.51.100.201 443 150 0 0.8 0)" -ge 95 ] && sleep 3 && [ "$(sh_open 198.51.100.201 443 1 0 0.8 0)" == 0 ] && nft list set inet qzop_shield penalty4 | grep -q "198.51.100.201 .*expires"'
+	must "--allow: that address is never over a limit" [ "$(sh_open 198.51.100.60 443 450 0 6 0)" == 450 ]
+	sh_yes || bad "sticky: rc $?"
+	must "options stay as they were" eval 'grep -q "already in place" "$T/out" && grep -q "max=400 .*penalty=30 .*allow=198.51.100.60 " "$SH_C"'
+
+	# (4) every other way out takes it along
+	"$QZ" --rollback baseline --yes >"$T/out" 2>&1 || "$QZ" --rollback "$(sh_snaps | head -1)" --full --yes >"$T/out" 2>&1 || bad "full rollback: rc $?"
+	must "a full rollback to before it: nothing is left" eval 'sh_none && sh_same'
+	sh_yes --max-conn 300 --allow none --penalty off || bad "arm again: rc $?"
+	"$HERE/../install.sh" --local "$HERE/.." --code-only --no-deps >"$T/out" 2>&1 || bad "install: rc $?"
+	must "install.sh --code-only: it stays" sh_table
+	"$HERE/../install.sh" --uninstall >"$T/out" 2>&1 || bad "uninstall: rc $?"
+	must "install.sh --uninstall: nothing is left" sh_none
+	sh_end
+}
+
 # One command that keeps the change or undoes it, and never leaves it open
 nr_far() { ip netns exec qztpeer ssh -F none -q -p 2005 -b 10.97.0.3 -i "$T/key" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "$@"; }
 nr_operator() { # from outside, over the NIC, with an address of their own; NR_O = what they type
@@ -1712,7 +1999,7 @@ t_converge() {
 	done
 	must "install: tunnels, rtun and x-ui not restarted, x-ui.db settings, opt-ins and sshd as before" same
 	must "install: every module's live verify passes" verified
-	must "no opt-in file" bash -c '! ls /etc/systemd/system/qzop-dnsmasq-boot.service /etc/qzop/99-qzop-rpstun* >/dev/null 2>&1 && ! grep -rqs ReadOnlyPaths /etc/systemd/system/backhaul*.d'
+	must "no opt-in file" bash -c '[ ! -e /etc/systemd/system/qzop-dnsmasq-boot.service ] && [ ! -e /etc/qzop/qzop-shield.nft ] && ! compgen -G "/etc/qzop/99-qzop-rpstun*" >/dev/null && ! grep -rqs ReadOnlyPaths /etc/systemd/system/backhaul*.d'
 
 	# (2) again: nothing, in every way it can be started
 	strict_noop "second run" "$BIN" --converge --yes
@@ -1842,7 +2129,7 @@ t_upgrade() {
 	kill "$(cat /run/qzop-test-sshd.pid)" 2>/dev/null || true
 }
 
-(($#)) || set -- dnsboot xui tunnels outage drift lock bootfix fq logs stale nicring nicauto nicdeny nicfail json monitor converge upgrade
+(($#)) || set -- dnsboot xui tunnels outage drift lock bootfix fq logs stale nicring nicauto nicdeny nicfail shield shielddeny json monitor converge upgrade
 for t in "$@"; do
 	printf '== %s\n' "$t"
 	"t_$t"

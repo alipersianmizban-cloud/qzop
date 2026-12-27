@@ -57,6 +57,8 @@ jobs:
         run: sudo apt-get install -y -qq shellcheck >/dev/null && sudo tests/unit_net.sh
       - name: NIC queues and ring change (evidence, gates, scripts; fake ethtool)
         run: sudo tests/unit_nicq.sh
+      - name: connections per outside address, --anti-flood (exemptions, rules checked by nft, refusals)
+        run: sudo tests/unit_shield.sh
       - name: Converge (runner, one step undone alone, saved values, no-op, lock hand-over)
         run: sudo tests/unit_converge.sh
       - name: JSON documents (published schema, hostile values, 64 KiB, 5 s deadline, hung tools, no jq/python3, privacy)
@@ -111,14 +113,16 @@ jobs:
   # the ring change that undoes itself (nicring; v2.3.1: that decides by
   # itself, nicauto and nicdeny). v2.0.0: the JSON documents
   # and the guardian's status file against docs/schema (json). v2.3.0: what the
-  # monitoring reads from it, on a Kharej exit with two tunnels (monitor)
+  # monitoring reads from it, on a Kharej exit with two tunnels (monitor).
+  # v2.4.0: --anti-flood next to a Backhaul server, rtun and other people's
+  # rules (shield), and everything that undoes it (shielddeny)
   regression-systemd:
     needs: lint
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-26.04]
-        part: [dnsboot, xui, tunnels, outage, drift, lock, bootfix, fq, logs, stale, nicring, nicauto, nicdeny, nicfail, json, monitor, converge, upgrade]
+        part: [dnsboot, xui, tunnels, outage, drift, lock, bootfix, fq, logs, stale, nicring, nicauto, nicdeny, nicfail, shield, shielddeny, json, monitor, converge, upgrade]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

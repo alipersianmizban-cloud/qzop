@@ -57,6 +57,17 @@ command -v jq >/dev/null && have_jq=1
 
 "$QZ" --version >/dev/null && ok "version"
 "$QZ" --doctor >/dev/null && ok "doctor"
+# opt-in, and nobody but its own command may switch it on: every other test
+# below runs --apply, --converge, the guardian, ... (looked at again at the end)
+flood_none() { [[ ! -e /etc/qzop/qzop-shield.nft && ! -e /etc/systemd/system/qzop-shield.service ]] && ! nft list table inet qzop_shield >/dev/null 2>&1; }
+"$QZ" --anti-flood --dry-run >"$T0.out" 2>&1 || bad "--anti-flood --dry-run: rc $?"
+"$QZ" --anti-flood --verify >>"$T0.out" 2>&1 || bad "--anti-flood --verify without anything set up: rc $?"
+"$QZ" --anti-flood --revert >>"$T0.out" 2>&1 || bad "--anti-flood --revert without anything set up: rc $?"
+flood_none && ok "--anti-flood: --dry-run, --verify and --revert change nothing"
+if [[ ! -d /run/systemd/system ]]; then
+	"$QZ" --anti-flood --yes >"$T0.out" 2>&1 || bad "--anti-flood --yes without systemd: rc $?"
+	grep -qE 'no systemd here|nft is not installed' "$T0.out" && flood_none && ok "--anti-flood without systemd: refused, nothing changed"
+fi
 
 out=$("$QZ" --audit --quick --no-color 2>/dev/null) || bad "audit exited non-zero"
 grep -q 'HEALTH SCORE' <<<"$out" && ok "text audit renders score"
@@ -829,5 +840,6 @@ must "rollback to baseline: guardian units removed" bash -c "[ -z \"\$(ls /etc/s
 ((sd)) && must "rollback to baseline: no qzop timer left" bash -c "! systemctl is-active --quiet qzop-guardian.timer"
 must "rollback to baseline: resolv.conf as found" [ "$(rfp)" == "$r0" ]
 must "names resolve after the full rollback" resolves
+must "--anti-flood: nothing above has switched it on" flood_none
 
 printf '\nall %d checks passed\n' "$pass"

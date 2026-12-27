@@ -222,7 +222,7 @@ eq "converge: all converged" "$(res hosts) $(res kernel) $(res tunnels) $(res gu
 yes_ "converge: names the undo command" grep -q "qzop --rollback $(snap_id)" "$T/out"
 yes_ "the tunnel step never probes or changes an MTU" grep -q '^plan backhaul --no-mtu --no-idle-check$' "$T/plans"
 yes_ "the disk step never cleans apt" grep -q '^plan disk --no-apt-clean$' "$T/plans"
-no_ "no opt-in is ever passed" grep -qE 'fast-boot|lock-sysctl|udp-rcvbuf|rps-tun|max-orphans|nic-ring|force-xui' "$T/plans"
+no_ "no opt-in is ever passed" grep -qE 'fast-boot|lock-sysctl|udp-rcvbuf|rps-tun|max-orphans|nic-ring|anti-flood|force-xui' "$T/plans"
 yes_ "record: ok, with the snapshot" grep -q '^result=ok$' "$QZOP_CONVERGE_STATE"
 s0=$(state) r0=$(stat -c '%i %Y' "$QZOP_CONVERGE_STATE")
 : >"$T/order"
