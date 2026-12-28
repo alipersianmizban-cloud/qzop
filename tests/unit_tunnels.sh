@@ -687,6 +687,117 @@ yes_ "mss: an enabled tunnel's interface is expected back" _bt_if_expected tuna
 if _bt_if_expected tunb; then bad_=1; else bad_=0; fi
 eq "mss: a disabled unit's interface is not" "$bad_" 0
 
+# --- interfaces that are created again (lib/tunif.sh, v2.4.1) ------------------
+# A clock and a /sys/class/net of our own; the guardian's file in a directory of ours
+TIF=$T/ti/tunnel-ifaces.tsv
+BOOT=$(cat /proc/sys/kernel/random/boot_id)
+mkdir -p "$T/ti" "$T/tinet"
+ti_set() { # INTERFACE INDEX|-
+	rm -rf -- "${T:?}/tinet/$1"
+	[[ "$2" == - ]] || { mkdir "$T/tinet/$1" && echo "$2" >"$T/tinet/$1/ifindex"; }
+}
+ti_run() ( # GUARDIAN(1|0) TIME UNIT:START_US:PID:INTERFACE,... -> "UNIT HOUR DAY LAST GONE" per unit, findings
+	save=$1 QZOP_GD_STATE_DIR=$T/ti QZOP_SYS_NET=$T/tinet
+	unset EPOCHSECONDS # its own clock, and it stands still
+	EPOCHSECONDS=$2
+	shift 2
+	BH=() BH_IDS=() FINDINGS=()
+	for s; do
+		IFS=: read -r u st pid ifs <<<"$s"
+		BH_IDS+=("$u")
+		BH["$u/start_us"]=$st BH["$u/pid"]=$pid BH["$u/ifaces"]=${ifs//,/ }
+	done
+	ti_look
+	((save == 0)) || ti_save
+	for u in "${BH_IDS[@]}"; do
+		echo "$u ${TI_HOUR[$u]:--} ${TI_DAY[$u]:--} ${TI_LAST[$u]:--}${TI_GONE[$u]:+ gone}"
+		ti_finding "$u" "${BH[$u/ifaces]}"
+	done
+	for f in "${FINDINGS[@]}"; do
+		IFS='|' read -r cat pts sev _ _ _ code subj <<<"$f"
+		echo "$code:$subj $cat/$sev/$pts"
+	done
+)
+A=a.service:1000:77:tuna B=b.service:2000:88:tunb
+R=backhaul_interface_recreated
+ti_set tuna 21
+ti_set tunb 22
+eq "recreated: the first look has nothing to compare with" "$(ti_run 0 100000 $A $B)" $'a.service - - -\nb.service - - -'
+no_ "recreated: ... and only the guardian keeps something" test -e "$TIF"
+eq "recreated: the guardian's first tick" "$(ti_run 1 100000 $A $B)" $'a.service - - -\nb.service - - -'
+eq "recreated: 0600" "$(stat -c %a "$TIF")" 600
+i=$(stat -c %i "$TIF")
+eq "recreated: nothing happened" "$(ti_run 1 100200 $A $B)" $'a.service 0 0 -\nb.service 0 0 -'
+eq "recreated: ... nothing written" "$(stat -c %i "$TIF")" "$i"
+ti_set tuna 23
+eq "recreated: a live document sees it at once" "$(ti_run 0 100300 $A $B)" $'a.service 1 1 100300\nb.service 0 0 -\n'"$R:a.service tunnels/INFO/1"
+eq "recreated: ... and keeps nothing" "$(stat -c %i "$TIF")" "$i"
+eq "recreated: the tick: A only, INFO" "$(ti_run 1 100400 $A $B)" $'a.service 1 1 100400\nb.service 0 0 -\n'"$R:a.service tunnels/INFO/1"
+yes_ "recreated: B's line is what it was" grep -qxF $'b.service\ttunb\t2000\t22\t' "$TIF"
+eq "recreated: the same look again is no second one" "$(ti_run 1 100400 $A $B | head -1)" "a.service 1 1 100400"
+# away during a tick, back with another number at the next: once
+ti_set tuna -
+eq "recreated: gone right now" "$(ti_run 1 100600 a.service:1000:77: $B | head -1)" "a.service 2 2 100600 gone"
+eq "recreated: ... still gone: not again" "$(ti_run 1 100800 a.service:1000:77: $B | head -1)" "a.service 2 2 100600 gone"
+ti_set tuna 24
+eq "recreated: ... back: not again" "$(ti_run 1 101000 $A $B | head -1)" "a.service 2 2 100600"
+ti_set tuna 25
+eq "recreated: the third: WARN" "$(ti_run 1 101200 $A $B)" $'a.service 3 3 101200\nb.service 0 0 -\n'"$R:a.service tunnels/WARN/4"
+eq "recreated: an hour after the first: two left, INFO" "$(ti_run 1 104100 $A $B)" $'a.service 2 3 101200\nb.service 0 0 -\n'"$R:a.service tunnels/INFO/1"
+eq "recreated: two hours on: no finding, the day's count stays" "$(ti_run 1 109000 $A $B)" $'a.service 0 3 101200\nb.service 0 0 -'
+eq "recreated: a day later: forgotten" "$(ti_run 1 187700 $A $B)$(grep -c , "$TIF" || true)" $'a.service 0 0 -\nb.service 0 0 -0'
+# a restart of the unit is no secret: a new run, a new history
+ti_set tuna 26
+ti_run 1 187800 $A $B >/dev/null
+ti_set tuna 27
+eq "recreated: the unit was restarted: begins again" "$(ti_run 1 187900 a.service:5000:78:tuna $B)" $'a.service - - -\nb.service 0 0 -'
+eq "recreated: ... from there on" "$(ti_run 1 188000 a.service:5000:78:tuna $B | head -1)" "a.service 0 0 -"
+eq "recreated: a unit that is down: nothing claimed, nothing kept" "$(ti_run 1 188100 a.service:5000::tuna $B)$(grep -c '^a' "$TIF" || true)" $'a.service - - -\nb.service 0 0 -0'
+# another unit has the interface now, with another number: not A's doing
+ti_run 1 188200 a.service:5000:78:tuna $B >/dev/null
+ti_set tuna 31
+eq "recreated: an interface that another unit took over is not counted" "$(ti_run 1 188300 a.service:5000:78: b.service:2000:88:tunb,tuna)" $'a.service - - -\nb.service 0 0 -'
+# two interfaces of one unit in one tick: once
+ti_set tuna 32
+ti_set tunb 33
+eq "recreated: both of one unit: one event" "$(ti_run 1 188400 b.service:2000:88:tunb,tuna)" $'b.service 1 1 188400\n'"$R:b.service tunnels/INFO/1"
+eq "recreated: only units that systemd started" "$(ti_run 0 188500 pid9:2000:9:tuna x.service:0:9:tunb y.service::9:tunb | grep -vc ' - - -$' || true)" 0
+cp "$TIF" "$T/ti/before"
+eq "recreated: systemctl gave no answer: nothing claimed" "$(AUDIT_CUT=" systemctl" ti_run 1 188600 $B)" "b.service - - -"
+yes_ "recreated: ... nothing forgotten" cmp -s "$TIF" "$T/ti/before"
+printf 'x\ny\tz\n\tq\t1\t1\t\nb.service\ttunb\tzz\t9\t\n' >>"$TIF"
+eq "recreated: damaged lines are dropped" "$(ti_run 1 188700 b.service:2000:88:tunb,tuna | head -1) $(grep -c '^[xy]\|zz' "$TIF" || true)" "b.service 1 1 188400 0"
+eq "recreated: the clock was set back: not in the future" "$(ti_run 0 100 b.service:2000:88:tunb,tuna | head -1)" "b.service 1 1 100"
+sed -i '1s/.*/# another-boot/' "$TIF"
+eq "recreated: after a reboot nothing old is believed" "$(ti_run 1 188800 b.service:2000:88:tunb,tuna) $(head -1 "$TIF")" "b.service - - - # $BOOT"
+printf '# %s\nb.service\ttunb\t2000\t33\t%s\n' "$BOOT" "$(seq -s, 200000 200519)" >"$TIF"
+ti_set tunb 40
+eq "recreated: the latest $TI_KEEP are kept" "$(ti_run 1 201000 $B | head -1) $(tail -1 "$TIF" | tr ',' '\n' | wc -l)" "b.service $TI_KEEP $TI_KEEP 201000 $TI_KEEP"
+# An exit server at peak hour, 2026-12-28: five times in eight minutes, the same PID,
+# 0 restarts, at the ticks it had. It was published with 100 points
+rm -f -- "$TIF"
+C=c.service:7:36447:tunc
+at() { date -u -d "2026-12-28 $1" +%s; }
+ti_set tunc 221
+ti_run 1 "$(at 18:40:00)" $C >/dev/null
+got=""
+for i in 18:43:40/222 18:46:50/223 18:50:10/225 18:53:30/226 18:56:50/226 19:00:10/228 19:03:30/229; do
+	ti_set tunc "${i#*/}"
+	got+="${i%/*} $(ti_run 1 "$(at "${i%/*}")" $C | tail -1 | cut -d' ' -f2) "
+done
+eq "recreated: the real case is a WARN after seven minutes, CRIT when it goes on" "$got" \
+	"18:43:40 tunnels/INFO/1 18:46:50 tunnels/INFO/1 18:50:10 tunnels/WARN/4 18:53:30 tunnels/WARN/4 18:56:50 tunnels/WARN/4 19:00:10 tunnels/WARN/4 19:03:30 tunnels/CRIT/6 "
+ti_set tunc -
+eq "recreated: the text" "$(
+	QZOP_GD_STATE_DIR=$T/ti QZOP_SYS_NET=$T/tinet
+	unset EPOCHSECONDS
+	EPOCHSECONDS=$(at 19:06:00)
+	BH=([c.service/start_us]=7 [c.service/pid]=1 [c.service/ifaces]="") BH_IDS=(c.service) FINDINGS=()
+	ti_look
+	ti_finding c.service tunc
+	cut -d'|' -f4 <<<"${FINDINGS[0]}"
+)" "Backhaul c.service recreated its interface tunc 7 times in the last hour, missing right now, without a restart of the service"
+
 # --- section_backhaul: findings and score, unit by unit ------------------------
 sect() ( # UNIT:ACTIVE:ENABLED:PID:CONFIG_STATE... -> "CODE:UNIT/SEVERITY/POINTS ..." sorted, then the score
 	QZOP_GD_STATE_DIR=$T/none AUDIT_SILENT=1 W_ELAPSED=2 DEFAULT_MTU=1500

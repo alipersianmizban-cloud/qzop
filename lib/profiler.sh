@@ -26,6 +26,8 @@
 _QZOP_PROFILER_LOADED=1
 # shellcheck source=lib/flood.sh
 source "${BASH_SOURCE[0]%/*}/flood.sh"
+# shellcheck source=lib/tunif.sh
+source "${BASH_SOURCE[0]%/*}/tunif.sh"
 
 # ---------------------------------------------------------------------------
 # State
@@ -2442,6 +2444,7 @@ section_backhaul() {
 		cfg=${BH[$id/config]:-}
 		[[ -n "$cfg" ]] && cfg_users[$cfg]="${cfg_users[$cfg]:-} $id"
 	done
+	ti_look
 
 	for id in "${BH_IDS[@]}"; do
 		pid=${BH[$id/pid]:-}
@@ -2513,6 +2516,7 @@ section_backhaul() {
 			st=CRIT
 			finding backhaul_config_missing tunnels 3 CRIT "Backhaul $id config missing: $cfg" "Unit will fail on next restart" "audit" "$id"
 		fi
+		ti_finding "$id" "$ifs"
 		if [[ -n "$cfg" && -z "${cfg_reported[$cfg]:-}" && "${cfg_users[$cfg]}" == *" "*" "* ]]; then
 			cfg_reported[$cfg]=1
 			finding backhaul_config_shared tunnels 2 WARN "Config $cfg shared by:${cfg_users[$cfg]}" "Two tunnels on one config fight for the same ports/token" "audit" "$cfg"
@@ -2558,6 +2562,7 @@ section_backhaul() {
 			[[ -n "${BH[$id/cfg/bind_addr]:-}" ]] && rpt_kv "  bind_addr" "${BH[$id/cfg/bind_addr]}${BH[$id/cfg/ports_count]:+, ${BH[$id/cfg/ports_count]} forwarded port rule(s)}"
 			! _text || rpt_kv "  live (${W_ELAPSED}s)" "CPU ${cpu}%, RSS $(human_bytes $((rss * 1024))), ESTAB $estab, proc I/O $(human_rate "$io")"
 			! _text || rpt_kv "  interfaces" "${ifs:-none}${ifs:+ $QZ_ARROW $(human_rate "$rate")}"
+			[[ "${TI_HOUR[$id]:-0}" == 0 ]] || rpt_kv "  recreated" "$(ti_text "$id"), the service kept running"
 		fi
 	done
 	return 0

@@ -26,7 +26,7 @@
 [[ -n "${_QZOP_JSON_LOADED:-}" ]] && return 0
 _QZOP_JSON_LOADED=1
 
-JS_SCHEMA_VERSION="1.5"
+JS_SCHEMA_VERSION="1.6"
 : "${JS_MAX_BYTES:=65536}"
 
 # PATH | TYPE | SCOPE | DESCRIPTION
@@ -367,6 +367,9 @@ tunnels[].state.last_exit.reason|enum:clean,exit-code,signal,core-dump,oom-kill,
 tunnels[].state.last_exit.code|int|S|exit code of the process; null when a signal ended it or it is not known
 tunnels[].state.last_exit.signal|str|S|e.g. SIGKILL
 tunnels[].state.interfaces|str:8|S|names; their queues are in interfaces[]
+tunnels[].state.interface_recreated.last_hour|int|S|how often its interface was created again while the unit kept running, as the guardian's ticks saw it: at least so many times. A restart of the unit begins at 0. null = not known: it does not run, or no tick has seen it before. Finding backhaul_interface_recreated
+tunnels[].state.interface_recreated.last_24h|int|S|the same for the last 24 hours
+tunnels[].state.interface_recreated.last_unix|int|S|the tick that saw the last one; null = none in the last 24 hours
 tunnels[].state.mtu|int|S|of the interface
 tunnels[].state.established|int|S|TCP connections of the process
 tunnels[].state.rss_bytes|int|S|

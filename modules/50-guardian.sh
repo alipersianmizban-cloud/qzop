@@ -1292,6 +1292,7 @@ guardian_tick_main() {
 	AUDIT_SILENT=1
 	((GD_DRY)) || tm_guardian_begin
 	audit_collect 2 >/dev/null 2>&1
+	((GD_DRY)) || ti_save
 	gd_lap measure
 	((GD_DRY)) || tm_guardian_measured
 	gd_lap records

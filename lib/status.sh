@@ -291,7 +291,7 @@ _st_xui() {
 }
 
 _st_tunnels() {
-	local id u v ifc mtu st=OK
+	local id u v ifc mtu again=0 st=OK
 	local -a lines=()
 	if ((${#BH_IDS[@]} == 0)); then
 		_st_row Tunnels - "no Backhaul units found" "${_ST_GD[tunnels]:-}"
@@ -306,10 +306,12 @@ _st_tunnels() {
 		[[ -n "$ifc" && -r "/sys/class/net/$ifc/mtu" ]] && mtu=$(read_first_line "/sys/class/net/$ifc/mtu")
 		lines+=("$(printf '   %-34s %-12s %-10s mtu %-5s RX %-11s TX %s' "${u:0:34}" "${v:-?}" "${ifc:--}" "${mtu:--}" \
 			"$(human_rate "${W_RX_BPS[${ifc:-_}]:-0}")" "$(human_rate "${W_TX_BPS[${ifc:-_}]:-0}")")")
+		[[ "${TI_HOUR[$id]:-0}" == 0 ]] || lines+=("     interface recreated $(ti_text "$id")")
+		((${TI_HOUR[$id]:-0} < TI_WARN)) || again=1
 	done
 	# the same count the guardian reports
 	bh_tally
-	((BH_N_LEFT || BH_N_BURN)) && st=WARN
+	((BH_N_LEFT || BH_N_BURN || again)) && st=WARN
 	((BH_N_DOWN)) && st=FAIL
 	_st_row Tunnels "$st" "$(bh_tally_text)" "${_ST_GD[tunnels]:-}"
 	printf '%s\n' "${lines[@]}"

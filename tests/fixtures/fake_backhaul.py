@@ -15,6 +15,8 @@
 # profile: at every start it writes its own kernel sysctls over the host's.
 #   late = N        writes them a second time N seconds after the start
 #   strict = true   exits when the kernel refuses such a write
+# SIGUSR1: deletes its TUN and creates it again, and keeps running (what a real one
+#          does when it loses its peer: a new interface, the same PID).
 # SIGUSR2: exits with code 3, like a tunnel that gives up.
 # rename = true: the TUN is created as qzren%d and then renamed (udev "move").
 import fcntl
@@ -81,6 +83,17 @@ def csum(data):
     return ~s & 0xFFFF
 
 
+def make_tun(cfg, name):
+    fd = os.open("/dev/net/tun", os.O_RDWR)
+    first = "qzren%d" % os.getpid() if cfg.get("rename") == "true" else name
+    fcntl.ioctl(fd, TUNSETIFF, struct.pack("16sH", first.encode(), IFF_TUN | IFF_NO_PI))
+    if first != name:
+        subprocess.run(["ip", "link", "set", "dev", first, "name", name], check=True)
+    subprocess.run(["ip", "link", "set", "dev", name, "mtu", cfg.get("mtu", "1500"), "up"], check=True)
+    subprocess.run(["ip", "addr", "add", cfg.get("tun_local", "10.77.0.1/30"), "dev", name], check=True)
+    return fd
+
+
 def main():
     args = sys.argv[1:]
     cfg = load(args[args.index("-c") + 1])
@@ -93,16 +106,16 @@ def main():
             threading.Timer(float(cfg["late"]), auto_tune, (False,)).start()
     if cfg.get("fail_mtu") and cfg.get("fail_mtu") == cfg.get("mtu"):
         sys.exit("fatal: tunnel handshake failed (mtu %s)" % cfg["mtu"])
-    fd = os.open("/dev/net/tun", os.O_RDWR)
-    first = "qzren%d" % os.getpid() if cfg.get("rename") == "true" else name
-    fcntl.ioctl(fd, TUNSETIFF, struct.pack("16sH", first.encode(), IFF_TUN | IFF_NO_PI))
-    if first != name:
-        subprocess.run(["ip", "link", "set", "dev", first, "name", name], check=True)
-    subprocess.run(["ip", "link", "set", "dev", name, "mtu", cfg.get("mtu", "1500"), "up"], check=True)
-    subprocess.run(["ip", "addr", "add", cfg.get("tun_local", "10.77.0.1/30"), "dev", name], check=True)
+    fd = make_tun(cfg, name)
     signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
     signal.signal(signal.SIGUSR2, lambda *_: os._exit(3))
+    again = []
+    signal.signal(signal.SIGUSR1, lambda *_: again.append(1))
     while True:
+        if again:
+            again.clear()
+            os.close(fd)  # the interface goes with its last file descriptor
+            fd = make_tun(cfg, name)
         ready, _, _ = select.select([fd], [], [], 0 if burn else 1.0)
         if burn:
             sum(range(5000))  # busy, but no traffic

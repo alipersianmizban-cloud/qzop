@@ -1,5 +1,5 @@
 {"$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "qzop.status 1.5",
+  "title": "qzop.status 1.6",
   "type": "object",
   "required": ["schema", "schema_version", "qzop_version", "qzop_commit", "qzop_ref", "generated_at", "generated_at_unix", "config_hash", "source", "refresh_interval_s", "window_s", "duration_ms", "complete", "errors", "truncated", "converge", "host", "health", "config", "state", "live_delta", "boot_cumulative", "cpus", "interfaces", "tunnels", "findings"],
   "properties": {
@@ -558,7 +558,7 @@
             "start_hook": {"description": "qzop-reassert@ runs at every start of this unit", "type": ["boolean", "null"]}
           }},
         "state": {"type": "object",
-          "required": ["verdict", "active_state", "sub_state", "main_pid", "active_since_unix", "last_restart_unix", "last_exit", "interfaces", "mtu", "established", "rss_bytes", "leftover_of", "mss_clamp"],
+          "required": ["verdict", "active_state", "sub_state", "main_pid", "active_since_unix", "last_restart_unix", "last_exit", "interfaces", "interface_recreated", "mtu", "established", "rss_bytes", "leftover_of", "mss_clamp"],
           "properties": {
             "verdict": {"enum": ["LIVE", "IDLE", "IDLE-BURNING", "STALLED", "FAILED", "CRASH-LOOP", "STOPPED", "DISABLED", "UNKNOWN", null]},
             "active_state": {"description": "systemd ActiveState", "type": ["string", "null"]},
@@ -575,6 +575,13 @@
                 "signal": {"description": "e.g. SIGKILL", "type": ["string", "null"]}
               }},
             "interfaces": {"description": "names; their queues are in interfaces[]", "type": "array", "maxItems": 8, "items": {"type": "string"}},
+            "interface_recreated": {"type": "object",
+              "required": ["last_hour", "last_24h", "last_unix"],
+              "properties": {
+                "last_hour": {"description": "how often its interface was created again while the unit kept running, as the guardian's ticks saw it: at least so many times. A restart of the unit begins at 0. null = not known: it does not run, or no tick has seen it before. Finding backhaul_interface_recreated", "type": ["integer", "null"]},
+                "last_24h": {"description": "the same for the last 24 hours", "type": ["integer", "null"]},
+                "last_unix": {"description": "the tick that saw the last one; null = none in the last 24 hours", "type": ["integer", "null"]}
+              }},
             "mtu": {"description": "of the interface", "type": ["integer", "null"]},
             "established": {"description": "TCP connections of the process", "type": ["integer", "null"]},
             "rss_bytes": {"type": ["integer", "null"]},

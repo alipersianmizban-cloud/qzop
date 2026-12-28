@@ -978,6 +978,9 @@ tm_sec_tunnels() { # [M]
 			tm_put "$p.state.last_exit.code" "${code#-}"
 			tm_put "$p.state.last_exit.signal" "${sig#-}"
 		fi
+		tm_put "$p.state.interface_recreated.last_hour" "${TI_HOUR[$id]:-}"
+		tm_put "$p.state.interface_recreated.last_24h" "${TI_DAY[$id]:-}"
+		tm_put "$p.state.interface_recreated.last_unix" "${TI_LAST[$id]:-}"
 		tm_put "$p.boot_cumulative.restarts" "${BH[$id/restarts]:-}"
 
 		read -r -a ifs <<<"${BH[$id/ifaces]:-}"

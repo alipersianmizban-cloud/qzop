@@ -71,8 +71,8 @@ eq "the version in the title" "$(j "$REPO/docs/schema/qzop-status-1.json" 'd["ti
 no_ "the status document names findings, but gives no advice" grep -q '"recommendation"' "$REPO/docs/schema/qzop-status-1.json"
 # additive only: every field of the schemas that hosts already publish, with
 # its type and (1.1, 1.3: third column) still in the status document if it was
-eq "this is schema 1.5" "$JS_SCHEMA_VERSION" 1.5
-for v in 1.1 1.2 1.3 1.4; do
+eq "this is schema 1.6" "$JS_SCHEMA_VERSION" 1.6
+for v in 1.1 1.2 1.3 1.4 1.5; do
 	eq "nothing that schema $v published is gone or has another type" "$(
 		js_fields | awk -F'|' '
 			FNR == NR { T[$1] = $2; S[$1] = $3; next }
@@ -527,6 +527,18 @@ eq "runs: in the document" "$(
 	j "$T/doc" '[(t["state"]["last_restart_unix"], t["state"]["last_exit"]) for t in d["tunnels"]]'
 )" "[(5, {'at_unix': None, 'reason': 'oom-kill', 'code': None, 'signal': 'SIGKILL'}), (None, {'at_unix': None, 'reason': None, 'code': None, 'signal': None})]"
 yes_ "runs: valid" valid status "$T/doc"
+
+# schema 1.6: an interface that the process created again (lib/tunif.sh)
+eq "recreated: known, none; and not known, per unit" "$(
+	(
+		BH_IDS=(a.service b.service c.service) TM_FD=1 TM_SAVE=0
+		BH=() TI_HOUR=([a.service]=3 [b.service]=0) TI_DAY=([a.service]=4 [b.service]=0) TI_LAST=([a.service]=1700000000)
+		ra_unit_has_hook() { return 1; }
+		tm_sec_tunnels
+	) | js_render status >"$T/doc"
+	j "$T/doc" '[list(t["state"]["interface_recreated"].values()) for t in d["tunnels"]]'
+)" "[[3, 4, 1700000000], [0, 0, None], [None, None, None]]"
+yes_ "recreated: valid" valid status "$T/doc"
 
 # ---------------------------------------------------------------------------
 # config_hash

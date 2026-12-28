@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Regression tests on a real systemd (v1.0.5 to v2.4.0), for throw-away VMs only: it
+# Regression tests on a real systemd (v1.0.5 to v2.4.1), for throw-away VMs only: it
 # installs/purges dnsmasq, creates fake Backhaul units and a fake x-ui.
 #
 #   tests/test_systemd.sh [dnsboot] [xui] [tunnels] [outage]
@@ -52,10 +52,12 @@
 #            also on half a CPU and with a hung dnsmasq, complete with 10,000
 #            connections on two CPUs that other processes keep busy, no token and no name
 #            of a failed login, never a torn file, nothing restarted
-#   monitor  schema 1.5 on a Kharej exit with two tunnels and an rtun unit: exit
+#   monitor  schema 1.6 on a Kharej exit with two tunnels and an rtun unit: exit
 #            reason, restart time and packets per tunnel, a journal that is only
 #            asked when one started, the next tick as systemd has it, since when
-#            a finding is there, config_hash, readers of group adm during ticks
+#            a finding is there, config_hash, readers of group adm during ticks; a TUN
+#            that its process creates again without a restart; a unit that is
+#            switched off and has no config any more
 #   converge install.sh on a new server, then the strict no-op (inodes, times,
 #            PIDs, nft handles, qdiscs), every step failing alone and together,
 #            opt-outs; two tunnels, rtun, x-ui and sshd on 2005 stay as they are
@@ -1796,6 +1798,17 @@ PY
 # ---------------------------------------------------------------------------
 near() { [[ "$1" =~ ^[0-9]+$ ]] && (($1 - $2 >= $3 && $1 - $2 <= $4)); } # GOT WANT MIN MAX: want+min..want+max
 tick() { systemctl start qzop-guardian.service || bad "tick"; }
+tun_again() { # UNIT: its process deletes its TUN (same name) and creates it again
+	local was now _
+	was=$(cat "/sys/class/net/$1/ifindex")
+	systemctl kill -s USR1 "$1.service"
+	for _ in $(seq 40); do
+		now=$(cat "/sys/class/net/$1/ifindex" 2>/dev/null || true)
+		[[ -z "$now" || "$now" == "$was" ]] || break
+		sleep 0.1
+	done
+	[[ -n "$now" && "$now" != "$was" ]] && up "$1" 1420
+}
 asked() { grep -c 'UNIT=' "$T/asked" 2>/dev/null || true; } # how often qzop asked the journal about units
 t_monitor() {
 	local was i n p a0 h t0 k
@@ -1899,14 +1912,65 @@ t_monitor() {
 	tick
 	must "finding: gone with its reason" [ "$(jd "$SJ" "$i")" == "[]" ]
 
-	# (4) config_hash: settings only
+	# (4) B's process creates its TUN again, three times, and keeps running
+	local seen='[[x["state"]["interface_recreated"][k] for k in ("last_hour", "last_24h")] for x in (a, b)]'
+	local found='[(f["id"], f["severity"], f["points"]) for f in d["findings"] if f["code"] == "backhaul_interface_recreated"]'
+	local rec=/var/lib/qzop/guardian/tunnel-ifaces.tsv
+	tick
+	must "recreated: neither, so far" [ "$(jd "$SJ" "$seen, $found")" == "([[0, 0], [0, 0]], [])" ]
+	a0=$(both)
+	for i in 1 2 3; do
+		tun_again backhaulqb || bad "tunnel B's interface did not change"
+		[[ "$i" == 3 ]] || tick
+	done
+	k=$(sha256sum "$rec")
+	"$QZ" --status --json >"$T/j" 2>/dev/null || bad "live"
+	must "recreated: a live document sees the third before the guardian" [ "$(jd "$T/j" "$seen, $found")" == "([[0, 0], [3, 3]], [('backhaul_interface_recreated:backhaulqb.service', 'WARN', 4)])" ]
+	must "... and is valid" valid status "$T/j"
+	"$QZ" --guardian-tick --dry-run >"$T/out" 2>&1 || true
+	must "recreated: neither it nor a dry run writes the guardian's record" [ "$(sha256sum "$rec")" == "$k" ]
+	tick
+	must "recreated: B three times, WARN, 4 points; not A" [ "$(jd "$SJ" "$seen, $found")" == "([[0, 0], [3, 3]], [('backhaul_interface_recreated:backhaulqb.service', 'WARN', 4)])" ]
+	must "... when" near "$(jd "$SJ" 'b["state"]["interface_recreated"]["last_unix"]')" "$EPOCHSECONDS" -20 0
+	must "... contract and schema" [ "$(python3 -I "$HERE/fixtures/monitor_contract.py" "$SJ")$(valid status "$SJ" && echo ok)" == okok ]
+	must "... not a full score: $(jd "$SJ" 'd["health"]["score"]')" [ "$(jd "$SJ" 'd["health"]["score"] <= 96')" == True ]
+	must "... and systemd knows nothing of it: same PIDs, no restart" [ "$(both)" == "$a0" ]
+	"$QZ" --audit --quick --window 1 --no-color >"$T/out" 2>&1 || bad "audit"
+	must "recreated: in the report" grep -qE 'Backhaul backhaulqb.service recreated its interface backhaulqb 3 times in the last hour, without a restart' "$T/out"
+	must "... not for A" hasnt 'backhaulqa.service recreated' "$T/out"
+	"$QZ" --status --no-color >"$T/out" 2>&1 || bad "status"
+	must "recreated: on the dashboard" grep -q 'interface recreated 3 times in the last hour' "$T/out"
+	systemctl restart backhaulqb.service
+	up backhaulqb 1420 || bad "tunnel B back"
+	tick
+	tick
+	must "recreated: a restart of the service is none, its history begins again" [ "$(jd "$SJ" "$seen, $found")" == "([[0, 0], [0, 0]], [])" ]
+
+	# (5) a unit that is switched off, its config removed
+	i='[(f["id"], f["severity"]) for f in d["findings"] if f["code"] == "backhaul_config_missing"]'
+	n=$(jd "$SJ" 'd["health"]["critical"]')
+	toml backhaulqoff backhaulqoff 10.80.0.1/30 10.80.0.2 1420 no
+	rm -f -- "$D/backhaulqoff.toml"
+	systemctl daemon-reload
+	tick
+	must "config missing, switched off: no finding" [ "$(jd "$SJ" "$i")" == "[]" ]
+	must "... it is listed: disabled, no config" [ "$(jd "$SJ" '[t["backhaulqoff.service"]["class"], t["backhaulqoff.service"]["config"]["config_found"], d["health"]["critical"]]')" == "['disabled', False, $n]" ]
+	systemctl enable --quiet backhaulqoff.service
+	tick
+	must "config missing, enabled: CRIT" [ "$(jd "$SJ" "$i")" == "[('backhaul_config_missing:backhaulqoff.service', 'CRIT')]" ]
+	drop_unit backhaulqoff
+	systemctl daemon-reload
+	tick
+	must "... gone with the unit" [ "$(jd "$SJ" "$i")" == "[]" ]
+
+	# (6) config_hash: settings only
 	must "config_hash: restarts and ticks do not change it" [ "$(jd "$SJ" 'd["config_hash"]')" == "$h" ]
 	sed -i 's/^mtu = 1420$/mtu = 1410/' "$D/backhaulqb.toml"
 	tick
 	must "config_hash: another mtu in B's file does" [ "$(jd "$SJ" 'd["config_hash"]')" != "$h" ]
 	sed -i 's/^mtu = 1410$/mtu = 1420/' "$D/backhaulqb.toml"
 
-	# (5) a reader of group adm while ticks come and go, and a tick that is killed
+	# (7) a reader of group adm while ticks come and go, and a tick that is killed
 	: >"$T/torn"
 	(while :; do setpriv --reuid=65534 --regid=adm --clear-groups cat "$SJ" 2>>"$T/torn" | python3 -I -c 'import json, sys; json.load(sys.stdin)' 2>>"$T/torn" || true; done) &
 	p=$!
