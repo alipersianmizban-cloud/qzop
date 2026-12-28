@@ -332,6 +332,38 @@ eq "dns: not running at all: restarted in the same tick" "$(gdns 0 0 0 0 1 1)" "
 eq "dns: start job queued (boot, network-online.target): left to systemd" "$(gdns 0 0 1 0 1 5)" "0 0 0"
 eq "dns: verify fails with every upstream dead, 6 ticks: no txn, no freeze" "$(gdns 1 1 0 1 0 6)" "0 0 0"
 eq "dns: a real drift is still healed after its confirming tick" "$(gdns 1 1 0 1 1 2)" "0 1 0"
+# v2.4.3: the benchmark every 6 h, by the rule of --tune-dns; only the numbers are
+# made up
+gdbench() { # "SERVERS IN USE" "SERVER=MEDIAN..." per benchmark... -> "transactions last three"
+	(
+		QZOP_DZ_ROOT="$T/dz"
+		: >"$T/dz/txns"
+		in_use=$1
+		shift
+		_dz_our_upstreams() { echo "$in_use"; }
+		dns_plan() {
+			local s
+			mapfile -t DZ_PICKS < <(for s in $now; do printf '%s\tpublic\t5\t5\t0\t0\t0\t0\t%s\t%s\t1.0\t-\t-\t-\n' "${s%=*}" "${s#*=}" "${s#*=}"; done |
+				dz_select 0 "$in_use" "" | awk -F'\t' '$1 == "pick" { print $2 }')
+		}
+		qz_svc_active() { return 0; }
+		_gd_dns_answers() { return 0; }
+		_gd_verify() { return 0; }
+		_gd_txn() { echo "$*" >>"$T/dz/txns"; return 1; }
+		QZOP_GUARD_DNS_BENCH=21600
+		reset_state 8000000
+		printf 'nameserver 127.0.0.1\n' >"$T/dz$DZ_RESOLV"
+		for now; do
+			_gd_check_dns >/dev/null 2>&1
+			GD_NOW=$((GD_NOW + 21600))
+		done
+		echo "$(wc -l <"$T/dz/txns") ${GD_HIST[dns.bench]:-}"
+	)
+}
+ci="1.1.1.1=24.0 168.63.129.16=2.1 8.8.4.4=29.2 8.8.8.8=22.7"
+eq "dns: a reserve 30.5 ms behind the best, three times: no switch" "$(gdbench "168.63.129.16 8.8.8.8 1.0.0.1" "1.0.0.1=32.6 $ci" "1.0.0.1=32.6 $ci" "1.0.0.1=32.6 $ci")" "0 keep,keep,keep"
+eq "dns: a much faster server, once: no switch yet" "$(gdbench "8.8.8.8" "8.8.8.8=90.0 10.0.0.2=5.0" "8.8.8.8=30.0 10.0.0.2=5.0")" "0 10.0.0.2,keep"
+eq "dns: a much faster server, in 2 of 3: switched" "$(gdbench "8.8.8.8" "8.8.8.8=90.0 10.0.0.2=5.0" "8.8.8.8=30.0 10.0.0.2=5.0" "8.8.8.8=90.0 10.0.0.2=5.0")" "1 10.0.0.2,keep,10.0.0.2"
 # v2.2.0: the real verify on every tick, on a busy relay with intercepted DNS:
 # only what it measures is made up
 gdver() { # TICKS MS1 MS2 INTERCEPTED -> "transactions restarts drift events frozen streak queries to 192.0.2.1 warnings"
