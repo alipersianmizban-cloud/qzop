@@ -204,7 +204,7 @@ if [[ "$*" == *-Hltnp* ]]; then
 	echo 'LISTEN 0 4096 0.0.0.0:2087 0.0.0.0:* users:(("rtun",pid=300,fd=4))'
 	echo 'LISTEN 0 4096 *:2005 *:* users:(("sshd",pid=9,fd=4),("systemd",pid=1,fd=4))'
 else
-	[[ ! -e "$X/ss-fails" ]] || exit 1
+	[[ ! -e "$X/ss-fails" ]] || { printf 'ESTAB 0 0 10.0.0.5:443 198.51' && exit 1; }
 	cat "$X/ss"
 fi
 E
@@ -251,7 +251,7 @@ source "$TOOL"
 # --- one run of the two states --------------------------------------------------
 reset_run() { # what main sets
 	STOP="" FINAL="" KEEP="" SHIELD="" SHMODE="" SHLINE="" NFTABLES="" NIC="" TUNS="" PORTS="" MAYBE="" PEERS="" DNSPID="" DNSJOB=""
-	SEQ=0 SAMPLES=0 MISSED=0 FAILED=0 CLOCK=0 BYTES=0 FLIP=0 LASTMS="" DUE="" ASKED=0 DNSNEXT=0 PROBENEXT=0 GOFF=0 REFRESH=0 FINDNEXT=0
+	SEQ=0 SAMPLES=0 MISSED=0 FAILED=0 CLOCK=0 BYTES=0 FLIP=0 LASTMS="" DUE="" ASKED=0 DNSNEXT=0 PROBENEXT=0 GOFF=0 RTT=1 REFRESH=0 FINDNEXT=0
 	declare -gA TUN_OF=()
 	declare -ga WPIDS=() WUNITS=()
 	rm -rf -- "${T:?}/run" "${T:?}/work" "${T:?}/out"
@@ -374,7 +374,7 @@ an unfinished line" >>"$GLOG"
 	yes_ "and the next ones" sample
 	eq "DNS: differences" "$(j .dns)" '{"dt":30.00,"local":60,"forwarded":30,"insertions":0,"evictions":0,"upstream_queries":40,"upstream_retried_or_failed":2}'
 
-	# ss that fails gives no numbers, instead of wrong ones
+	# ss that is stopped in the middle of a line gives no numbers, instead of wrong ones
 	SEQ=5
 	: >"$X/ss-fails"
 	put proc/uptime "1061.00 1"
@@ -471,6 +471,11 @@ an unfinished line" >>"$GLOG"
 	eq "nft: only list" "$(awk '$1 == "nft" { print $2 }' "$X/calls" | sort -u)" list
 	eq "tc: only show" "$(awk '$1 == "tc"' "$X/calls" | sort -u | paste -sd '|')" "tc -s qdisc show|tc qdisc show"
 	eq "systemctl: only list-units, show" "$(awk '$1 == "systemctl" { print $2 }' "$X/calls" | sort -u | paste -sd ' ')" "list-units show"
+
+	# units and interfaces by name: one more in the list moves the others
+	printf '{"processes":[{"pid":1}],"services":[{"unit":"b.service","main_pid":5,"last_trigger_unix":1}],"tunnels":{"interfaces":[{"dev":"bh0","ifindex":7}]}}' >"$T/a.json"
+	printf '{"processes":[{"pid":2}],"services":[{"unit":"a.service","main_pid":9},{"unit":"b.service","main_pid":6,"last_trigger_unix":2}],"tunnels":{"interfaces":[{"dev":"aa","ifindex":1},{"dev":"bh0","ifindex":7}]}}' >"$T/b.json"
+	eq "changed: by name" "$(awk -v a="$T/a.json" -v b="$T/b.json" "$AWK_DIFF" </dev/null | grep -v '[.]\(unit\|dev\)' | sort | tr '\t\n' ' |')" "a.service.main_pid null 9|aa.ifindex null 1|b.service.main_pid 5 6|"
 
 	summary_math
 }

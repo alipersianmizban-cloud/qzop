@@ -709,6 +709,7 @@ AWK_SAMPLE=$AWK_NET'
 	}
 	# ss: STATE RECV-Q SEND-Q LOCAL PEER ...
 	$1 == "!rc" { RC = $2; next }
+	!NF { next }
 	{
 		st_ = $1; NS[st_]++
 		if (st_ == "LISTEN") { LP[port($4)] = 1; next }
@@ -778,7 +779,7 @@ AWK_SAMPLE=$AWK_NET'
 		}
 		for (a in LABEL) printf "l\t%s\t%s\n", a, LABEL[a] >state
 		sec("inbound", o "}")
-		if (slow) {
+		if (slow && NR_) {
 			for (i = 1; i <= NR_; i++) { c = KD[RK[i]]; if (c != "" && c != "x") hist(c, R[i]) }
 			sec("rtt_ms", "{\"clients\":[" dec(hist_p("i", 0.5), 1) "," dec(hist_p("i", 0.9), 1) "],\"private\":[" dec(hist_p("t", 0.5), 1) "," dec(hist_p("t", 0.9), 1) "],\"outbound\":[" dec(hist_p("o", 0.5), 1) "," dec(hist_p("o", 0.9), 1) "]}")
 			met_("rtt.clients_p50", hist_p("i", 0.5)); met_("rtt.private_p50", hist_p("t", 0.5)); met_("rtt.outbound_p50", hist_p("o", 0.5))
@@ -870,12 +871,25 @@ AWK_STATUS=$AWK_JSON'
 	}'
 
 # Two snapshots: "path <tab> start <tab> end" of what is not the same. Left out:
-# what always moves, and qzop status, of which only the settings count.
+# what always moves, processes (the samples have every start and end), and qzop
+# status, of which only the settings count. Units and interfaces are compared
+# by their names, not by their place in the list.
 # shellcheck disable=SC2016
 AWK_DIFF=$AWK_JSON'
+	function named(V, W,   p, i, k) {
+		for (p in V) {
+			if (p ~ /^processes/) continue
+			i = p; k = ""
+			if (match(p, /^services\[[0-9]+\]/)) k = V[substr(p, 1, RLENGTH) ".unit"]
+			else if (match(p, /^tunnels[.]interfaces\[[0-9]+\]/)) k = V[substr(p, 1, RLENGTH) ".dev"]
+			if (k != "") { gsub(/"/, "", k); i = k substr(p, RLENGTH + 1) }
+			if (V[p] != "{}" && V[p] != "[]") W[i] = V[p]
+		}
+	}
 	BEGIN {
-		if (!jparse(whole(a), A) || !jparse(whole(b), B)) exit
-		skip = "^(taken_unix|taken_utc|uptime_s|host[.]mem_available_kib|sysctl[.]fs[.]file-nr|sysctl[.]net[.]netfilter[.]nf_conntrack_count|services\\[[0-9]+\\][.](last_trigger_unix|next_unix)|shield[.]live[.].*)$"
+		if (!jparse(whole(a), VA) || !jparse(whole(b), VB)) exit
+		named(VA, A); named(VB, B)
+		skip = "^(taken_unix|taken_utc|uptime_s|host[.]mem_available_kib|sysctl[.]fs[.]file-nr|sysctl[.]net[.]netfilter[.]nf_conntrack_count|.*[.](last_trigger_unix|next_unix)|shield[.]live[.].*)$"
 		for (p in A) if (A[p] != B[p]) K[p] = 1
 		for (p in B) if (!(p in A)) K[p] = 1
 		for (p in K) {
@@ -1409,7 +1423,7 @@ sample() {
 	local -a ssopt=(-Htan) pids=() watch=()
 	LINE="" METRICS=""
 	[[ -n "$base" ]] || ((SEQ % SLOW_EVERY)) || slow=1
-	((!slow)) || ssopt+=(-i -O)
+	((!slow || !RTT)) || ssopt+=(-i -O)
 	now_ms
 	st=$REPLY
 	printf -v t '%s.%s' "${st%???}" "${st: -3}"
@@ -1461,14 +1475,20 @@ sample() {
 	pids=("$ROOT"/proc/[0-9]*)
 	export PIDS="${pids[*]##*/}"
 	{
-		lim 5 ss "${ssopt[@]}" exclude time-wait && rc=0 || rc=$?
-		printf '!rc %s\n' "$rc"
-	} | timeout -k 1 10 awk -v root="$ROOT" -v prev="$RT/state.$FLIP" -v state="$RT/state.$((1 - FLIP))" -v line="$RT/line" -v met="$RT/met" -v ctl="$RT/ctl" -v ips="$RT/ips" -v watch="$RT/watch" \
+		lim 8 ss "${ssopt[@]}" exclude time-wait && rc=0 || rc=$?
+		printf '\n!rc %s\n' "$rc" # when stopped, ss leaves half a line
+	} | timeout -k 1 15 awk -v root="$ROOT" -v prev="$RT/state.$FLIP" -v state="$RT/state.$((1 - FLIP))" -v line="$RT/line" -v met="$RT/met" -v ctl="$RT/ctl" -v ips="$RT/ips" -v watch="$RT/watch" \
 		-v nic="$NIC" -v nicup="$nicup" -v tcup="$tcup" -v eth="$eth" -v tc="$tcf" -v nft="$nft" -v fds="$fds" -v extra="$extra" -v status="$status" \
 		-v t="$t" -v due="${DUE:-$t}" -v n="$SEQ" -v base="${base:+1}" -v slow="$slow" -v hz="$HZ" -v page="$PAGE" -v self="$$" -v lastms="$LASTMS" \
 		-v tuns="$TUNS" -v ports="$PORTS" -v maybe="$MAYBE" -v peers="$PEERS" -v shmode="$SHMODE" -v top="$TOP_IPS" -f "$RT/sample.awk" 2>"$RT/err" || true
 	now_ms
 	LASTMS=$((REPLY - st))
+	# the CPU is full: no more round-trip times, the list with them is the
+	# most expensive thing here
+	if ((slow && RTT && LASTMS > INTERVAL * 400)); then
+		RTT=0
+		printf '%(%H:%M:%S)T  this sample took %d ms: from now on without round-trip times\n' -1 "$LASTMS" || true
+	fi
 	x=$(<"$RT/ctl")
 	[[ "$x" == *ok ]] || return 1
 	FLIP=$((1 - FLIP))
@@ -1791,7 +1811,7 @@ make_summary() { # -> $WORK/summary.md, $RT/flags
 	{
 		printf '# %s, %s\n\n' "$NAME" "${role:-role not known}"
 		grep '^m ' "$WORK/metrics" | sort -S 16M -T "$WORK" -k2,2 -k3,3n >"$WORK/sorted" || true
-		awk -v a="$WORK/start.json" -v b="$WORK/end.json" "$AWK_DIFF" </dev/null >"$WORK/changes" || true
+		awk -v a="$WORK/start.json" -v b="$WORK/end.json" "$AWK_DIFF" </dev/null | sort >"$WORK/changes" || true
 		awk -v interval="$INTERVAL" -v stop="$STOP" -v missed="$MISSED" -v failed="$FAILED" -v mem="$mem" -v flags="$RT/flags" "$AWK_SUMMARY" part=1 "$WORK/sorted" part=2 "$WORK/metrics" part=3 FS='\t' "$WORK/changes" || true
 	} >"$WORK/summary.md"
 }
@@ -1938,7 +1958,7 @@ main() {
 	{ echo 500 >"/proc/$$/oom_score_adj"; } 2>/dev/null || true
 
 	STOP="" FINAL="" KEEP="" SHIELD="" SHMODE="" SHLINE="" NFTABLES="" NIC="" TUNS="" PORTS="" MAYBE="" PEERS="" DNSPID="" DNSJOB=""
-	SEQ=0 SAMPLES=0 MISSED=0 FAILED=0 CLOCK=0 BYTES=0 FLIP=0 LASTMS="" DUE="" ASKED=0 DNSNEXT=0 PROBENEXT=0 GOFF=0 REFRESH=0 FINDNEXT=0
+	SEQ=0 SAMPLES=0 MISSED=0 FAILED=0 CLOCK=0 BYTES=0 FLIP=0 LASTMS="" DUE="" ASKED=0 DNSNEXT=0 PROBENEXT=0 GOFF=0 RTT=1 REFRESH=0 FINDNEXT=0
 	declare -gA TUN_OF=()
 	declare -ga WPIDS=() WUNITS=()
 	WORK="" RT=""

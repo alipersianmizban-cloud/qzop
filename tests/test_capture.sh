@@ -216,7 +216,7 @@ ok "its restart was seen" grep -q 'Restarted: backhaul_qz' "$D/summary.md"
 [[ -z "$SYSTEMD" ]] || {
 	# shellcheck disable=SC2016  # $u is a variable of jq
 	ok "its unit in the header, with another PID at the end" jq -e --arg u "$U" '[.start, .end | .services[] | select(.unit == $u) | .main_pid] | length == 2 and .[0] != .[1] and all(. > 0)' "$D/header.json" >/dev/null
-	ok "and in the summary" grep -q "^| services.*main_pid" "$D/summary.md"
+	ok "and in the summary" grep -q "^| ${U}[.]main_pid | [0-9]* | [0-9]* |$" "$D/summary.md"
 }
 if [[ -e /sys/class/net/bhqzcap0 ]]; then
 	eq "the TUN interface, and whose it is" "$(jq -c '[.start.tunnels.interfaces[] | select(.dev == "bhqzcap0") | [.mtu, .process]]' "$D/header.json")" '[[1320,"backhaul_qz"]]'
