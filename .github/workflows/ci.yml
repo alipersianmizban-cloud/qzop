@@ -19,9 +19,9 @@ jobs:
       - name: ShellCheck
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
-          shellcheck -x -s bash qzop install.sh lib/*.sh modules/*.sh tests/*.sh
+          shellcheck -x -s bash qzop install.sh lib/*.sh modules/*.sh tests/*.sh tools/*.sh
       - name: bash -n
-        run: for f in qzop install.sh lib/*.sh modules/*.sh tests/*.sh; do bash -n "$f"; done
+        run: for f in qzop install.sh lib/*.sh modules/*.sh tests/*.sh tools/*.sh; do bash -n "$f"; done
       - name: commands that go wrong on the fleet's systems (sort -t, sysctl)
         run: tests/lint_static.sh
 
@@ -57,6 +57,8 @@ jobs:
         run: sudo apt-get install -y -qq shellcheck >/dev/null && sudo tests/unit_net.sh
       - name: NIC queues and ring change (evidence, gates, scripts; fake ethtool)
         run: sudo tests/unit_nicq.sh
+      - name: tools/qzop-capture.sh (differences, wraps and resets, redaction, summary; with gawk and with mawk)
+        run: sudo apt-get install -y -qq gawk mawk jq >/dev/null && tests/unit_capture.sh && sudo tests/unit_capture.sh
       - name: connections per outside address, --anti-flood (exemptions, rules checked by nft, refusals)
         run: sudo tests/unit_shield.sh
       - name: Converge (runner, one step undone alone, saved values, no-op, lock hand-over)
@@ -133,6 +135,21 @@ jobs:
       - name: guardian trail (on failure)
         if: failure()
         run: sudo sh -c 'tail -n 60 /var/log/qzop/guardian.jsonl; tail -n 120 /var/log/qzop/guardian.log' || true
+
+  # tools/qzop-capture.sh on a real machine: short captures side by side, ended
+  # by time, Ctrl-C, SIGTERM and size; under strace: reads what it may, writes
+  # only its own files
+  capture:
+    needs: lint
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq gawk mawk jq strace dnsmasq-base bind9-dnsutils nftables ethtool >/dev/null
+      - run: sudo tests/test_capture.sh
 
   # LXC-like: no systemd, a bind-mounted resolv.conf, ss without socket owners
   smoke-container:

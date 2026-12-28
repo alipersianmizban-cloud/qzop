@@ -912,6 +912,46 @@ Not in any document: tunnel tokens, and the user names of failed logins (people
 type passwords there). `--audit --compare --json` has a format of its own and is
 not part of this schema.
 
+## A recording at peak hour (`tools/qzop-capture.sh`)
+
+One file, needs nothing of qzop, changes nothing on the server. It records for
+a while and packs `header.json` (the server at the start and at the end),
+`samples.jsonl` (one line per interval, real differences of counters) and
+`summary.md` (percentiles, and what stands out) into one
+`qzop-capture-<host>-<UTC>.tar.gz`.
+
+```bash
+sudo bash tools/qzop-capture.sh --duration 15m --background
+```
+
+Samples are taken at whole multiples of the interval, so captures of a relay
+and of its exit that run at the same time fit together line by line.
+
+| Option | |
+|---|---|
+| `--duration 15m` | 90s, 15m, 1h; at most 24h |
+| `--interval 10` | seconds, 5 to 300 |
+| `--out /tmp` | where the bundle goes |
+| `--background` | detached; prints the PID, the log and how to stop it |
+| `--include-top-ips` | names addresses with 250 connections or 100 half-open ones; the busiest others get a label (`src1`). Without it only numbers are written |
+
+Ctrl-C, `kill -TERM`, 50 MiB of raw samples or less than 50 MiB of free disk end
+it early, with a complete bundle.
+
+- **Read-only.** No setting, rule, service, queue or ring is touched, and no
+  process gets a signal. It writes to a directory of its own under `--out` and
+  to `/run/qzop-capture`, both gone at the end. `tests/test_capture.sh` checks
+  this under strace.
+- **Private.** It never opens x-ui.db, configurations of xray, Backhaul and
+  rtun, SSH keys, command lines or environments. Addresses of clients are
+  counted in memory. A last gate replaces whatever looks like a public address,
+  a link, a UUID or an e-mail address.
+- **Cheap.** One awk per sample reads /proc; next to it run one `ethtool`, `tc`,
+  `stat`, `ss` (and `nft` with `--anti-flood`), at nice 10 and idle I/O. What it
+  used is in the summary.
+- A counter that went back (restart, new interface) gives `null` and its name in
+  `resets`.
+
 ## Snapshots and rollback
 
 ```
@@ -990,7 +1030,7 @@ check). New files a module creates must contain `qzop` in their name.
 ## Development
 
 ```bash
-shellcheck -x -s bash qzop install.sh lib/*.sh modules/*.sh tests/*.sh
+shellcheck -x -s bash qzop install.sh lib/*.sh modules/*.sh tests/*.sh tools/*.sh
 tests/lint_static.sh       # command lines that go wrong on the fleet's systems (sort -t, sysctl --system)
 sudo tests/unit_kernel.sh  # pure calculations, boot-order simulation, mocked /proc/sys, udev text
 tests/unit_dns.sh          # fake resolvers (Iran poisoning, SERVFAIL, dead), selection, dnsmasq stats, mocked x-ui.db
@@ -1002,6 +1042,8 @@ sudo tests/test_update.sh  # updater: staging, corrupt/truncated archives, rever
 tests/unit_drift.sh        # re-assert engine, fast path, snapshot pools, sticky keys, /etc/hosts, opt-ins
 sudo tests/unit_net.sh      # packet path: fq flow_limit, snapshot formats, opt-in gates (fake tc)
 sudo tests/unit_nicq.sh     # RX queues and the ring change: evidence, gates, scripts, who may confirm (fake ethtool)
+tests/unit_capture.sh       # tools/qzop-capture.sh: differences, wraps, resets, redaction, summary (gawk and mawk)
+sudo tests/test_capture.sh  # the same for real, 15 s captures side by side; strace: what it reads and writes
 sudo tests/unit_shield.sh   # connections per address: who counts, who is exempt, the rules, refusals (fake ss and nft)
 sudo tests/unit_json.sh     # JSON documents: published schema, hostile values, size and time limits, hung tools, privacy
 sudo tests/unit_converge.sh # --converge: one step undone alone, saved values, strict no-op, lock hand-over
