@@ -8,7 +8,7 @@ qzop never applies static templates. Every finding and (from Phase 2 on) every
 change is derived from live measurements taken on the server itself. Every
 state-changing action is snapshotted first and can be rolled back.
 
-> **Status: v2.4.2 (units that are switched off raise no alarm about their config: missing, or shared with the one that runs).** Deep read-only profiler with a
+> **Status: v2.4.3 (`--tune-dns` and `--apply` keep the DNS servers they chose: a second run changes nothing).** Deep read-only profiler with a
 > health score; snapshots and rollback; an adaptive kernel / socket / conntrack /
 > NIC+TUN tuner (`--tune-kernel`); a measured local DNS cache that xray uses
 > through the OS resolver (`--tune-dns`); a Backhaul tunnel optimizer
@@ -38,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/in
 Options go after `bash -s --`, for example to install a specific branch or tag:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash -s -- --ref v2.4.2
+curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash -s -- --ref v2.4.3
 ```
 
 That one command also **sets the server up**: after the files are in place it runs
@@ -61,7 +61,7 @@ Each release (`vX.Y.Z` tag) also publishes `qzop-vX.Y.Z.tar.gz`, `install.sh` an
 `SHA256SUMS` on the GitHub release page, for offline installs:
 
 ```bash
-sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v2.4.2.tar.gz
+sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v2.4.3.tar.gz
 ```
 
 ### Converge: the same setup everywhere
@@ -105,7 +105,7 @@ the reason) or `failed` (with the reason).
 One line for a fleet check:
 
 ```bash
-qzop --version    # qzop 2.4.2 (commit <40 hex digits>, ref main)
+qzop --version    # qzop 2.4.3 (commit <40 hex digits>, ref main)
 ```
 
 ### Updating
@@ -115,7 +115,7 @@ sudo qzop --update                 # same ref as installed (or QZOP_UPDATE_REF),
 sudo qzop --update --dry-run       # download and check it, show what it would change here; installs nothing
 sudo qzop --update --code-only     # only qzop itself (also --no-converge)
 sudo qzop --update --check         # is there a newer commit? (rc 10 = yes)
-sudo qzop --update --ref v2.4.2    # a specific branch / tag / commit
+sudo qzop --update --ref v2.4.3    # a specific branch / tag / commit
 sudo qzop --update --from qzop.tar.gz   # offline / air-gapped servers
 sudo qzop --update --revert        # swap back to the previous install (code only)
 ```
@@ -537,7 +537,7 @@ are only forwarded (DNAT) have no socket here, but the limits apply to them.
 
 | Evidence | Decision |
 |---|---|
-| 1.1.1.1, 1.0.0.1, 8.8.8.8, 8.8.4.4, 9.9.9.9, 94.140.14.14 and the current resolvers (behind a resolved stub too), N queries each (`--queries`, default 5): median, avg, jitter, timeouts, SERVFAIL, REFUSED | the 2–3 fastest **zero-error** upstreams; later runs keep the current set while it stays healthy and close to the best (no churn, no needless restart). On a Kharej exit, **filtering** resolvers (Quad9 `9.9.9.9`/`149.112.112.112`, AdGuard `94.140.14.14`/`94.140.15.15`, Cloudflare for Families `1.1.1.2`/`1.1.1.3`, OpenDNS FamilyShield, CleanBrowsing, Control D; list in `QZOP_DNS_FILTERING`) are used only as a **last resort**, when no unfiltered resolver (1.1.1.1, 1.0.0.1, 8.8.8.8, 8.8.4.4, healthy datacenter resolvers) is healthy: they answer NXDOMAIN for ad/tracker/"malicious" names that the exit's users expect to resolve. A filtering upstream a v1.0.2 run picked is replaced on the next `--tune-dns` / guardian heal |
+| 1.1.1.1, 1.0.0.1, 8.8.8.8, 8.8.4.4, 9.9.9.9, 94.140.14.14 and the current resolvers (behind a resolved stub too), N queries each (`--queries`, default 5): median, avg, jitter, timeouts, SERVFAIL, REFUSED | the 2–3 fastest **zero-error** upstreams; later runs keep the current set while it stays healthy, its fastest server is about as fast as the best one (dnsmasq uses the one that answers first), and none is much slower than what would be chosen now: a reserve is chosen up to 50 ms (or 3 times) behind the best and kept up to 30 ms more, so that the noise of a short benchmark changes nothing (no churn, no needless restart). On a Kharej exit, **filtering** resolvers (Quad9 `9.9.9.9`/`149.112.112.112`, AdGuard `94.140.14.14`/`94.140.15.15`, Cloudflare for Families `1.1.1.2`/`1.1.1.3`, OpenDNS FamilyShield, CleanBrowsing, Control D; list in `QZOP_DNS_FILTERING`) are used only as a **last resort**, when no unfiltered resolver (1.1.1.1, 1.0.0.1, 8.8.8.8, 8.8.4.4, healthy datacenter resolvers) is healthy: they answer NXDOMAIN for ad/tracker/"malicious" names that the exit's users expect to resolve. A filtering upstream a v1.0.2 run picked is replaced on the next `--tune-dns` / guardian heal |
 | poisoning probe (twitter/youtube/facebook answered with `10.10.34.x` or another bogon), UDP/53 timeouts (+ a TCP/53 probe) | a poisoned or blocked resolver is not chosen while a clean one answers. On an Iran network (`--role iran`, detected relay, or `10.10.34.x` seen) only healthy datacenter resolvers are cached, or DNS is left alone with the reason. 1.1.1.1 is never forced. "Public" is decided by the address (`QZOP_DNS_PUBLIC`), also when 8.8.8.8 is what `resolv.conf` or qzop uses now. If **every** resolver, the public ones included, gives falsified answers, upstreams that qzop already uses and that do answer stay unchanged (reported as NOT healthy): another server gives the same answers |
 | Iran network: DNS queries to `192.0.2.1`, an address no server has, for a few names that are often filtered (`QZOP_DNS_PROBE_DOMAINS`: Google, Telegram, YouTube, Twitter; one packet each, sent together, 1 s for all) | an answer means that DNS is **intercepted** on the way, whatever resolver is set. Filters are often selective and let other names (`example.com`) pass. `--verify` shows a WARN with the name and the falsified address, and `state.dns.intercepted` is `true`; nothing is repaired or restarted for it. Asked at most once per guardian tick, normally every 30 min |
 | RAM, dnsmasq version | `cache-size` 10000 (≤ 2 GiB or dnsmasq < 2.80) / 25000, `min-cache-ttl=60`, `neg-ttl=30`, `dns-forward-max=4096` (a busy exit sends 200+ uncached lookups/s; past the limit dnsmasq drops queries, so the verify warns on "Maximum number of concurrent DNS queries reached"), `no-resolv` |
@@ -1074,11 +1074,11 @@ sudo tests/smoke.sh        # test VM / CI only: really applies and rolls back Ph
 ### Releasing
 
 ```bash
-git tag -a v2.4.2 -m "qzop v2.4.2" && git push origin v2.4.2
+git tag -a v2.4.3 -m "qzop v2.4.3" && git push origin v2.4.3
 ```
 
 The `release` workflow re-runs ShellCheck and the unit tests, checks that the
-tag equals `QZOP_VERSION`, and publishes `qzop-v2.4.2.tar.gz`, `install.sh` and
+tag equals `QZOP_VERSION`, and publishes `qzop-v2.4.3.tar.gz`, `install.sh` and
 `SHA256SUMS` on the GitHub release. A release created in the browser (which creates
 the tag as well) keeps its text and gets the same files a few minutes later.
 
