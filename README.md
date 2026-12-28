@@ -8,7 +8,7 @@ qzop never applies static templates. Every finding and (from Phase 2 on) every
 change is derived from live measurements taken on the server itself. Every
 state-changing action is snapshotted first and can be rolled back.
 
-> **Status: v2.4.0 (`--anti-flood`: an opt-in limit on connections per outside address; `conn_flood` in every audit).** Deep read-only profiler with a
+> **Status: v2.4.1 (sees a tunnel interface that is recreated without a restart of its service; no alarm for the missing config of a tunnel that is switched off).** Deep read-only profiler with a
 > health score; snapshots and rollback; an adaptive kernel / socket / conntrack /
 > NIC+TUN tuner (`--tune-kernel`); a measured local DNS cache that xray uses
 > through the OS resolver (`--tune-dns`); a Backhaul tunnel optimizer
@@ -38,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/in
 Options go after `bash -s --`, for example to install a specific branch or tag:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash -s -- --ref v2.4.0
+curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash -s -- --ref v2.4.1
 ```
 
 That one command also **sets the server up**: after the files are in place it runs
@@ -61,7 +61,7 @@ Each release (`vX.Y.Z` tag) also publishes `qzop-vX.Y.Z.tar.gz`, `install.sh` an
 `SHA256SUMS` on the GitHub release page, for offline installs:
 
 ```bash
-sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v2.4.0.tar.gz
+sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v2.4.1.tar.gz
 ```
 
 ### Converge: the same setup everywhere
@@ -105,7 +105,7 @@ the reason) or `failed` (with the reason).
 One line for a fleet check:
 
 ```bash
-qzop --version    # qzop 2.4.0 (commit <40 hex digits>, ref main)
+qzop --version    # qzop 2.4.1 (commit <40 hex digits>, ref main)
 ```
 
 ### Updating
@@ -115,7 +115,7 @@ sudo qzop --update                 # same ref as installed (or QZOP_UPDATE_REF),
 sudo qzop --update --dry-run       # download and check it, show what it would change here; installs nothing
 sudo qzop --update --code-only     # only qzop itself (also --no-converge)
 sudo qzop --update --check         # is there a newer commit? (rc 10 = yes)
-sudo qzop --update --ref v2.4.0    # a specific branch / tag / commit
+sudo qzop --update --ref v2.4.1    # a specific branch / tag / commit
 sudo qzop --update --from qzop.tar.gz   # offline / air-gapped servers
 sudo qzop --update --revert        # swap back to the previous install (code only)
 ```
@@ -896,6 +896,18 @@ ordinary client's address is never in the document. `config.anti_flood` and
 whether it is `in_kernel`, and what it has let through and dropped. A flooder that is held at
 the limit is an `INFO` without points: nobody has to do anything.
 
+Since schema 1.6, tunnels that rebuild themselves: a Backhaul process that loses its
+peer can delete its TUN and create it again without ending. Its users stall for seconds
+each time, while its PID, `active_state` and `restarts` do not change. The guardian
+compares the interface index of every tunnel with the last tick:
+`tunnels[].state.interface_recreated` has `last_hour`, `last_24h` and `last_unix`, and the
+finding `backhaul_interface_recreated:UNIT` is an `INFO` (1 point), a `WARN` from 3 times
+an hour (4 points) and a `CRIT` from 6 (6 points). The numbers are lower bounds: two
+between two ticks look like one. A restart of the service is not counted and starts them
+again at 0; `null` means that the unit does not run or that no tick has seen it before.
+Each tunnel is compared with itself only. The usual reason is packet loss between the two
+servers: compare the tunnel's packets at both ends, and `ping` the peer.
+
 Some numbers need care: `live_delta.cpu` leaves out what qzop itself used while it
 measured: `idle_pct` counts it as idle and `qzop_self_pct` says how much it is.
 `cpus[].live_delta.idle_pct` and `rx_queues[].live_delta.cpu_idle_pct` come straight from
@@ -1062,11 +1074,11 @@ sudo tests/smoke.sh        # test VM / CI only: really applies and rolls back Ph
 ### Releasing
 
 ```bash
-git tag -a v2.4.0 -m "qzop v2.4.0" && git push origin v2.4.0
+git tag -a v2.4.1 -m "qzop v2.4.1" && git push origin v2.4.1
 ```
 
 The `release` workflow re-runs ShellCheck and the unit tests, checks that the
-tag equals `QZOP_VERSION`, and publishes `qzop-v2.4.0.tar.gz`, `install.sh` and
+tag equals `QZOP_VERSION`, and publishes `qzop-v2.4.1.tar.gz`, `install.sh` and
 `SHA256SUMS` on the GitHub release. A release created in the browser (which creates
 the tag as well) keeps its text and gets the same files a few minutes later.
 
