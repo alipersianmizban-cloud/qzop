@@ -8,7 +8,7 @@ qzop never applies static templates. Every finding and (from Phase 2 on) every
 change is derived from live measurements taken on the server itself. Every
 state-changing action is snapshotted first and can be rolled back.
 
-> **Status: v2.4.1 (sees a tunnel interface that is recreated without a restart of its service; no alarm for the missing config of a tunnel that is switched off).** Deep read-only profiler with a
+> **Status: v2.4.2 (units that are switched off raise no alarm about their config: missing, or shared with the one that runs).** Deep read-only profiler with a
 > health score; snapshots and rollback; an adaptive kernel / socket / conntrack /
 > NIC+TUN tuner (`--tune-kernel`); a measured local DNS cache that xray uses
 > through the OS resolver (`--tune-dns`); a Backhaul tunnel optimizer
@@ -38,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/in
 Options go after `bash -s --`, for example to install a specific branch or tag:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash -s -- --ref v2.4.1
+curl -fsSL https://raw.githubusercontent.com/alipersianmizban-cloud/qzop/main/install.sh | sudo bash -s -- --ref v2.4.2
 ```
 
 That one command also **sets the server up**: after the files are in place it runs
@@ -61,7 +61,7 @@ Each release (`vX.Y.Z` tag) also publishes `qzop-vX.Y.Z.tar.gz`, `install.sh` an
 `SHA256SUMS` on the GitHub release page, for offline installs:
 
 ```bash
-sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v2.4.1.tar.gz
+sha256sum -c SHA256SUMS && sudo qzop --update --from qzop-v2.4.2.tar.gz
 ```
 
 ### Converge: the same setup everywhere
@@ -105,7 +105,7 @@ the reason) or `failed` (with the reason).
 One line for a fleet check:
 
 ```bash
-qzop --version    # qzop 2.4.1 (commit <40 hex digits>, ref main)
+qzop --version    # qzop 2.4.2 (commit <40 hex digits>, ref main)
 ```
 
 ### Updating
@@ -115,7 +115,7 @@ sudo qzop --update                 # same ref as installed (or QZOP_UPDATE_REF),
 sudo qzop --update --dry-run       # download and check it, show what it would change here; installs nothing
 sudo qzop --update --code-only     # only qzop itself (also --no-converge)
 sudo qzop --update --check         # is there a newer commit? (rc 10 = yes)
-sudo qzop --update --ref v2.4.1    # a specific branch / tag / commit
+sudo qzop --update --ref v2.4.2    # a specific branch / tag / commit
 sudo qzop --update --from qzop.tar.gz   # offline / air-gapped servers
 sudo qzop --update --revert        # swap back to the previous install (code only)
 ```
@@ -1074,11 +1074,11 @@ sudo tests/smoke.sh        # test VM / CI only: really applies and rolls back Ph
 ### Releasing
 
 ```bash
-git tag -a v2.4.1 -m "qzop v2.4.1" && git push origin v2.4.1
+git tag -a v2.4.2 -m "qzop v2.4.2" && git push origin v2.4.2
 ```
 
 The `release` workflow re-runs ShellCheck and the unit tests, checks that the
-tag equals `QZOP_VERSION`, and publishes `qzop-v2.4.1.tar.gz`, `install.sh` and
+tag equals `QZOP_VERSION`, and publishes `qzop-v2.4.2.tar.gz`, `install.sh` and
 `SHA256SUMS` on the GitHub release. A release created in the browser (which creates
 the tag as well) keeps its text and gets the same files a few minutes later.
 
