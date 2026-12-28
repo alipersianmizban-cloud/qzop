@@ -904,24 +904,30 @@ dz_select() {
 			}
 		}
 		best = med[cand[1]]
+		# the slowest server that is chosen as a reserve
 		lim = best * 3; if (lim < best + 50) lim = best + 50
-		# hysteresis: keep the current qzop upstreams while they stay healthy
-		# and are not clearly slower than the best candidate (idempotent re-runs).
-		# The band is wide on purpose: a 3-query median jitters by 10+ ms, and
-		# upstream speed only matters on a cache miss.
+		# hysteresis: keep the current qzop upstreams while they stay healthy and
+		# are not clearly slower than what would be chosen now (idempotent
+		# re-runs). dnsmasq uses the server that answers first: only that one has
+		# to be about as fast as the best candidate. The others are the reserve,
+		# and are kept up to a limit that must be wider than the one they were
+		# chosen by, not equal: a 3-query median jitters by 10-30 ms (noise), and
+		# a server chosen at the edge has to survive the next run.
+		noise = 30
 		keep = (ne > 0)
-		worst = 0; fp = 0
+		first = -1; worst = 0; fp = 0
 		for (k = 1; k <= ne; k++) {
 			i = idx[ex[k]]
 			if (!i || !nearly(i) || (filt[i] && unf > 0)) { keep = 0; break }
+			if (first < 0 || med[i] < first) first = med[i]
 			if (med[i] > worst) worst = med[i]
 			if (pz[i] != "-") fp++
 		}
-		if (keep && (worst <= best * 2 || worst - best <= 30)) {
+		if (keep && (first <= best * 2 || first <= best + noise) && worst <= lim + noise) {
 			for (k = 1; k <= ne; k++) printf "pick\t%s\n", ex[k]
 			print "mode\tkeep"
-			printf "why\tcurrent upstreams still %s (worst median %.1f ms vs best %.1f ms)\n", \
-				(fp ? "answer, " fp " of " ne " with falsified answers for blocked names" : "healthy"), worst, best
+			printf "why\tcurrent upstreams still %s (median %.1f to %.1f ms, best server %.1f ms)\n", \
+				(fp ? "answer, " fp " of " ne " with falsified answers for blocked names" : "healthy"), first, worst, best
 			exit
 		}
 		np = 0; pub = 0

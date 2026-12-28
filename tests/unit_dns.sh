@@ -243,6 +243,51 @@ syn2=$(
 )
 so=$(dz_select 0 "" <<<"$syn2")
 eq "too slow (>3x best and >best+50ms) not picked" "$(awk -F'\t' '$1 == "pick" { printf "%s ", $2 }' <<<"$so")" "1.1.1.1 "
+# --- v2.4.3: a server qzop chose itself survives the next run ----------------------
+# A reserve is chosen up to 50 ms behind the best server, and was kept up to 30
+# ms behind it only: with 30.5 ms, --tune-dns replaced it and flushed the cache.
+again() { # "SERVERS IN USE" SERVER=MEDIAN... -> mode/picks
+	local s in_use=$1
+	shift
+	for s; do row "${s%=*}" public 5 0 "${s#*=}" "${s#*=}" 1.0 -; done | dz_select 0 "$in_use" |
+		awk -F'\t' '$1 == "pick" { p = p (p == "" ? "" : " ") $2 } $1 == "mode" { m = $2 } END { print m "/" p }'
+}
+ci=(1.1.1.1=24.0 168.63.129.16=2.1 8.8.4.4=29.2 8.8.8.8=22.7)
+eq "re-run, CI: the reserve is 30.5 ms behind the best: kept" "$(again "168.63.129.16 8.8.8.8 1.0.0.1" 1.0.0.1=32.6 "${ci[@]}")" "keep/168.63.129.16 8.8.8.8 1.0.0.1"
+eq "re-run: chosen at 49.9 ms behind ..." "$(again "" 10.0.0.2=2.0 8.8.8.8=51.9)" "public/10.0.0.2 8.8.8.8"
+eq "... it stays when it is 50.1 ms behind the next time" "$(again "10.0.0.2 8.8.8.8" 10.0.0.2=2.0 8.8.8.8=52.1 1.1.1.1=40.0)" "keep/10.0.0.2 8.8.8.8"
+eq "... and with the noise of a short benchmark, 80 ms behind" "$(again "10.0.0.2 8.8.8.8" 10.0.0.2=2.0 8.8.8.8=82.0 1.1.1.1=40.0)" "keep/10.0.0.2 8.8.8.8"
+eq "... not when it is more than that" "$(again "10.0.0.2 8.8.8.8" 10.0.0.2=2.0 8.8.8.8=82.1 1.1.1.1=40.0)" "public/10.0.0.2 1.1.1.1"
+eq "re-run, far servers: three times the best, and the noise" "$(again "8.8.8.8 1.1.1.1" 8.8.8.8=60.0 1.1.1.1=209.0 1.0.0.1=70.0)" "keep/8.8.8.8 1.1.1.1"
+eq "... not when it is more than that" "$(again "8.8.8.8 1.1.1.1" 8.8.8.8=60.0 1.1.1.1=211.0 1.0.0.1=70.0)" "public/8.8.8.8 1.0.0.1"
+eq "re-run: the order in use stays, whoever is first now" "$(again "8.8.8.8 1.1.1.1" 8.8.8.8=24.0 1.1.1.1=20.0)" "keep/8.8.8.8 1.1.1.1"
+# dnsmasq uses the server that answers first: that one has to be a fast one
+eq "a much faster server: none in use comes near it, so it is taken" "$(again "8.8.8.8 1.1.1.1" 8.8.8.8=40.0 1.1.1.1=45.0 10.0.0.2=5.0)" "public/10.0.0.2 8.8.8.8 1.1.1.1"
+eq "a faster server, but one in use is about as fast: no change" "$(again "8.8.8.8 1.1.1.1" 8.8.8.8=34.0 1.1.1.1=45.0 10.0.0.2=5.0)" "keep/8.8.8.8 1.1.1.1"
+eq "a server in use that does not answer any more is replaced" "$(row 10.0.0.2 public 5 0 2 2 1 - | cat - <(row 8.8.8.8 public 0 5 0 0 0 -) <(row 1.1.1.1 public 5 0 20 20 1 -) | dz_select 0 "10.0.0.2 8.8.8.8" | awk -F'\t' '$1 == "pick" { printf "%s ", $2 }')" "10.0.0.2 1.1.1.1 "
+yes_ "the reason names what was measured" grep -q 'still healthy (median 2.1 to 32.6 ms, best server 2.1 ms)' <<<"$(for s in 1.0.0.1=32.6 "${ci[@]}"; do row "${s%=*}" public 5 0 "${s#*=}" "${s#*=}" 1.0 -; done | dz_select 0 "168.63.129.16 8.8.8.8 1.0.0.1")"
+# the same through the plan of --tune-dns and --apply: nothing to write, no restart
+eq "re-run, CI: the plan writes no config and restarts nothing" "$(
+	up="168.63.129.16 8.8.8.8 1.0.0.1"
+	# shellcheck disable=SC2030  # for this subshell only
+	QZOP_DZ_ROOT=$T/again
+	mkdir -p "$(dirname "$(dz_path "$DZ_F_CONF")")"
+	qz_svc_active() { return 0; }
+	has_systemd() { return 1; }
+	_dz_resolved_active() { return 1; }
+	_dz_nm_active() { return 1; }
+	m_set role/detected kharej-exit
+	m_set role/confidence high
+	declare -A DZ_VERDICT=() DZ_VDETAIL=() DZ_FILE=()
+	DZ_KEEP_UP=0 DZ_NOTES=() DZ_ACTIONS_L=() DZ_IRAN=0 DZ_UP_CHANGED=0 DZ_PICKS=()
+	b() { for s in "$@" "${ci[@]}"; do row "${s%=*}" public 5 0 "${s#*=}" "${s#*=}" 1.0 -; done; }
+	read -r -a DZ_PICKS <<<"$up"
+	_dz_render_conf >"$(dz_path "$DZ_F_CONF")"
+	DZ_PICKS=() DZ_BENCH=$(b 1.0.0.1=32.6)
+	_dz_plan_upstreams
+	_dz_plan_files >/dev/null
+	echo "$DZ_MODE/$DZ_UP_CHANGED/$(_dz_file_differs "$DZ_F_CONF" "${DZ_FILE[$DZ_F_CONF]}" && echo differs || echo same)"
+)" keep/0/same
 QZOP_DNS_FILTERING=$QZOP_DNS_FILTERING_SAVE
 
 # --- v2.2.0: "public" is the address, not the label -------------------------------
