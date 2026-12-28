@@ -149,7 +149,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq gawk mawk jq strace dnsmasq-base bind9-dnsutils nftables ethtool >/dev/null
-      - run: sudo tests/test_capture.sh
+      - run: sudo tests/test_capture.sh show
 
   # LXC-like: no systemd, a bind-mounted resolv.conf, ss without socket owners
   smoke-container:

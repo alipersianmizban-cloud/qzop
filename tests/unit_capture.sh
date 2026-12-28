@@ -69,6 +69,8 @@ static() {
 	put etc/sysctl.conf '# comment' 'net.ipv4.ip_forward = 1' 'vm.swappiness=10'
 	mkdir -p "$R/etc/sysctl.d" "$R/run/systemd/system" "$R/sys/module/nf_tables" "$R/var/log/qzop"
 	put proc/sys/kernel/hostname relay-test
+	put sys/class/dmi/id/sys_vendor "VMware, Inc."
+	put sys/class/dmi/id/product_name "VMware Virtual Platform"
 	put proc/sys/kernel/osrelease 6.8.0-90-generic
 	put proc/sys/kernel/random/boot_id 11111111-2222-3333-4444-555555555555
 	put proc/sys/net/ipv4/tcp_congestion_control bbr
@@ -241,7 +243,6 @@ show) printf 'Id=backhaul-a.service\nActiveState=active\nSubState=running\nUnitF
 *) exit 1 ;;
 esac
 E
-fake systemd-detect-virt <<<'echo vmware'
 static
 export QZOP_CAPTURE_ROOT=$R
 # shellcheck source=/dev/null
@@ -408,6 +409,14 @@ an unfinished line" >>"$GLOG"
 	eq "clamps" "$(h '[.tunnels.mss_clamps[] | [.dev, .direction, .family, .mss]]')" '[["bh0","out","ipv4",1280],["bh0","out","ipv6",1240]]'
 	eq "sysctl" "$(h '[.sysctl["net.ipv4.tcp_congestion_control"], .sysctl["net.ipv4.tcp_mem"]]')" '["bbr","100 200 300"]'
 	eq "/etc/sysctl.conf that nothing reads (26.04)" "$(h .etc_sysctl_conf)" '{"exists":true,"read_at_boot":false,"settings":2,"keys":["net.ipv4.ip_forward","vm.swappiness"]}'
+	virt() { put sys/class/dmi/id/sys_vendor "$1" && put sys/class/dmi/id/product_name "Model 1" && put sys/devices/system/clocksource/clocksource0/available_clocksource "$2" && put proc/cpuinfo "$3" && find_virt && echo "$REPLY"; }
+	eq "virtualization: by the clock where the provider wrote its own name into DMI" "$(virt Hetzner 'kvm-clock tsc acpi_pm ' '')" kvm
+	eq "virtualization: only the CPU says so" "$(virt Acme 'tsc acpi_pm ' 'flags		: fpu hypervisor lahf_lm')" vm-other
+	eq "virtualization: hardware" "$(virt 'Dell Inc.' 'tsc hpet ' 'flags		: fpu lahf_lm')" none
+	put run/systemd/container lxc
+	eq "virtualization: container" "$(virt 'Dell Inc.' tsc '')" lxc
+	rm -rf -- "${R:?}/run/systemd/container" "${R:?}/proc/cpuinfo" "${R:?}/sys/devices"
+	static
 	ln -sf ../sysctl.conf "$R/etc/sysctl.d/99-sysctl.conf"
 	snap_sysctl_conf
 	eq "and one that is linked (24.04)" "$(jq .read_at_boot <<<"$REPLY")" true

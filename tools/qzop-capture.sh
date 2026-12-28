@@ -1022,12 +1022,49 @@ discover() {
 	find_shield
 }
 
+# Not with systemd-detect-virt: that reads the environment of PID 1. The names
+# are the same ones.
+find_virt() { # -> REPLY
+	local v clocks k
+	rd /run/systemd/container # systemd writes it at boot, in a container only
+	[[ -z "$REPLY" ]] || return 0
+	rd /sys/class/dmi/id/sys_vendor
+	v=$REPLY
+	rd /sys/class/dmi/id/product_name
+	v="$v $REPLY"
+	rd /sys/devices/system/clocksource/clocksource0/available_clocksource
+	clocks=" $REPLY "
+	case "$v" in
+	*VMware*) REPLY=vmware ;;
+	*VirtualBox* | *innotek*) REPLY=oracle ;;
+	*Microsoft*Virtual*) REPLY=microsoft ;;
+	*Xen*) REPLY=xen ;;
+	*KVM* | *OpenStack* | *"Amazon EC2"* | *Google*) REPLY=kvm ;;
+	*)
+		case "$clocks" in
+		*" kvm-clock "*) REPLY=kvm ;;
+		*" hyperv_clocksource"*) REPLY=microsoft ;;
+		*" xen "*) REPLY=xen ;;
+		*)
+			REPLY=none
+			while IFS= read -r k; do
+				[[ "$k" == flags*:* ]] || continue
+				[[ "$k " != *" hypervisor "* ]] || REPLY=vm-other
+				break
+			done 2>/dev/null <"$ROOT/proc/cpuinfo" || true
+			[[ "$v" != *QEMU* ]] || REPLY=qemu
+			;;
+		esac
+		;;
+	esac
+}
 snap_host() { # -> REPLY
 	local o k v n=0 mt=0 ma=0 st=0 virt="" pretty="" cl=""
 	while IFS='=' read -r k v; do [[ "$k" != PRETTY_NAME ]] || pretty=${v//\"/}; done 2>/dev/null <"$ROOT/etc/os-release" || true
 	while read -r k v _; do case "$k" in MemTotal:) mt=$v ;; MemAvailable:) ma=$v ;; SwapTotal:) st=$v ;; esac done 2>/dev/null <"$ROOT/proc/meminfo" || true
 	while read -r k _; do [[ "$k" != cpu[0-9]* ]] || n=$((n + 1)); done 2>/dev/null <"$ROOT/proc/stat" || true
-	virt=$(lim 5 systemd-detect-virt) || virt=${virt:-none}
+	find_virt
+	virt=$REPLY
 	js "$HOST"
 	o="\"hostname\":$REPLY"
 	js "$pretty"

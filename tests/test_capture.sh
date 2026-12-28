@@ -7,7 +7,7 @@
 # limit, in the background, after a SIGKILL. And under strace: which files it
 # opens, and that it writes nowhere but into its own directories.
 #
-#   sudo tests/test_capture.sh
+#   sudo tests/test_capture.sh [show]     show = print one of the bundles, too
 #
 set -euo pipefail
 
@@ -110,7 +110,7 @@ state_of() { # what nobody may change
 		! command -v tc >/dev/null || tc qdisc show | grep -v qzcap || true
 		! command -v nft >/dev/null || nft list tables || true
 		! command -v ethtool >/dev/null || ethtool -g "$(awk '$2 == "00000000" { print $1; exit }' /proc/net/route)" 2>/dev/null || true
-		[[ -z "$SYSTEMD" ]] || systemctl list-units --plain --no-legend --state=active --type=service,timer,socket | awk '{ print $1 }' | grep -Ev 'qzopcap|user@|apt|snap|motd|run-|man-db|fwupd|systemd-tmpfiles|update-notifier|logrotate|dpkg|e2scrub|packagekit' || true
+		[[ -z "$SYSTEMD" ]] || systemctl show -p Id -p ActiveState -p MainPID ssh.service ssh.socket systemd-resolved.service systemd-networkd.service nftables.service dnsmasq.service rsyslog.service || true
 	} | sort
 }
 state_of >"$T/before"
@@ -205,6 +205,7 @@ check() { # NAME SAMPLES-AT-LEAST STOPPED-BY
 	ok "$n: no message of an error" not grep -qiE 'awk:|line [0-9]+:|error' "$T/$n.log"
 }
 check full 3 duration
+eq "the boot id passes the last gate, it is no secret" "$(jq -r .start.boot_id "$D/header.json")" "$(cat /proc/sys/kernel/random/boot_id)"
 eq "samples at whole multiples of the interval, 5 s apart" "$(jq -s '[.[] | [(.t | floor) % 5, (.dt | round)]] | unique' -c "$D/samples.jsonl")" "[[0,5]]"
 eq "every sample has CPU, memory, NIC, TCP and sockets" "$(jq -s 'all(.[]; .cpu.pct and .mem_kib.MemAvailable and .nic.rx_pkts != null and .tcp.OutSegs != null and .sock.estab > 300)' "$D/samples.jsonl")" true
 eq "the CPU shares add up" "$(jq -s 'all(.[]; (.cpu.pct | add) > 99 and (.cpu.pct | add) < 101)' "$D/samples.jsonl")" true
@@ -279,5 +280,10 @@ fi
 
 echo
 grep -h '^| CPU ms per sample\|^| duration of a sample\|of one CPU on average' "$T"/x-*/*/summary.md | sort | uniq -c | head -n 12 || true
+if [[ "${1:-}" == show ]]; then
+	jq -c . "$T"/x-full/*/header.json
+	tail -n 1 "$T"/x-full/*/samples.jsonl
+	cat "$T"/x-full/*/summary.md
+fi
 printf 'capture test: %d passed, %d failed%s\n' "$pass" "$fail" "$([[ -n "$SYSTEMD" ]] || echo ' (no systemd here)')"
 ((fail == 0))
