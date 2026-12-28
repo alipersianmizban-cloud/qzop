@@ -2422,6 +2422,12 @@ section_xui() {
 	return 0
 }
 
+# Is this unit in use: it runs (or systemd keeps trying), or starts at boot?
+# What systemd did not say (it was too slow) is no reason to say so.
+_bh_wanted() { # ID
+	[[ -n "${BH[$1/pid]:-}" || "${BH[$1/enabled]:-}" == enabled* || "${BH[$1/active]:-}" =~ ^(active|running|reloading|activating)$ ]]
+}
+
 section_backhaul() {
 	rpt_sub "Backhaul / Backhaul_Premium tunnels"
 	if ((${#BH_IDS[@]} == 0)); then
@@ -2501,10 +2507,12 @@ section_backhaul() {
 				verdict="DISABLED" st=INFO
 			fi
 		fi
-		[[ "${BH[$id/config_state]}" == missing ]] && {
+		# A unit that is switched off and does not run needs no config: nobody
+		# is about to start it, and its file was often removed on purpose
+		if [[ "${BH[$id/config_state]}" == missing ]] && _bh_wanted "$id"; then
 			st=CRIT
 			finding backhaul_config_missing tunnels 3 CRIT "Backhaul $id config missing: $cfg" "Unit will fail on next restart" "audit" "$id"
-		}
+		fi
 		if [[ -n "$cfg" && -z "${cfg_reported[$cfg]:-}" && "${cfg_users[$cfg]}" == *" "*" "* ]]; then
 			cfg_reported[$cfg]=1
 			finding backhaul_config_shared tunnels 2 WARN "Config $cfg shared by:${cfg_users[$cfg]}" "Two tunnels on one config fight for the same ports/token" "audit" "$cfg"

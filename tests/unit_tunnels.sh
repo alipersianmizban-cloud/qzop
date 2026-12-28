@@ -687,5 +687,38 @@ yes_ "mss: an enabled tunnel's interface is expected back" _bt_if_expected tuna
 if _bt_if_expected tunb; then bad_=1; else bad_=0; fi
 eq "mss: a disabled unit's interface is not" "$bad_" 0
 
+# --- section_backhaul: findings and score, unit by unit ------------------------
+sect() ( # UNIT:ACTIVE:ENABLED:PID:CONFIG_STATE... -> "CODE:UNIT/SEVERITY/POINTS ..." sorted, then the score
+	QZOP_GD_STATE_DIR=$T/none AUDIT_SILENT=1 W_ELAPSED=2 DEFAULT_MTU=1500
+	r_estab() { REPLY=0; }
+	BH=() BH_IDS=() FINDINGS=() M=() M_KEYS=()
+	for s; do
+		IFS=: read -r u act en pid cs <<<"$s"
+		BH_IDS+=("$u")
+		BH["$u/active"]=$act BH["$u/enabled"]=$en BH["$u/pid"]=$pid BH["$u/config_state"]=$cs BH["$u/config"]=/etc/$u.toml
+	done
+	section_backhaul
+	compute_score
+	out=$(for f in "${FINDINGS[@]}"; do
+		IFS='|' read -r _ pts sev _ _ _ code subj <<<"$f"
+		echo "$code:$subj/$sev/$pts"
+	done | sort | tr '\n' ' ')
+	echo "${out:-none }$SCORE_TOTAL ${M[backhaul/${BH_IDS[0]}/verdict]} ${M[backhaul/${BH_IDS[0]}/config_state]}"
+)
+no_cfg() { sect "$1" | grep -c "backhaul_config_missing:${1%%:*}/CRIT/3" || true; }
+eq "config missing, switched off, not running: no finding, 100 points" "$(sect off.service:inactive:disabled::missing)" "none 100 DISABLED missing"
+eq "config missing, masked: no finding" "$(no_cfg off.service:inactive:masked::missing)" 0
+eq "config missing, static and not running: no finding" "$(no_cfg off.service:inactive:static::missing)" 0
+eq "config missing, systemd did not say anything: no finding" "$(no_cfg off.service:unknown:unknown::missing)" 0
+eq "config missing, enabled and stopped: CRIT" "$(no_cfg on.service:inactive:enabled::missing)" 1
+eq "config missing, enabled until the next boot: CRIT" "$(no_cfg on.service:inactive:enabled-runtime::missing)" 1
+eq "config missing, disabled but running: CRIT" "$(no_cfg on.service:active:disabled:$$:missing)" 1
+eq "config missing, no systemd, but a process: CRIT" "$(no_cfg pid9:running:n/a:$$:missing)" 1
+eq "config missing, systemd keeps trying: CRIT" "$(no_cfg on.service:activating:disabled::missing)" 1
+eq "config missing, disabled and failed: FAILED says it" "$(sect off.service:failed:disabled::missing)" "backhaul_failed:off.service/CRIT/6 94 FAILED missing"
+eq "config there: no finding" "$(no_cfg on.service:active:enabled:$$:ok)" 0
+eq "one off, one on, both without a file: only the one that is on" "$(sect off.service:inactive:disabled::missing on.service:inactive:enabled::missing)" \
+	"backhaul_config_missing:on.service/CRIT/3 backhaul_not_running:on.service/WARN/2 95 DISABLED missing"
+
 printf '\ntunnel unit tests: %d passed, %d failed\n' "$pass" "$fail"
 ((fail == 0))
