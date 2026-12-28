@@ -1290,7 +1290,8 @@ sh_setup() {
 	printf '[Unit]\nDescription=qzop test rtun\n[Service]\nLimitNOFILE=100000\nEnvironment=PYTHONHOME=/usr\nExecStart=%s/rtun %s/backhaul.py listen 2087 1313 -f %s/rtun.yml\n' "$L" "$L" "$D" >"$U/rtunqa.service"
 	systemctl daemon-reload
 	systemctl start backhaulqc.service rtunqa.service
-	python3 -I "$HERE/fixtures/conns.py" listen 443 8010 &
+	# 443 on the test NIC only: GitHub's machines have a proxy of their own on 127.0.0.2:443
+	python3 -I "$HERE/fixtures/conns.py" listen 10.97.0.1:443 8010 &
 	SH_PIDS+=" $!"
 	nft -f - <<'NFT'
 table inet rtun {

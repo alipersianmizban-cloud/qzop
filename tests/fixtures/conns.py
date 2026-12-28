@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Test double for tests/test_systemd.sh (shield): many connections.
-#   conns.py listen PORT...              accepts, holds until the other end closes
+#   conns.py listen [ADDRESS:]PORT...    accepts, holds until the other end closes
 #   conns.py open SRC DST PORT N RATE WAIT HOLD
 #       opens N connections from SRC (RATE per second, 0 = at once), prints
 #       how many were there after WAIT seconds, holds them HOLD seconds
@@ -17,18 +17,19 @@ sel = selectors.DefaultSelector()
 
 
 def listen(ports):
-    for p in ports:
+    for a in ports:
+        host, _, p = a.rpartition(":")
         s = socket.socket()
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         # a CI runner may still have something there for a moment: say what
         for left in range(20, -1, -1):
             try:
-                s.bind(("0.0.0.0", int(p)))
+                s.bind((host or "0.0.0.0", int(p)))
                 break
             except OSError as e:
                 if not left:
                     subprocess.run(["ss", "-Hatnp", "sport = :" + p], stdout=sys.stderr, check=False)
-                    sys.exit("conns.py: port %s: %s" % (p, e))
+                    sys.exit("conns.py: port %s: %s" % (a, e))
                 time.sleep(0.5)
         s.listen(4096)
         s.setblocking(False)
