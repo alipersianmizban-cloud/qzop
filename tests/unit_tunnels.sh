@@ -224,6 +224,11 @@ BH[other.service/config]=$T/live.toml
 _bt_plan_tunnel bh.service
 yes_ "gate: shared config -> skip" grep -q "shared" <<<"${BT_WHY[bh.service]}"
 reset_bh
+BH_IDS=(bh.service other.service)
+BH[other.service/config]=$T/live.toml BH[other.service/active]=inactive BH[other.service/enabled]=disabled
+_bt_plan_tunnel bh.service
+eq "gate: shared with a unit that is switched off -> still not edited" "${BT_ACT[bh.service]} ${#BT_RESTART[@]}" "skip 0"
+reset_bh
 BH[bh.service/unit]="(no unit)"
 _bt_plan_tunnel bh.service
 yes_ "gate: process-only tunnel -> skip" grep -q "process only" <<<"${BT_WHY[bh.service]}"
@@ -799,14 +804,14 @@ eq "recreated: the text" "$(
 )" "Backhaul c.service recreated its interface tunc 7 times in the last hour, missing right now, without a restart of the service"
 
 # --- section_backhaul: findings and score, unit by unit ------------------------
-sect() ( # UNIT:ACTIVE:ENABLED:PID:CONFIG_STATE... -> "CODE:UNIT/SEVERITY/POINTS ..." sorted, then the score
+sect() ( # UNIT:ACTIVE:ENABLED:PID:CONFIG_STATE[:CONFIG FILE]... -> "CODE:UNIT/SEVERITY/POINTS ..." sorted, then the score
 	QZOP_GD_STATE_DIR=$T/none AUDIT_SILENT=1 W_ELAPSED=2 DEFAULT_MTU=1500
 	r_estab() { REPLY=0; }
 	BH=() BH_IDS=() FINDINGS=() M=() M_KEYS=()
 	for s; do
-		IFS=: read -r u act en pid cs <<<"$s"
+		IFS=: read -r u act en pid cs cf <<<"$s"
 		BH_IDS+=("$u")
-		BH["$u/active"]=$act BH["$u/enabled"]=$en BH["$u/pid"]=$pid BH["$u/config_state"]=$cs BH["$u/config"]=/etc/$u.toml
+		BH["$u/active"]=$act BH["$u/enabled"]=$en BH["$u/pid"]=$pid BH["$u/config_state"]=$cs BH["$u/config"]=${cf:-/etc/$u.toml}
 	done
 	section_backhaul
 	compute_score
@@ -830,6 +835,34 @@ eq "config missing, disabled and failed: FAILED says it" "$(sect off.service:fai
 eq "config there: no finding" "$(no_cfg on.service:active:enabled:$$:ok)" 0
 eq "one off, one on, both without a file: only the one that is on" "$(sect off.service:inactive:disabled::missing on.service:inactive:enabled::missing)" \
 	"backhaul_config_missing:on.service/CRIT/3 backhaul_not_running:on.service/WARN/2 95 DISABLED missing"
+# one config file, several units (a relay at peak hour: three switched off, one running)
+shared() { sect "$@" | grep -o 'backhaul_config_shared:[^ ]*' | paste -sd' ' || true; }
+F=/etc/one.toml
+OLD1=old1.service:inactive:disabled::ok:$F OLD2=old2.service:inactive:disabled::ok:$F
+LIVE=new.service:active:enabled:$$:ok:$F
+W=backhaul_config_shared:$F/WARN/2
+eq "config shared, one runs, the others are switched off: no finding" "$(shared $OLD1 $OLD2 $LIVE)" ""
+eq "config shared, whatever the order" "$(shared $LIVE $OLD1 $OLD2)" ""
+eq "config shared, all switched off: no finding, 100 points" "$(sect $OLD1 $OLD2)" "none 100 DISABLED ok"
+eq "config shared, masked and static, not running: no finding" "$(shared a.service:inactive:masked::ok:$F b.service:inactive:static::ok:$F $LIVE)" ""
+eq "config shared, systemd did not say anything about one: no finding" "$(shared a.service:unknown:unknown::ok:$F $LIVE)" ""
+eq "config shared, two run: WARN, once" "$(shared $LIVE two.service:active:enabled:$$:ok:$F)" "$W"
+eq "config shared, one runs, one starts at the next boot: WARN" "$(shared $LIVE two.service:inactive:enabled::ok:$F)" "$W"
+eq "config shared, two would start at the next boot: WARN" "$(shared a.service:inactive:enabled::ok:$F b.service:inactive:enabled::ok:$F)" "$W"
+eq "config shared, one is disabled but runs: WARN" "$(shared $LIVE two.service:active:disabled:$$:ok:$F)" "$W"
+eq "config shared, one is started again and again: WARN" "$(shared $LIVE two.service:activating:disabled::ok:$F)" "$W"
+eq "config shared, a process without a unit: WARN" "$(shared $LIVE pid9:running:n/a:$$:ok:$F)" "$W"
+eq "config shared, two of them, and one that is switched off comes first: WARN, once" "$(shared $OLD1 $LIVE two.service:active:enabled:$$:ok:$F)" "$W"
+eq "config shared, two files: each by its own units" "$(shared $LIVE $OLD1 a.service:active:enabled:$$:ok:/etc/x.toml b.service:active:enabled:$$:ok:/etc/x.toml)" "backhaul_config_shared:/etc/x.toml/WARN/2"
+eq "config shared: only those in use are named" "$(
+	QZOP_GD_STATE_DIR=$T/none AUDIT_SILENT=1 W_ELAPSED=2 DEFAULT_MTU=1500
+	r_estab() { REPLY=0; }
+	BH=() BH_IDS=(old.service new.service two.service) FINDINGS=() M=() M_KEYS=()
+	for u in "${BH_IDS[@]}"; do BH[$u/config]=$F BH[$u/config_state]=ok BH[$u/active]=active BH[$u/enabled]=enabled BH[$u/pid]=$$; done
+	BH[old.service/active]=inactive BH[old.service/enabled]=disabled BH[old.service/pid]=""
+	section_backhaul
+	printf '%s\n' "${FINDINGS[@]}" | grep config_shared | cut -d'|' -f4
+)" "Config $F shared by: new.service two.service"
 
 printf '\ntunnel unit tests: %d passed, %d failed\n' "$pass" "$fail"
 ((fail == 0))

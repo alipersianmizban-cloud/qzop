@@ -491,7 +491,8 @@ declare -ga BT_REVERTED=()
 _bt_note() { BT_NOTES+=("$*"); }
 _bt_action() { BT_ACTIONS_L+=("$*"); }
 
-# Tunnels that share one config file are a conflict (Phase 1 finding).
+# Does another unit name this config file, too? One that is switched off counts here
+# (it is no finding of the audit): a file two units name is not edited unasked.
 _bt_cfg_shared() {
 	local id n=0
 	for id in "${BH_IDS[@]}"; do

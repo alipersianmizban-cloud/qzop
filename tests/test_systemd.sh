@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Regression tests on a real systemd (v1.0.5 to v2.4.1), for throw-away VMs only: it
+# Regression tests on a real systemd (v1.0.5 to v2.4.2), for throw-away VMs only: it
 # installs/purges dnsmasq, creates fake Backhaul units and a fake x-ui.
 #
 #   tests/test_systemd.sh [dnsboot] [xui] [tunnels] [outage]
@@ -57,7 +57,8 @@
 #            asked when one started, the next tick as systemd has it, since when
 #            a finding is there, config_hash, readers of group adm during ticks; a TUN
 #            that its process creates again without a restart; a unit that is
-#            switched off and has no config any more
+#            switched off and has no config any more, or names the config of
+#            another one
 #   converge install.sh on a new server, then the strict no-op (inodes, times,
 #            PIDs, nft handles, qdiscs), every step failing alone and together,
 #            opt-outs; two tunnels, rtun, x-ui and sshd on 2005 stay as they are
@@ -1962,6 +1963,24 @@ t_monitor() {
 	systemctl daemon-reload
 	tick
 	must "... gone with the unit" [ "$(jd "$SJ" "$i")" == "[]" ]
+	# ... and one that names B's file (a relay with three old units next to the live one)
+	i='[(f["id"], f["severity"], "backhaulqb.service" in f["title"], "backhaulqoff.service" in f["title"], "backhaulqa.service" in f["title"]) for f in d["findings"] if f["code"] == "backhaul_config_shared"]'
+	a0=$(both)
+	toml backhaulqoff backhaulqoff 10.80.0.1/30 10.80.0.2 1420 no
+	sed -i "s|$D/backhaulqoff.toml|$D/backhaulqb.toml|" "$U/backhaulqoff.service"
+	systemctl daemon-reload
+	tick
+	must "config shared with a unit that is switched off: no finding" [ "$(jd "$SJ" "$i")" == "[]" ]
+	must "... it is listed: disabled, B's config" [ "$(jd "$SJ" '[t["backhaulqoff.service"]["class"], t["backhaulqoff.service"]["config"]["config_file"] == b["config"]["config_file"]]')" == "['disabled', True]" ]
+	systemctl enable --quiet backhaulqoff.service
+	tick
+	must "config shared, both would start at the next boot: WARN, B and it, not A" [ "$(jd "$SJ" "$i")" == "[('backhaul_config_shared:$D/backhaulqb.toml', 'WARN', True, True, False)]" ]
+	drop_unit backhaulqoff
+	rm -f -- "$D/backhaulqoff.toml"
+	systemctl daemon-reload
+	tick
+	must "... gone with the unit" [ "$(jd "$SJ" "$i")" == "[]" ]
+	must "neither tunnel restarted by any of it" [ "$(both)" == "$a0" ]
 
 	# (6) config_hash: settings only
 	must "config_hash: restarts and ticks do not change it" [ "$(jd "$SJ" 'd["config_hash"]')" == "$h" ]

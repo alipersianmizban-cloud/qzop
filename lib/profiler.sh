@@ -2439,10 +2439,12 @@ section_backhaul() {
 	fi
 	m_set backhaul/count "${#BH_IDS[@]}"
 	local id pid act en rst cfg mode tr mtu dst cpu io estab rss ifs i rate verdict st
+	# who uses which config: old units that are switched off often still name the
+	# file of the one that replaced them, and take no port from it
 	local -A cfg_users=() cfg_reported=()
 	for id in "${BH_IDS[@]}"; do
 		cfg=${BH[$id/config]:-}
-		[[ -n "$cfg" ]] && cfg_users[$cfg]="${cfg_users[$cfg]:-} $id"
+		[[ -z "$cfg" ]] || ! _bh_wanted "$id" || cfg_users[$cfg]="${cfg_users[$cfg]:-} $id"
 	done
 	ti_look
 
@@ -2517,7 +2519,7 @@ section_backhaul() {
 			finding backhaul_config_missing tunnels 3 CRIT "Backhaul $id config missing: $cfg" "Unit will fail on next restart" "audit" "$id"
 		fi
 		ti_finding "$id" "$ifs"
-		if [[ -n "$cfg" && -z "${cfg_reported[$cfg]:-}" && "${cfg_users[$cfg]}" == *" "*" "* ]]; then
+		if [[ -n "$cfg" && -z "${cfg_reported[$cfg]:-}" && "${cfg_users[$cfg]:-}" == *" "*" "* ]]; then
 			cfg_reported[$cfg]=1
 			finding backhaul_config_shared tunnels 2 WARN "Config $cfg shared by:${cfg_users[$cfg]}" "Two tunnels on one config fight for the same ports/token" "audit" "$cfg"
 		fi
