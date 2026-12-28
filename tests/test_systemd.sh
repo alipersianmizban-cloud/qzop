@@ -1023,7 +1023,9 @@ nr_net() { # what a reset may lose: addresses, routes in two tables, a rule
 	ip route replace 10.96.0.0/16 via 10.97.0.2 dev qztring
 	ip route replace default via 10.97.0.2 dev qztring metric 4000
 	ip route replace default via 10.97.0.2 dev qztring table 977
-	ip rule show | grep -q '^7977:' || ip rule add pref 7977 from 10.97.5.1 lookup 977
+	# not through grep -q: ip is still writing when it quits, and with pipefail
+	# that reads as "not there" (4 times in 100)
+	[[ $'\n'"$(ip rule show)" == *$'\n7977:'* ]] || ip rule add pref 7977 from 10.97.5.1 lookup 977
 }
 nr_fp() { # all of it, as one text
 	ip -o addr show dev qztring scope global | awk '{ print $4 }' | sort
