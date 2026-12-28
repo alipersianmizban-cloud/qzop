@@ -7,6 +7,7 @@
 import resource
 import selectors
 import socket
+import subprocess
 import sys
 import time
 
@@ -19,7 +20,16 @@ def listen(ports):
     for p in ports:
         s = socket.socket()
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        s.bind(("0.0.0.0", int(p)))
+        # a CI runner may still have something there for a moment: say what
+        for left in range(20, -1, -1):
+            try:
+                s.bind(("0.0.0.0", int(p)))
+                break
+            except OSError as e:
+                if not left:
+                    subprocess.run(["ss", "-Hatnp", "sport = :" + p], stdout=sys.stderr, check=False)
+                    sys.exit("conns.py: port %s: %s" % (p, e))
+                time.sleep(0.5)
         s.listen(4096)
         s.setblocking(False)
         sel.register(s, 1, "listen")
